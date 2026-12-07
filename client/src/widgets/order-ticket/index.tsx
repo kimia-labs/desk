@@ -160,7 +160,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
     // ticket only buys predictions; perps may still reduce
-    if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return "Not available in your region";
+    if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return isPrediction ? "Buying not available in your region" : "Not available in your region";
     if (busyUntil > now) return `Busy, retrying in ${Math.ceil((busyUntil - now) / 1000)}s`;
     if (isLimit && limitPrice <= 0) return "Enter a limit price";
     if (quote.size <= 0) return isPrediction ? "Enter an amount" : "Enter a size";
@@ -222,6 +222,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   }
 
   function report(result: OrderResult, f: Flight) {
+    // venue answered: whatever gated it this session no longer holds
+    if (useUi.getState().venueGates[f.venue]) useUi.getState().setVenueGate(f.venue, null);
     const price = result.avgPrice ?? quote.price;
     const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
     const o = orderOutcome(result, f.describe, f.requested, at);
