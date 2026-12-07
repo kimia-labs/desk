@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use desk_model::{Error, Result};
 use reqwest::{StatusCode, header::HeaderMap};
 use serde_json::Value;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
 /// Longest the limiter will queue a call before giving up with `RateLimited`.
 const MAX_QUEUE: Duration = Duration::from_secs(10);
@@ -62,13 +62,18 @@ impl Rest {
 
     /// Whole envelope, for `next_cursor` / `has_more` / `last_order_id`.
     pub async fn get_envelope(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        self.limiter.acquire(cost(path)).await?;
+        self.limiter.acquire(cost(path), Prio::Read).await?;
         let res = self.http.get(format!("{}{path}", self.base)).query(query).send().await;
         self.finish(res, Kind::Read).await
     }
 
+    /// Credits for a write. Call BEFORE signing so a queue wait never eats the signature's expiry.
+    pub async fn acquire(&self, path: &str, prio: Prio) -> Result<()> {
+        self.limiter.acquire(cost(path), prio).await
+    }
+
+    /// POST a signed body. Credits must already be taken via `acquire`.
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.limiter.acquire(cost(path)).await?;
         let res = self.http.post(format!("{}{path}", self.base)).json(body).send().await;
         self.finish(res, Kind::Write).await.map(data)
     }
@@ -80,7 +85,7 @@ impl Rest {
         let reset_ms = reset_ms(res.headers());
         let body = res.text().await.map_err(|e| transport_error(e, kind))?;
         if status == StatusCode::TOO_MANY_REQUESTS {
-            self.limiter.drain(reset_ms).await;
+            self.limiter.drain(reset_ms);
         }
         parse_envelope(status.as_u16(), &body, kind, reset_ms)
     }
@@ -199,6 +204,20 @@ fn cost(path: &str) -> u32 {
     }
 }
 
+/// Who gets credits when they're short.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Prio {
+    /// Market data / reconciliation reads: can't dip into the last `READ_RESERVE` of the bucket.
+    Read,
+    /// New orders, account ops.
+    Write,
+    /// Cancels and reduce-only closes: never queued or refused locally (the venue may still 429).
+    Critical,
+}
+
+/// Share of the bucket reads leave for writes.
+const READ_RESERVE: f64 = 0.2;
+
 /// Token bucket, refilled continuously at `quota` credits per 60s.
 pub(crate) struct Limiter {
     cap: f64,
@@ -211,32 +230,37 @@ impl Limiter {
         Self { cap, state: Mutex::new((cap, Instant::now())) }
     }
 
-    fn refill(&self, s: &mut (f64, Instant)) {
-        let now = Instant::now();
-        s.0 = (s.0 + now.duration_since(s.1).as_secs_f64() * self.cap / 60.0).min(self.cap);
-        s.1 = now;
-    }
-
-    pub async fn acquire(&self, cost: u32) -> Result<()> {
+    /// Takes `cost` tenths, waiting (lock released) up to `MAX_QUEUE`.
+    pub async fn acquire(&self, cost: u32, prio: Prio) -> Result<()> {
         let cost = cost as f64;
-        let mut s = self.state.lock().await;
-        self.refill(&mut s);
-        if s.0 < cost {
-            let wait = Duration::from_secs_f64((cost - s.0) * 60.0 / self.cap);
-            if wait > MAX_QUEUE {
+        let floor = match prio {
+            Prio::Critical => f64::NEG_INFINITY,
+            Prio::Write => 0.0,
+            Prio::Read => self.cap * READ_RESERVE,
+        };
+        let give_up = Instant::now() + MAX_QUEUE;
+        loop {
+            let wait = {
+                let mut s = self.state.lock().unwrap();
+                let now = Instant::now();
+                s.0 = (s.0 + now.duration_since(s.1).as_secs_f64() * self.cap / 60.0).min(self.cap);
+                s.1 = now;
+                if s.0 - cost >= floor {
+                    s.0 -= cost;
+                    return Ok(());
+                }
+                Duration::from_secs_f64((floor + cost - s.0) * 60.0 / self.cap)
+            };
+            if Instant::now() + wait > give_up {
                 return Err(Error::RateLimited { retry_after_ms: wait.as_millis() as u64 });
             }
-            // Holding the lock while sleeping keeps callers FIFO.
             tokio::time::sleep(wait).await;
-            self.refill(&mut s);
         }
-        s.0 -= cost;
-        Ok(())
     }
 
-    /// After a 429: nothing left until the server's window resets.
-    pub async fn drain(&self, reset_ms: u64) {
-        let mut s = self.state.lock().await;
+    /// After a 429: nothing left until the server's window resets (Critical still goes).
+    pub fn drain(&self, reset_ms: u64) {
+        let mut s = self.state.lock().unwrap();
         s.0 = -(reset_ms as f64) * self.cap / 60_000.0;
         s.1 = Instant::now();
     }
@@ -327,14 +351,31 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn limiter_waits_then_refuses() {
         let l = Limiter::new(1.0); // 10 tenths per 60s
-        l.acquire(10).await.unwrap();
+        l.acquire(10, Prio::Write).await.unwrap();
         let t = tokio::time::Instant::now();
         // Needs 6s of refill for 1 tenth: queued, not refused.
-        l.acquire(1).await.unwrap();
+        l.acquire(1, Prio::Write).await.unwrap();
         assert!(t.elapsed() >= Duration::from_secs(5));
         // 120 tenths would need ~12 minutes: refused.
-        assert!(matches!(l.acquire(120).await, Err(Error::RateLimited { .. })));
-        l.drain(30_000).await;
-        assert!(matches!(l.acquire(10).await, Err(Error::RateLimited { .. })));
+        assert!(matches!(l.acquire(120, Prio::Write).await, Err(Error::RateLimited { .. })));
+        l.drain(30_000);
+        assert!(matches!(l.acquire(10, Prio::Write).await, Err(Error::RateLimited { .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn priorities_reads_reserve_criticals_bypass() {
+        let l = Limiter::new(10.0); // 100 tenths, reads keep 20 back
+        l.acquire(90, Prio::Write).await.unwrap();
+        // Read would dip into the reserve: needs 12s of refill → refused.
+        assert!(matches!(l.acquire(10, Prio::Read).await, Err(Error::RateLimited { .. })));
+        // Write may use the reserve, immediately.
+        let t = tokio::time::Instant::now();
+        l.acquire(10, Prio::Write).await.unwrap();
+        assert_eq!(t.elapsed(), Duration::ZERO);
+        // After a 429 drain, cancels/closes still go out at once; writes don't.
+        l.drain(60_000);
+        l.acquire(5, Prio::Critical).await.unwrap();
+        assert_eq!(t.elapsed(), Duration::ZERO);
+        assert!(matches!(l.acquire(10, Prio::Write).await, Err(Error::RateLimited { .. })));
     }
 }

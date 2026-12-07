@@ -114,6 +114,33 @@ pub async fn signed_body(
     Ok(Value::Object(body))
 }
 
+/// A signed op ready to send: endpoint, op type, payload.
+pub(crate) struct Built {
+    pub path: &'static str,
+    pub op: &'static str,
+    pub data: Map<String, Value>,
+}
+
+/// Signs with a timestamp taken right before signing. If signing itself (Touch ID) ate more
+/// than a third of the expiry, signs once more with a fresh timestamp (Trade signs are silent
+/// inside the unlock window). Returns the body and the timestamp that was signed.
+pub(crate) async fn signed_body_fresh(
+    req: &Built,
+    account: Pubkey,
+    signer: &dyn Signer,
+    purpose: SignPurpose,
+    expiry_window: i64,
+    now: impl Fn() -> i64,
+) -> Result<(Value, i64)> {
+    let mut ts = now();
+    let mut body = signed_body(req.op, req.data.clone(), account, signer, purpose, ts, expiry_window).await?;
+    if now() - ts > expiry_window / 3 {
+        ts = now();
+        body = signed_body(req.op, req.data.clone(), account, signer, purpose, ts, expiry_window).await?;
+    }
+    Ok((body, ts))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -206,6 +233,30 @@ pub(crate) mod tests {
         let want = format!(r#"{{"a":"{b}"{b}{b}{b}n{b}u0001{b}u007f{b}ud83d{b}ude00","b":[{{"y":true,"z":1}}]}}"#);
         assert_eq!(s, want);
         assert!(canonical(&json!({"x": 0.5})).is_err());
+    }
+
+    #[tokio::test]
+    async fn slow_prompt_re_signs_with_fresh_timestamp() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let main = FakeSigner::main();
+        let req = Built { path: "/orders/cancel", op: "cancel_order", data: obj(json!({"symbol":"BTC","order_id":1})) };
+        // Clock jumps 20s across the first sign (a long Touch ID prompt).
+        let calls = AtomicI64::new(0);
+        let now = || match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => 1_000,
+            1 => 21_000,
+            _ => 21_001,
+        };
+        let (body, ts) = signed_body_fresh(&req, main.pubkey(), &main, SignPurpose::Trade, 30_000, now).await.unwrap();
+        assert_eq!(ts, 21_001);
+        assert_eq!(body["timestamp"], 21_001);
+        let want = signed_body("cancel_order", req.data.clone(), main.pubkey(), &main, SignPurpose::Trade, 21_001, 30_000).await.unwrap();
+        assert_eq!(body, want);
+        // Fast sign: one signature, original timestamp.
+        let calls = AtomicI64::new(0);
+        let now = || 5_000 + calls.fetch_add(1, Ordering::SeqCst);
+        let (_, ts) = signed_body_fresh(&req, main.pubkey(), &main, SignPurpose::Trade, 30_000, now).await.unwrap();
+        assert_eq!(ts, 5_000);
     }
 
     #[tokio::test]

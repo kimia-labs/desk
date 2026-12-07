@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Pacifica;
-use crate::rest::{Kind, transport_error};
+use crate::canonical::Built;
+use crate::rest::{Kind, Prio, transport_error};
 
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -130,9 +131,9 @@ impl Pacifica {
         Ok(main)
     }
 
-    async fn main_post(&self, signer: &dyn Signer, path: &str, op: &str, data: Map<String, Value>, purpose: SignPurpose) -> Result<Value> {
+    async fn main_post(&self, signer: &dyn Signer, path: &'static str, op: &'static str, data: Map<String, Value>, purpose: SignPurpose) -> Result<Value> {
         let main = self.require_main(signer)?;
-        self.signed_post(path, op, data, main, signer, purpose).await
+        self.signed_post(Built { path, op, data }, main, signer, purpose, Prio::Write).await
     }
 
     /// Main wallet authorizes `agent` to trade for it (`bind_agent_wallet`).

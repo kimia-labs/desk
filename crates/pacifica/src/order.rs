@@ -1,8 +1,9 @@
 //! Order payloads: tick/lot rounding on `Decimal`, validation, signed `data` maps.
 
 use desk_model::{Decimal, Error, OrderKind, OrderRequest, OrderSide, Result, Size, TimeInForce};
-use serde_json::{Map, Value};
+use serde_json::Map;
 
+use crate::canonical::Built;
 use crate::parse::MarketMeta;
 
 pub(crate) const DEFAULT_SLIPPAGE_BPS: u32 = 50;
@@ -35,12 +36,6 @@ pub(crate) fn slippage_percent(bps: u32) -> Result<String> {
         return Err(reject("local_slippage", format!("slippage {bps} bps outside 1..={MAX_SLIPPAGE_BPS}")));
     }
     Ok(Decimal::new(bps as i64, 2).normalize().to_string())
-}
-
-pub(crate) struct Built {
-    pub op: &'static str,
-    pub path: &'static str,
-    pub data: Map<String, Value>,
 }
 
 /// `ref_price`: current mark for market orders (sizing USD + notional check); ignored for limits.
@@ -120,7 +115,7 @@ pub(crate) fn build(req: &OrderRequest, m: &MarketMeta, ref_price: Decimal, buil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {

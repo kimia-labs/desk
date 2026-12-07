@@ -24,17 +24,18 @@ use tokio::sync::{mpsc, watch};
 pub use canonical::{canonical, message as signing_message};
 pub use funds::{AccountMeta, DepositConfig, Instruction};
 
+use canonical::Built;
 use parse::MarketMeta;
-use rest::Rest;
+use rest::{Prio, Rest};
 
 pub const MAINNET_REST: &str = "https://api.pacifica.fi/api/v1";
 pub const MAINNET_WS: &str = "wss://ws.pacifica.fi/ws";
 pub const TESTNET_REST: &str = "https://test-api.pacifica.fi/api/v1";
 pub const TESTNET_WS: &str = "wss://test-ws.pacifica.fi/ws";
 
-/// Short replay window for trading ops; account ops get more room for Touch ID.
-const ORDER_EXPIRY_MS: i64 = 10_000;
-const ACCOUNT_EXPIRY_MS: i64 = 30_000;
+/// Signature validity. Room for limiter wait is excluded (credits taken before signing);
+/// a slow Touch ID prompt triggers a re-sign (`signed_body_fresh`).
+const EXPIRY_MS: i64 = 30_000;
 const MARKETS_TTL: Duration = Duration::from_secs(3600);
 const INTERVALS: [&str; 11] = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d"];
 
@@ -136,20 +137,19 @@ impl Pacifica {
             .collect())
     }
 
-    /// Sign + POST. `account` is the main wallet; a different signer is sent as the agent.
-    /// Trades get a short expiry; setup/funds ops more room for Touch ID.
+    /// Credits first, then sign with a fresh timestamp (after Touch ID), then POST.
+    /// `account` is the main wallet; a different signer is sent as the agent.
     pub(crate) async fn signed_post(
         &self,
-        path: &str,
-        op: &str,
-        data: Map<String, Value>,
+        req: Built,
         account: Pubkey,
         signer: &dyn Signer,
         purpose: SignPurpose,
+        prio: Prio,
     ) -> Result<Value> {
-        let expiry = if purpose == SignPurpose::Trade { ORDER_EXPIRY_MS } else { ACCOUNT_EXPIRY_MS };
-        let body = canonical::signed_body(op, data, account, signer, purpose, self.rest.now_ms(), expiry).await?;
-        self.rest.post(path, &body).await
+        self.rest.acquire(req.path, prio).await?;
+        let (body, _ts) = canonical::signed_body_fresh(&req, account, signer, purpose, EXPIRY_MS, || self.rest.now_ms()).await?;
+        self.rest.post(req.path, &body).await
     }
 
     /// Full REST account state (also seeds the WS account stream).
@@ -185,9 +185,11 @@ impl Pacifica {
             let mut d = Map::new();
             d.insert("symbol".into(), m.symbol.clone().into());
             d.insert("leverage".into(), lev.into());
-            self.signed_post("/account/leverage", "update_leverage", d, account, signer, SignPurpose::Trade).await?;
+            let op = Built { path: "/account/leverage", op: "update_leverage", data: d };
+            self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Write).await?;
         }
-        self.signed_post(built.path, built.op, built.data, account, signer, SignPurpose::Trade).await
+        let prio = if req.reduce_only { Prio::Critical } else { Prio::Write };
+        self.signed_post(built, account, signer, SignPurpose::Trade, prio).await
     }
 
     async fn lookup(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
@@ -312,7 +314,8 @@ impl Venue for Pacifica {
         d.insert("symbol".into(), symbol.into());
         d.insert(id.0.into(), id.1);
         let account = self.account_for(signer);
-        self.signed_post("/orders/cancel", "cancel_order", d, account, signer, SignPurpose::Trade).await?;
+        let op = Built { path: "/orders/cancel", op: "cancel_order", data: d };
+        self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Critical).await?;
         Ok(())
     }
 
