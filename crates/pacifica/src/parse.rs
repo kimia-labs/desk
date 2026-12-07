@@ -307,6 +307,7 @@ impl AccountState {
                     liq_px: p.liq.filter(|l| *l > 0.0),
                     equity_usd: margin + u_pnl,
                     claimable: None,
+                    position_pubkey: None,
                 }
             })
             .collect();

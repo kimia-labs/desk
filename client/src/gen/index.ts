@@ -25,7 +25,11 @@ entry: number, mark: number, uPnl: number, margin: number, liqPx?: number, equit
 /**
  * Predictions: resolved in the holder's favour and not yet claimed.
  */
-claimable?: boolean, };
+claimable?: boolean, 
+/**
+ * Predictions: on-chain position account (Jupiter Predict position PDA), used for claim / sell.
+ */
+positionPubkey?: string, };
 
 export type OpenOrder = { venue: VenueId, symbol: string, side: OrderSide, 
 /**

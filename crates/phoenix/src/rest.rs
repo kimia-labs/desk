@@ -396,6 +396,7 @@ pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>
                 liq_px,
                 equity_usd: margin + u_pnl,
                 claimable: None,
+                position_pubkey: None,
             });
         }
     }

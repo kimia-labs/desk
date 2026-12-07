@@ -62,6 +62,9 @@ pub struct Position {
     /// Predictions: resolved in the holder's favour and not yet claimed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claimable: Option<bool>,
+    /// Predictions: on-chain position account (Jupiter Predict position PDA), used for claim / sell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_pubkey: Option<String>,
 }
 
 /// A resting (perps) or pending (Jupiter Predict) order.
@@ -267,6 +270,7 @@ mod tests {
                 liq_px: None,
                 equity_usd: 5.0,
                 claimable: Some(true),
+                position_pubkey: Some("Pos1".into()),
             }],
             open_orders: vec![],
             collateral_usd: None,
@@ -285,6 +289,7 @@ mod tests {
         assert_eq!(p["side"], "yes");
         assert!(p.get("liqPx").is_none());
         assert_eq!(p["claimable"], true);
+        assert_eq!(p["positionPubkey"], "Pos1");
         assert_eq!(v["openOrders"], serde_json::json!([]));
         assert_eq!(Market::make_id(VenueId::Phoenix, "SOL"), "phoenix:SOL");
     }
