@@ -19,6 +19,11 @@ async function run(what: string, command: () => Promise<void>): Promise<boolean>
     return true;
   } catch (e) {
     const err = toErrorDto(e);
+    // sent but unconfirmed: a blind retry can do it twice
+    if (err.kind === "unknown") {
+      toast.warning(`${what}: no confirmation. It may have gone through; check before trying again.`, { duration: Infinity });
+      return false;
+    }
     if (err.code === BETA_CODE) useUi.getState().setVenueGate("pacifica", "beta_required");
     toast.error(`${what} failed: ${err.message}`);
     return false;
@@ -34,6 +39,15 @@ export async function claimPacificaBeta(code: string): Promise<boolean> {
   toast.success("Pacifica beta access unlocked");
   return true;
 }
+
+export async function withdrawPacifica(amount: string): Promise<boolean> {
+  if (!(await run(`Withdraw ${amount} USDC from Pacifica`, () => source.pacificaWithdraw(amount)))) return false;
+  toast.success(`Withdraw of ${amount} USDC requested`);
+  return true;
+}
+
+/** Deposit stays off until Pacifica confirms the deposit program id. */
+export const PACIFICA_DEPOSIT_BLOCKED = "Coming soon: waiting on Pacifica to confirm the deposit program";
 
 export async function activatePhoenix() {
   if (!(await run("Activate Phoenix", () => source.phoenixRegister()))) return;

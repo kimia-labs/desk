@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use desk_jup_predict::JupPredict;
-use desk_model::{Pubkey, Result, Signer, Venue};
+use desk_model::{Decimal, Pubkey, Result, Signer, Venue};
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
 use tauri::Manager;
@@ -51,6 +51,9 @@ impl Setup for Live {
     }
     async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()> {
         self.pacifica.claim_access_code(main, code).await
+    }
+    async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()> {
+        self.pacifica.withdraw(main, amount).await
     }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         self.pacifica.set_main_account(main);
@@ -158,6 +161,7 @@ pub fn run() {
             commands::phoenix_register,
             commands::pacifica_bind_agent,
             commands::pacifica_claim_access,
+            commands::pacifica_withdraw,
             commands::jupiter_claim,
         ])
         .build(tauri::generate_context!())
