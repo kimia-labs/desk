@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["client/src-tauri", "crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+# Shared versions. Crates use `dep.workspace = true` so versions never drift.
+[workspace.dependencies]
+desk-model = { path = "crates/model" }
+async-trait = "0.1"
+bs58 = "0.5"
+rust_decimal = { version = "1", features = ["serde-with-str"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

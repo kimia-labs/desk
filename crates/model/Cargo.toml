@@ -1,0 +1,16 @@
+[package]
+name = "desk-model"
+description = "Shared data shapes + Venue/Signer contracts for Desk. Depends on no other desk crate."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bs58.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

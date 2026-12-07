@@ -1,0 +1,249 @@
+use serde::{Deserialize, Serialize};
+
+/// Which venue. Serialized as "pacifica" | "phoenix" | "jupiter_predict".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueId {
+    Pacifica,
+    Phoenix,
+    JupiterPredict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VenueStatus {
+    Ok,
+    Stale,
+    Disconnected,
+    NeedsKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarketKind {
+    Perp,
+    Prediction,
+    Spot,
+}
+
+/// Perps: long | short. Predictions: the outcome held, yes | no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Long,
+    Short,
+    Yes,
+    No,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Position {
+    pub venue: VenueId,
+    pub kind: MarketKind,
+    /// Canonical coin for perps ("SOL"), market id for predictions.
+    pub symbol: String,
+    pub side: Side,
+    /// Perps: base units. Predictions: shares.
+    pub size: f64,
+    /// Perps: USD price. Predictions: price per share 0–1.
+    pub entry: f64,
+    pub mark: f64,
+    pub u_pnl: f64,
+    pub margin: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liq_px: Option<f64>,
+    pub equity_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VenueAccount {
+    pub venue: VenueId,
+    pub status: VenueStatus,
+    pub equity_usd: f64,
+    pub u_pnl: f64,
+    pub positions: Vec<Position>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collateral_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub available_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_used_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Desk {
+    pub total_equity_usd: f64,
+    pub u_pnl: f64,
+    pub venues: Vec<VenueAccount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Market {
+    /// Unique: "{venue}:{symbol}".
+    pub id: String,
+    pub venue: VenueId,
+    pub kind: MarketKind,
+    /// Canonical coin for perps ("SOL"), market id for predictions.
+    pub symbol: String,
+    /// Venue display name: "SOL-PERP", or the question for predictions.
+    pub name: String,
+    /// Decimals shown for prices.
+    pub decimals: u32,
+    pub tick: f64,
+    /// Size step (base units). Absent for predictions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lot: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_leverage: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+}
+
+impl Market {
+    pub fn make_id(venue: VenueId, symbol: &str) -> String {
+        format!("{}:{symbol}", venue.as_str())
+    }
+}
+
+impl VenueId {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VenueId::Pacifica => "pacifica",
+            VenueId::Phoenix => "phoenix",
+            VenueId::JupiterPredict => "jupiter_predict",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ticker {
+    pub market_id: String,
+    /// Perps: USD. Predictions: Yes price 0–1.
+    pub last: f64,
+    /// Fraction: 0.0076 = +0.76%.
+    pub change24h: f64,
+    pub high24h: f64,
+    pub low24h: f64,
+    pub volume24h: f64,
+    /// Hourly funding as a fraction, perps only. Positive = longs pay shorts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_long: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub funding_short: Option<f64>,
+    /// Unix ms.
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Level {
+    pub price: f64,
+    pub size: f64,
+    pub venue: VenueId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Book {
+    /// Best first.
+    pub bids: Vec<Level>,
+    /// Best first.
+    pub asks: Vec<Level>,
+    /// Unix ms.
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Candle {
+    /// Unix seconds, bar open.
+    pub time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PredictionOutcome {
+    pub market_id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PredictionEvent {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    /// Unix ms.
+    pub ends_at: i64,
+    pub volume_usd: f64,
+    pub source: String,
+    pub outcomes: Vec<PredictionOutcome>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// JSON must match client/src/model.ts exactly.
+    #[test]
+    fn json_matches_ts_model() {
+        let acct = VenueAccount {
+            venue: VenueId::JupiterPredict,
+            status: VenueStatus::NeedsKey,
+            equity_usd: 1.5,
+            u_pnl: -0.25,
+            positions: vec![Position {
+                venue: VenueId::JupiterPredict,
+                kind: MarketKind::Prediction,
+                symbol: "m1".into(),
+                side: Side::Yes,
+                size: 10.0,
+                entry: 0.4,
+                mark: 0.5,
+                u_pnl: 1.0,
+                margin: 0.0,
+                liq_px: None,
+                equity_usd: 5.0,
+            }],
+            collateral_usd: None,
+            available_usd: Some(2.0),
+            margin_used_usd: None,
+        };
+        let v = serde_json::to_value(&acct).unwrap();
+        assert_eq!(v["venue"], "jupiter_predict");
+        assert_eq!(v["status"], "needs_key");
+        assert_eq!(v["equityUsd"], 1.5);
+        assert_eq!(v["uPnl"], -0.25);
+        assert_eq!(v["availableUsd"], 2.0);
+        assert!(v.get("collateralUsd").is_none());
+        let p = &v["positions"][0];
+        assert_eq!(p["kind"], "prediction");
+        assert_eq!(p["side"], "yes");
+        assert!(p.get("liqPx").is_none());
+        assert_eq!(Market::make_id(VenueId::Phoenix, "SOL"), "phoenix:SOL");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsItem {
+    pub id: String,
+    pub source: String,
+    pub title: String,
+    pub url: String,
+    pub coins: Vec<String>,
+    /// Unix ms.
+    pub published_at: i64,
+}
