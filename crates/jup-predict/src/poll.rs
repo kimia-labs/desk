@@ -22,7 +22,11 @@ fn period(sub: &Subscription) -> Duration {
 
 /// Requests one poll costs (account = positions + pending orders).
 fn cost(sub: &Subscription) -> f64 {
-    if matches!(sub, Subscription::Account { .. }) { 2.0 } else { 1.0 }
+    if matches!(sub, Subscription::Account { .. }) {
+        2.0
+    } else {
+        1.0
+    }
 }
 
 /// Share of the request budget polling may use; the rest stays free for trades and events.
@@ -31,7 +35,9 @@ const POLL_SHARE: f64 = 0.7;
 /// Multiplier on every period so that the whole subscription set fits `POLL_SHARE` of `rps`.
 pub(crate) fn cadence_scale<'a>(subs: impl Iterator<Item = &'a Subscription>, rps: f64) -> f64 {
     let slow = (1.0 / rps).max(1.0);
-    let demand: f64 = subs.map(|s| cost(s) / (period(s).as_secs_f64() * slow)).sum();
+    let demand: f64 = subs
+        .map(|s| cost(s) / (period(s).as_secs_f64() * slow))
+        .sum();
     (demand / (rps * POLL_SHARE)).max(1.0)
 }
 
@@ -47,25 +53,41 @@ pub(crate) fn backoff(errors: u32) -> Duration {
 async fn fetch(v: &JupPredict, sub: &Subscription) -> Result<Option<Event>> {
     Ok(Some(match sub {
         Subscription::Ticker { symbol } => Event::Ticker(v.ticker(symbol).await?),
-        Subscription::Book { symbol } => {
-            Event::Book { market_id: Market::make_id(VenueId::JupiterPredict, symbol), book: v.book(symbol).await? }
-        }
+        Subscription::Book { symbol } => Event::Book {
+            market_id: Market::make_id(VenueId::JupiterPredict, symbol),
+            book: v.book(symbol).await?,
+        },
         Subscription::Account { owner } => Event::Account(v.account(owner).await?),
         Subscription::Candles { symbol, interval } => {
             let step = api::interval_secs(interval).unwrap_or(300);
             let now = now_ms() / 1000;
-            let Some(candle) = v.candles(symbol, interval, now - 2 * step, now).await?.pop() else {
+            let Some(candle) = v
+                .candles(symbol, interval, now - 2 * step, now)
+                .await?
+                .pop()
+            else {
                 return Ok(None);
             };
-            Event::Candle { market_id: Market::make_id(VenueId::JupiterPredict, symbol), interval: interval.clone(), candle }
+            Event::Candle {
+                market_id: Market::make_id(VenueId::JupiterPredict, symbol),
+                interval: interval.clone(),
+                candle,
+            }
         }
     }))
 }
 
-pub(crate) async fn run(v: &JupPredict, mut subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) -> Result<()> {
+pub(crate) async fn run(
+    v: &JupPredict,
+    mut subs: watch::Receiver<Vec<Subscription>>,
+    tx: mpsc::Sender<Event>,
+) -> Result<()> {
     let slow = (1.0 / v.cfg.rps()).max(1.0);
     let stale_after = Duration::from_secs_f64(30.0 * slow);
-    let status_ev = |status| Event::Status { venue: VenueId::JupiterPredict, status };
+    let status_ev = |status| Event::Status {
+        venue: VenueId::JupiterPredict,
+        status,
+    };
     // sub → (next due, consecutive errors)
     let mut due: HashMap<Subscription, (Instant, u32)> = HashMap::new();
     let mut last_ok = Instant::now();
@@ -77,7 +99,10 @@ pub(crate) async fn run(v: &JupPredict, mut subs: watch::Receiver<Vec<Subscripti
             due.entry(s).or_insert((Instant::now(), 0));
         }
         let scale = cadence_scale(due.keys(), v.cfg.rps());
-        let next = due.iter().min_by_key(|(s, (at, _))| (*at, rank(s))).map(|(s, (at, _))| (s.clone(), *at));
+        let next = due
+            .iter()
+            .min_by_key(|(s, (at, _))| (*at, rank(s)))
+            .map(|(s, (at, _))| (s.clone(), *at));
         let wake = match &next {
             Some((_, at)) if status != Some(VenueStatus::Stale) => (*at).min(last_ok + stale_after),
             Some((_, at)) => *at,
@@ -91,7 +116,8 @@ pub(crate) async fn run(v: &JupPredict, mut subs: watch::Receiver<Vec<Subscripti
             _ = tx.closed() => return Ok(()),
             _ = tokio::time::sleep_until(wake) => {}
         }
-        if !due.is_empty() && last_ok.elapsed() >= stale_after && status != Some(VenueStatus::Stale) {
+        if !due.is_empty() && last_ok.elapsed() >= stale_after && status != Some(VenueStatus::Stale)
+        {
             status = Some(VenueStatus::Stale);
             if tx.send(status_ev(VenueStatus::Stale)).await.is_err() {
                 return Ok(());
@@ -102,7 +128,9 @@ pub(crate) async fn run(v: &JupPredict, mut subs: watch::Receiver<Vec<Subscripti
             continue;
         }
         let res = fetch(v, &sub).await;
-        let Some(slot) = due.get_mut(&sub) else { continue };
+        let Some(slot) = due.get_mut(&sub) else {
+            continue;
+        };
         match res {
             Ok(ev) => {
                 last_ok = Instant::now();
@@ -147,15 +175,31 @@ mod tests {
 
     #[test]
     fn cadence_scales_with_subscription_count() {
-        let books = |n: usize| (0..n).map(|i| Subscription::Book { symbol: format!("m{i}") }).collect::<Vec<_>>();
+        let books = |n: usize| {
+            (0..n)
+                .map(|i| Subscription::Book {
+                    symbol: format!("m{i}"),
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(cadence_scale(books(0).iter(), 0.5), 1.0);
-        assert_eq!(cadence_scale(books(1).iter(), 0.5), 1.0, "one book every 6s fits 0.5 rps");
+        assert_eq!(
+            cadence_scale(books(1).iter(), 0.5),
+            1.0,
+            "one book every 6s fits 0.5 rps"
+        );
         for (n, rps) in [(10, 0.5), (40, 0.5), (40, 1.0), (200, 10.0)] {
             let subs = books(n);
             let k = cadence_scale(subs.iter(), rps);
             let slow = (1.0 / rps).max(1.0);
-            let used: f64 = subs.iter().map(|s| cost(s) / (period(s).as_secs_f64() * slow * k)).sum();
-            assert!(used <= rps * POLL_SHARE + 1e-9, "{n} subs @ {rps} rps uses {used}");
+            let used: f64 = subs
+                .iter()
+                .map(|s| cost(s) / (period(s).as_secs_f64() * slow * k))
+                .sum();
+            assert!(
+                used <= rps * POLL_SHARE + 1e-9,
+                "{n} subs @ {rps} rps uses {used}"
+            );
         }
         assert!(cadence_scale(books(40).iter(), 0.5) > cadence_scale(books(10).iter(), 0.5));
     }
@@ -163,6 +207,9 @@ mod tests {
     #[test]
     fn account_ranks_first() {
         let owner = desk_model::Pubkey([0; 32]);
-        assert!(rank(&Subscription::Account { owner }) < rank(&Subscription::Book { symbol: "x".into() }));
+        assert!(
+            rank(&Subscription::Account { owner })
+                < rank(&Subscription::Book { symbol: "x".into() })
+        );
     }
 }

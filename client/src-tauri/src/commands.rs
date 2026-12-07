@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use desk_model::{
-    Book, Candle, Desk, Market, OrderRequest, OrderResult, PredictionEvent, Ticker, VenueAccount, VenueId,
+    Book, Candle, Desk, Market, OrderRequest, OrderResult, PredictionEvent, Ticker, VenueAccount,
+    VenueId,
 };
 use tauri::State;
 use tauri::ipc::Channel;
@@ -49,7 +50,14 @@ pub async fn book(app: S<'_>, venue: VenueId, symbol: String) -> R<Book> {
 }
 
 #[tauri::command]
-pub async fn candles(app: S<'_>, venue: VenueId, symbol: String, interval: String, from: i64, to: i64) -> R<Vec<Candle>> {
+pub async fn candles(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    interval: String,
+    from: i64,
+    to: i64,
+) -> R<Vec<Candle>> {
     Ok(app.candles(venue, &symbol, &interval, from, to).await?)
 }
 
@@ -69,7 +77,12 @@ pub async fn place_order(app: S<'_>, venue: VenueId, req: OrderRequest) -> R<Ord
 }
 
 #[tauri::command]
-pub async fn cancel_order(app: S<'_>, venue: VenueId, symbol: String, venue_order_id: String) -> R<()> {
+pub async fn cancel_order(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    venue_order_id: String,
+) -> R<()> {
     Ok(app.cancel_order(venue, &symbol, &venue_order_id).await?)
 }
 

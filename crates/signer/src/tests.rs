@@ -27,7 +27,11 @@ impl Vault for Arc<FakeVault> {
         Ok(())
     }
     fn seal(&self, plain: &[u8]) -> Result<Secret<Vec<u8>>> {
-        Ok(Secret::new([1].into_iter().chain(plain.iter().map(|b| b ^ 0x5a)).collect()))
+        Ok(Secret::new(
+            [1].into_iter()
+                .chain(plain.iter().map(|b| b ^ 0x5a))
+                .collect(),
+        ))
     }
     fn open(&self, blob: &[u8], _reason: &str) -> Result<Secret<Vec<u8>>> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
@@ -126,7 +130,11 @@ fn approve_deposit_withdraw_always_prompt_and_never_open_window() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
     r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
-    for p in [SignPurpose::Approve, SignPurpose::Deposit, SignPurpose::Withdraw] {
+    for p in [
+        SignPurpose::Approve,
+        SignPurpose::Deposit,
+        SignPurpose::Withdraw,
+    ] {
         r.sign(p).unwrap();
     }
     assert_eq!(r.prompts(), 3);
@@ -143,7 +151,8 @@ fn lock_wipes_unlocked_keys() {
     r.ks.create(PACIFICA_AGENT).unwrap();
     r.ks.set_mode(TouchIdMode::Window { minutes: 5 }).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
-    r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade).unwrap();
+    r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade)
+        .unwrap();
     assert_eq!(r.cached(), 2);
     r.ks.lock();
     assert_eq!(r.cached(), 0);
@@ -171,14 +180,20 @@ fn window_bounds() {
     assert!(r.ks.set_mode(TouchIdMode::Window { minutes: 61 }).is_err());
     let m: TouchIdMode = serde_json::from_str(r#"{"mode":"window","minutes":15}"#).unwrap();
     assert_eq!(m, TouchIdMode::Window { minutes: 15 });
-    assert_eq!(serde_json::to_string(&TouchIdMode::EveryTrade).unwrap(), r#"{"mode":"every_trade"}"#);
+    assert_eq!(
+        serde_json::to_string(&TouchIdMode::EveryTrade).unwrap(),
+        r#"{"mode":"every_trade"}"#
+    );
 }
 
 #[test]
 fn import_export_delete_and_no_overwrite() {
     let r = Rig::new();
     let pk = r.ks.import(MAIN, ALL_ALL).unwrap();
-    assert_eq!(pk.to_string(), "14CCvQzQzHCVgZM3j9soPnXuJXh1RmCfwLVUcdfbZVBS");
+    assert_eq!(
+        pk.to_string(),
+        "14CCvQzQzHCVgZM3j9soPnXuJXh1RmCfwLVUcdfbZVBS"
+    );
     assert!(r.ks.create(MAIN).is_err(), "never overwrite a key");
     assert!(r.ks.import_watch_only(MAIN, &pk.to_string()).is_err());
 
@@ -186,7 +201,11 @@ fn import_export_delete_and_no_overwrite() {
     r.sign(SignPurpose::Trade).unwrap();
     let exported = r.ks.export(MAIN).unwrap();
     let _ = r.ks.export(MAIN).unwrap();
-    assert_eq!(r.prompts(), 3, "export always prompts, even inside a window");
+    assert_eq!(
+        r.prompts(),
+        3,
+        "export always prompts, even inside a window"
+    );
     assert!(!format!("{exported:?}").contains(exported.expose().as_str()));
 
     r.ks.delete(MAIN).unwrap();
@@ -198,7 +217,9 @@ fn import_export_delete_and_no_overwrite() {
 #[test]
 fn watch_only_cannot_sign() {
     let r = Rig::new();
-    let pk = r.ks.import_watch_only(MAIN, "14CCvQzQzHCVgZM3j9soPnXuJXh1RmCfwLVUcdfbZVBS").unwrap();
+    let pk =
+        r.ks.import_watch_only(MAIN, "14CCvQzQzHCVgZM3j9soPnXuJXh1RmCfwLVUcdfbZVBS")
+            .unwrap();
     assert_eq!(r.ks.pubkey(MAIN).unwrap(), Some(pk));
     assert!(!r.ks.can_sign(MAIN).unwrap());
     assert!(r.sign(SignPurpose::Trade).is_err());
@@ -240,7 +261,8 @@ async fn signer_trait_signs_verifiable_ed25519() {
     assert_eq!(signer.pubkey(), pk);
     let sig = signer.sign(b"{\"a\":1}", SignPurpose::Trade).await.unwrap();
     let vk = VerifyingKey::from_bytes(&pk.0).unwrap();
-    vk.verify(b"{\"a\":1}", &ed25519_dalek::Signature::from_bytes(&sig.0)).unwrap();
+    vk.verify(b"{\"a\":1}", &ed25519_dalek::Signature::from_bytes(&sig.0))
+        .unwrap();
     assert!(r.ks.signer("nope").is_err());
 }
 
@@ -294,9 +316,15 @@ async fn old_signer_refuses_recreated_key() {
     old.sign(b"m", SignPurpose::Trade).await.unwrap();
     r.ks.delete(MAIN).unwrap();
     r.ks.create(MAIN).unwrap();
-    assert!(old.sign(b"m", SignPurpose::Trade).await.is_err(), "fresh open path");
+    assert!(
+        old.sign(b"m", SignPurpose::Trade).await.is_err(),
+        "fresh open path"
+    );
     r.ks.sign_blocking(MAIN, b"m", SignPurpose::Trade).unwrap(); // caches new key
-    assert!(old.sign(b"m", SignPurpose::Trade).await.is_err(), "cached path");
+    assert!(
+        old.sign(b"m", SignPurpose::Trade).await.is_err(),
+        "cached path"
+    );
 }
 
 /// #1: weaker (dev fallback) blobs are re-sealed with the current protection on first open.
@@ -313,7 +341,11 @@ fn stale_blob_is_resealed_on_open() {
     r.sign(SignPurpose::Trade).unwrap();
     let blob = r.vault.get("key:main").unwrap().unwrap();
     assert_eq!(blob.expose()[0], 1, "re-sealed");
-    assert_ne!(&blob.expose()[1..33], seed.expose(), "no plaintext seed left");
+    assert_ne!(
+        &blob.expose()[1..33],
+        seed.expose(),
+        "no plaintext seed left"
+    );
     r.sign(SignPurpose::Trade).unwrap();
 }
 
@@ -331,7 +363,10 @@ async fn swapped_items_are_rejected() {
     assert!(r.sign(SignPurpose::Trade).is_err(), "key swapped, pub not");
 
     r.vault.set("pub:main", other_pub.expose()).unwrap();
-    assert!(signer.sign(b"m", SignPurpose::Trade).await.is_err(), "both swapped, old signer");
+    assert!(
+        signer.sign(b"m", SignPurpose::Trade).await.is_err(),
+        "both swapped, old signer"
+    );
 
     // Blob whose embedded pubkey disagrees with its seed.
     let mut bad = r.vault.get("key:main").unwrap().unwrap().expose().clone();

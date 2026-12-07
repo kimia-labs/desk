@@ -84,13 +84,24 @@ impl Auth {
     /// Full login. Prompts Touch ID via the signer.
     pub async fn login(&self, http: &Http, signer: &dyn Signer) -> Result<String> {
         let pk = signer.pubkey().to_string();
-        let n: Nonce = http.get(&format!("/v1/auth/nonce?wallet_pubkey={pk}")).await?;
+        let n: Nonce = http
+            .get(&format!("/v1/auth/nonce?wallet_pubkey={pk}"))
+            .await?;
         if !n.message.contains(&pk) {
             return Err(Error::Auth("nonce message is not for this wallet".into()));
         }
-        let sig = signer.sign(n.message.as_bytes(), SignPurpose::Login).await?;
-        let req = LoginReq { wallet_pubkey: pk, signature: sig.to_base58(), nonce_id: &n.nonce_id };
-        let t: Tokens = http.post("/v1/auth/login/wallet", &req, None).await.map_err(auth_err)?;
+        let sig = signer
+            .sign(n.message.as_bytes(), SignPurpose::Login)
+            .await?;
+        let req = LoginReq {
+            wallet_pubkey: pk,
+            signature: sig.to_base58(),
+            nonce_id: &n.nonce_id,
+        };
+        let t: Tokens = http
+            .post("/v1/auth/login/wallet", &req, None)
+            .await
+            .map_err(auth_err)?;
         let s = Session::from_tokens(t, Instant::now());
         let tok = s.access_token.clone();
         *self.session.lock().await = Some(s);
@@ -104,7 +115,10 @@ impl Auth {
             Need::Valid => return Ok(guard.as_ref().expect("valid").access_token.clone()),
             Need::Refresh => {
                 let rt = guard.as_ref().expect("refresh").refresh_token.clone();
-                match http.post::<Tokens, _>("/v1/auth/refresh", &RefreshReq { refresh_token: &rt }, None).await {
+                match http
+                    .post::<Tokens, _>("/v1/auth/refresh", &RefreshReq { refresh_token: &rt }, None)
+                    .await
+                {
                     Ok(t) => {
                         let s = Session::from_tokens(t, Instant::now());
                         let tok = s.access_token.clone();
@@ -112,7 +126,9 @@ impl Auth {
                         return Ok(tok);
                     }
                     // Terminal: invalid_refresh_token | refresh_expired | session_missing.
-                    Err(Error::Http { status, .. }) if (400..500).contains(&status) => *guard = None,
+                    Err(Error::Http { status, .. }) if (400..500).contains(&status) => {
+                        *guard = None
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -127,7 +143,11 @@ impl Auth {
 
     /// Current refresh token, for the app to keep in the Keychain.
     pub async fn refresh_token(&self) -> Option<String> {
-        self.session.lock().await.as_ref().map(|s| s.refresh_token.clone())
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.refresh_token.clone())
     }
 
     /// Restore from the Keychain; the next `access_token` call refreshes it.
@@ -162,8 +182,14 @@ mod tests {
         let now = Instant::now();
         let s = Session::from_tokens(t, now);
         assert_eq!(need(Some(&s), now), Need::Valid);
-        assert_eq!(need(Some(&s), now + Duration::from_secs(790)), Need::Refresh);
-        assert_eq!(need(Some(&s), now + Duration::from_secs(604_800)), Need::Login);
+        assert_eq!(
+            need(Some(&s), now + Duration::from_secs(790)),
+            Need::Refresh
+        );
+        assert_eq!(
+            need(Some(&s), now + Duration::from_secs(604_800)),
+            Need::Login
+        );
         assert_eq!(need(None, now), Need::Login);
     }
 

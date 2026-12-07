@@ -31,7 +31,10 @@ async fn live_markets_book_candles() {
     assert!(!b.bids.is_empty() && !b.asks.is_empty());
     assert!(b.bids[0].price < b.asks[0].price, "crossed book");
 
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
     let c = p.candles("SOL", "1h", now - 6 * 3600, now).await.unwrap();
     assert!(c.len() >= 4, "{}", c.len());
     assert!(c.windows(2).all(|w| w[1].time - w[0].time == 3600));
@@ -44,18 +47,33 @@ async fn live_tickers_and_funding_units() {
     let sol = t.iter().find(|t| t.market_id == "phoenix:SOL").unwrap();
     assert!(sol.last > 1.0);
     // Hourly fraction: |rate| well under 0.5%/h for SOL.
-    assert!(sol.funding_long.unwrap().abs() < 0.005, "{:?}", sol.funding_long);
+    assert!(
+        sol.funding_long.unwrap().abs() < 0.005,
+        "{:?}",
+        sol.funding_long
+    );
 }
 
 #[tokio::test]
 #[ignore = "live mainnet"]
 async fn live_trader_state() {
     let p = px();
-    let a = p.account(&Pubkey::from_base58(ACTIVE_TRADER).unwrap()).await.unwrap();
-    println!("equity {} upnl {} positions {}", a.equity_usd, a.u_pnl, a.positions.len());
+    let a = p
+        .account(&Pubkey::from_base58(ACTIVE_TRADER).unwrap())
+        .await
+        .unwrap();
+    println!(
+        "equity {} upnl {} positions {}",
+        a.equity_usd,
+        a.u_pnl,
+        a.positions.len()
+    );
     assert!(a.collateral_usd.unwrap() > 0.0);
     let random = Pubkey([0x5a; 32]);
-    assert!(matches!(p.account(&random).await, Err(desk_model::Error::NotOnboarded)));
+    assert!(matches!(
+        p.account(&random).await,
+        Err(desk_model::Error::NotOnboarded)
+    ));
 }
 
 #[tokio::test]
@@ -64,8 +82,12 @@ async fn live_ws_book_snapshot() {
     let p = px();
     p.markets().await.unwrap();
     let (stx, srx) = watch::channel(vec![
-        Subscription::Book { symbol: "SOL".into() },
-        Subscription::Ticker { symbol: "SOL".into() },
+        Subscription::Book {
+            symbol: "SOL".into(),
+        },
+        Subscription::Ticker {
+            symbol: "SOL".into(),
+        },
     ]);
     let (tx, mut rx) = mpsc::channel(64);
     let got = async {
@@ -78,7 +100,10 @@ async fn live_ws_book_snapshot() {
                     book = true;
                 }
                 Event::Ticker(t) => ticker |= t.market_id == "phoenix:SOL",
-                Event::Status { status: VenueStatus::Ok, .. } => ok = true,
+                Event::Status {
+                    status: VenueStatus::Ok,
+                    ..
+                } => ok = true,
                 _ => {}
             }
             if book && ticker && ok {
@@ -113,18 +138,32 @@ async fn live_simulate_orders() {
         leverage: None,
     };
     let below = Decimal::from_f64_retain(mid * 0.98).unwrap().round_dp(2);
-    let post = req(OrderKind::Limit { price: below, tif: TimeInForce::PostOnly }, OrderSide::Buy);
+    let post = req(
+        OrderKind::Limit {
+            price: below,
+            tif: TimeInForce::PostOnly,
+        },
+        OrderSide::Buy,
+    );
     match p.simulate_order(&post, &owner).await {
         Ok(cu) => println!("post-only sim ok, {cu} CU"),
         Err(e) => println!("post-only sim rejected: {e}"),
     }
-    let mkt = req(OrderKind::Market { slippage_bps: Some(50) }, OrderSide::Buy);
+    let mkt = req(
+        OrderKind::Market {
+            slippage_bps: Some(50),
+        },
+        OrderSide::Buy,
+    );
     match p.simulate_order(&mkt, &owner).await {
         Ok(cu) => println!("market sim ok, {cu} CU"),
         Err(e) => println!("market sim rejected: {e}"),
     }
     // A wallet with no trader account must fail on-chain with a typed error, not a decode error.
-    let e = p.simulate_order(&post, &Pubkey([0x5a; 32])).await.unwrap_err();
+    let e = p
+        .simulate_order(&post, &Pubkey([0x5a; 32]))
+        .await
+        .unwrap_err();
     println!("random wallet sim: {e}");
     assert!(matches!(e, desk_model::Error::Rejected { .. }), "{e:?}");
 }
@@ -134,11 +173,21 @@ async fn live_simulate_orders() {
 #[ignore = "live mainnet"]
 async fn live_build_register_for_random_wallet() {
     let mut seed = [0u8; 32];
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     seed[..16].copy_from_slice(&n.to_le_bytes());
-    let pk = Pubkey(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+    let pk = Pubkey(
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes(),
+    );
     let r = px().build_register_tx(&pk).await.unwrap();
-    assert_eq!(r.message.header.num_required_signatures, 2, "payer + Phoenix onboarder");
+    assert_eq!(
+        r.message.header.num_required_signatures, 2,
+        "payer + Phoenix onboarder"
+    );
     assert_eq!(r.message.account_keys[0].to_bytes(), pk.0);
     assert!(!r.trader_pda.is_empty());
 }
@@ -154,7 +203,10 @@ async fn live_priority_fee() {
     let rpc = desk_phoenix::tx::Rpc::new(&url);
     let accts = vec!["71Si24E4uc3oCaPbPZTozC1ptSNNqygjjebxSmErSsC2".to_string()];
     let r = rpc
-        .call("getPriorityFeeEstimate", serde_json::json!([{"accountKeys": accts, "options": {"priorityLevel": "High"}}]))
+        .call(
+            "getPriorityFeeEstimate",
+            serde_json::json!([{"accountKeys": accts, "options": {"priorityLevel": "High"}}]),
+        )
         .await
         .unwrap();
     assert!(desk_phoenix::tx::parse_helius_fee(&r).is_some(), "{r}");

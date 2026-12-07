@@ -28,13 +28,17 @@ const BACKOFF_CAP_MS: u64 = 30_000;
 
 /// Equal jitter: half the exponential delay fixed, half random. `r` is any random u64.
 pub(crate) fn backoff(attempt: u32, r: u64) -> Duration {
-    let exp = BACKOFF_BASE_MS.saturating_mul(1u64 << attempt.min(16)).min(BACKOFF_CAP_MS);
+    let exp = BACKOFF_BASE_MS
+        .saturating_mul(1u64 << attempt.min(16))
+        .min(BACKOFF_CAP_MS);
     let half = exp / 2;
     Duration::from_millis(half + r % (half + 1))
 }
 
 fn random() -> u64 {
-    std::collections::hash_map::RandomState::new().build_hasher().finish()
+    std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish()
 }
 
 /// What the desired subscriptions mean on the wire, plus routing for incoming data.
@@ -69,7 +73,9 @@ impl WsState {
                 }
                 Subscription::Candles { symbol, interval } => {
                     self.candles.insert((symbol.clone(), interval.clone()));
-                    wire.insert(json!({"source":"candle","symbol":symbol,"interval":interval}).to_string());
+                    wire.insert(
+                        json!({"source":"candle","symbol":symbol,"interval":interval}).to_string(),
+                    );
                 }
                 // ponytail: one account per connection; account_* messages carry no owner, so a
                 // second owner can't be told apart. Desk is single-wallet. Add a socket per owner if not.
@@ -108,7 +114,8 @@ impl WsState {
     }
 
     fn account_event(&self) -> Option<Event> {
-        (self.account.is_some() && self.have_info && self.have_positions).then(|| Event::Account(self.acct.snapshot()))
+        (self.account.is_some() && self.have_info && self.have_positions)
+            .then(|| Event::Account(self.acct.snapshot()))
     }
 
     pub fn handle(&mut self, text: &str) -> Vec<Event> {
@@ -119,7 +126,9 @@ impl WsState {
         let d = &v["data"];
         match v.get("channel").and_then(Value::as_str) {
             Some("book") => {
-                let Some(sym) = d.get("s").and_then(Value::as_str) else { return vec![] };
+                let Some(sym) = d.get("s").and_then(Value::as_str) else {
+                    return vec![];
+                };
                 if !self.books.contains(sym) {
                     return vec![];
                 }
@@ -131,7 +140,10 @@ impl WsState {
                     *last = li;
                 }
                 match parse::book(d) {
-                    Ok(book) => vec![Event::Book { market_id: Market::make_id(VenueId::Pacifica, sym), book }],
+                    Ok(book) => vec![Event::Book {
+                        market_id: Market::make_id(VenueId::Pacifica, sym),
+                        book,
+                    }],
                     Err(e) => {
                         tracing::warn!(%e, "pacifica ws: bad book");
                         vec![]
@@ -142,7 +154,11 @@ impl WsState {
                 let rows = d.as_array().map(Vec::as_slice).unwrap_or_default();
                 let mut out: Vec<Event> = rows
                     .iter()
-                    .filter(|r| r.get("symbol").and_then(Value::as_str).is_some_and(|s| self.tickers.contains(s)))
+                    .filter(|r| {
+                        r.get("symbol")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| self.tickers.contains(s))
+                    })
                     .filter_map(parse::ticker)
                     .map(Event::Ticker)
                     .collect();
@@ -153,12 +169,23 @@ impl WsState {
                 out
             }
             Some("candle") => {
-                let (Some(s), Some(i)) = (d.get("s").and_then(Value::as_str), d.get("i").and_then(Value::as_str)) else { return vec![] };
+                let (Some(s), Some(i)) = (
+                    d.get("s").and_then(Value::as_str),
+                    d.get("i").and_then(Value::as_str),
+                ) else {
+                    return vec![];
+                };
                 if !self.candles.contains(&(s.to_string(), i.to_string())) {
                     return vec![];
                 }
                 parse::candle(d)
-                    .map(|candle| vec![Event::Candle { market_id: Market::make_id(VenueId::Pacifica, s), interval: i.to_string(), candle }])
+                    .map(|candle| {
+                        vec![Event::Candle {
+                            market_id: Market::make_id(VenueId::Pacifica, s),
+                            interval: i.to_string(),
+                            candle,
+                        }]
+                    })
                     .unwrap_or_default()
             }
             Some("account_info") if self.account.is_some() => {
@@ -193,7 +220,11 @@ enum Exit {
     Reconnect { healthy: bool },
 }
 
-pub(crate) async fn run(p: &Pacifica, mut subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) -> Result<()> {
+pub(crate) async fn run(
+    p: &Pacifica,
+    mut subs: watch::Receiver<Vec<Subscription>>,
+    tx: mpsc::Sender<Event>,
+) -> Result<()> {
     let mut attempt = 0u32;
     loop {
         match session(p, &mut subs, &tx).await {
@@ -219,10 +250,19 @@ pub(crate) async fn run(p: &Pacifica, mut subs: watch::Receiver<Vec<Subscription
 }
 
 async fn status(tx: &mpsc::Sender<Event>, s: VenueStatus) -> std::result::Result<(), ()> {
-    tx.send(Event::Status { venue: VenueId::Pacifica, status: s }).await.map_err(drop)
+    tx.send(Event::Status {
+        venue: VenueId::Pacifica,
+        status: s,
+    })
+    .await
+    .map_err(drop)
 }
 
-async fn session(p: &Pacifica, subs: &mut watch::Receiver<Vec<Subscription>>, tx: &mpsc::Sender<Event>) -> Exit {
+async fn session(
+    p: &Pacifica,
+    subs: &mut watch::Receiver<Vec<Subscription>>,
+    tx: &mpsc::Sender<Event>,
+) -> Exit {
     let Ok(mut req) = p.cfg.ws_url.as_str().into_client_request() else {
         tracing::error!(url = %p.cfg.ws_url, "pacifica ws: bad url");
         return Exit::Reconnect { healthy: false };
@@ -258,8 +298,14 @@ async fn session(p: &Pacifica, subs: &mut watch::Receiver<Vec<Subscription>>, tx
             let desired = subs.borrow_and_update().clone();
             let prev_owner = st.account;
             let wire = st.set_desired(&desired);
-            let mut msgs: Vec<String> = active.difference(&wire).map(|s| format!(r#"{{"method":"unsubscribe","params":{s}}}"#)).collect();
-            msgs.extend(wire.difference(&active).map(|s| format!(r#"{{"method":"subscribe","params":{s}}}"#)));
+            let mut msgs: Vec<String> = active
+                .difference(&wire)
+                .map(|s| format!(r#"{{"method":"unsubscribe","params":{s}}}"#))
+                .collect();
+            msgs.extend(
+                wire.difference(&active)
+                    .map(|s| format!(r#"{{"method":"subscribe","params":{s}}}"#)),
+            );
             for m in msgs {
                 if w.send(Message::text(m)).await.is_err() {
                     return Exit::Reconnect { healthy: got_any };
@@ -277,7 +323,9 @@ async fn session(p: &Pacifica, subs: &mut watch::Receiver<Vec<Subscription>>, tx
                             return Exit::Done;
                         }
                     }
-                    Err(e) => tracing::warn!(%e, "pacifica ws: account seed failed; waiting for stream"),
+                    Err(e) => {
+                        tracing::warn!(%e, "pacifica ws: account seed failed; waiting for stream")
+                    }
                 }
             }
         }
@@ -332,13 +380,18 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn book_msg(sym: &str, li: i64, bid: &str) -> String {
-        format!(r#"{{"channel":"book","data":{{"s":"{sym}","l":[[{{"p":"{bid}","a":"1","n":1}}],[{{"p":"99","a":"2","n":1}}]],"t":1,"li":{li}}}}}"#)
+        format!(
+            r#"{{"channel":"book","data":{{"s":"{sym}","l":[[{{"p":"{bid}","a":"1","n":1}}],[{{"p":"99","a":"2","n":1}}]],"t":1,"li":{li}}}}}"#
+        )
     }
 
     #[test]
     fn backoff_grows_capped_and_jittered() {
         assert_eq!(backoff(0, 0), Duration::from_millis(250));
-        assert_eq!(backoff(0, u64::MAX), Duration::from_millis(250 + u64::MAX % 251));
+        assert_eq!(
+            backoff(0, u64::MAX),
+            Duration::from_millis(250 + u64::MAX % 251)
+        );
         assert!(backoff(0, 7) <= Duration::from_millis(500));
         assert_eq!(backoff(3, 0), Duration::from_millis(2000));
         assert_eq!(backoff(20, 0), Duration::from_millis(15_000));
@@ -350,20 +403,34 @@ mod tests {
         let mut st = WsState::default();
         let owner = Pubkey([1; 32]);
         let w1 = st.set_desired(&[
-            Subscription::Book { symbol: "SOL".into() },
-            Subscription::Ticker { symbol: "BTC".into() },
-            Subscription::Ticker { symbol: "SOL".into() },
+            Subscription::Book {
+                symbol: "SOL".into(),
+            },
+            Subscription::Ticker {
+                symbol: "BTC".into(),
+            },
+            Subscription::Ticker {
+                symbol: "SOL".into(),
+            },
         ]);
         assert_eq!(w1.len(), 2); // book SOL + one shared prices
         let w2 = st.set_desired(&[
-            Subscription::Candles { symbol: "SOL".into(), interval: "1m".into() },
+            Subscription::Candles {
+                symbol: "SOL".into(),
+                interval: "1m".into(),
+            },
             Subscription::Account { owner },
-            Subscription::Account { owner: Pubkey([2; 32]) },
+            Subscription::Account {
+                owner: Pubkey([2; 32]),
+            },
         ]);
         assert_eq!(st.account, Some(owner));
         let added: Vec<_> = w2.difference(&w1).collect();
         let removed: Vec<_> = w1.difference(&w2).collect();
-        assert_eq!(removed, vec![&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]);
+        assert_eq!(
+            removed,
+            vec![&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
+        );
         assert_eq!(added.len(), 3); // candle + account_info + account_positions; prices kept
         assert!(w2.contains(&json!({"source":"prices"}).to_string()));
         assert!(st.set_desired(&[]).is_empty());
@@ -372,7 +439,9 @@ mod tests {
     #[test]
     fn drops_out_of_order_and_unsubscribed() {
         let mut st = WsState::default();
-        st.set_desired(&[Subscription::Book { symbol: "SOL".into() }]);
+        st.set_desired(&[Subscription::Book {
+            symbol: "SOL".into(),
+        }]);
         assert_eq!(st.handle(&book_msg("SOL", 10, "98")).len(), 1);
         assert!(st.handle(&book_msg("SOL", 9, "97")).is_empty());
         assert!(st.handle(&book_msg("SOL", 10, "97")).is_empty());
@@ -386,7 +455,10 @@ mod tests {
             x => panic!("{x:?}"),
         }
         assert!(st.handle(r#"{"channel":"pong"}"#).is_empty());
-        assert!(st.handle(r#"{"code":400,"err":"Invalid subscription parameters.","t":1}"#).is_empty());
+        assert!(
+            st.handle(r#"{"code":400,"err":"Invalid subscription parameters.","t":1}"#)
+                .is_empty()
+        );
         assert!(st.handle("garbage").is_empty());
     }
 
@@ -395,8 +467,13 @@ mod tests {
         let mut st = WsState::default();
         let owner = Pubkey([1; 32]);
         st.set_desired(&[
-            Subscription::Ticker { symbol: "SOL".into() },
-            Subscription::Candles { symbol: "SOL".into(), interval: "1m".into() },
+            Subscription::Ticker {
+                symbol: "SOL".into(),
+            },
+            Subscription::Candles {
+                symbol: "SOL".into(),
+                interval: "1m".into(),
+            },
             Subscription::Account { owner },
         ]);
         let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"110","funding":"0.0000125","yesterday_price":"100","volume_24h":"5","timestamp":5},{"symbol":"BTC","mark":"50000"}]}"#;
@@ -416,11 +493,16 @@ mod tests {
         let ev = st.handle(&prices.replace("\"110\"", "\"120\""));
         assert!(matches!(&ev[1], Event::Account(a) if a.positions[0].u_pnl == 20.0));
         let ev = st.handle(r#"{"channel":"candle","data":{"t":1796601600000,"T":1796601660000,"s":"SOL","i":"1m","o":"1","c":"2","h":"3","l":"0.5","v":"10","n":3}}"#);
-        assert!(matches!(&ev[..], [Event::Candle { interval, candle, .. }] if interval == "1m" && candle.time == 1796601600));
+        assert!(
+            matches!(&ev[..], [Event::Candle { interval, candle, .. }] if interval == "1m" && candle.time == 1796601600)
+        );
         assert!(st.handle(r#"{"channel":"candle","data":{"t":1,"s":"SOL","i":"5m","o":"1","c":"2","h":"3","l":"0.5","v":"10"}}"#).is_empty());
         // Dropping the account sub clears its state.
         st.set_desired(&[]);
-        assert!(st.handle(r#"{"channel":"account_info","data":{"b":"1"}}"#).is_empty());
+        assert!(
+            st.handle(r#"{"channel":"account_info","data":{"b":"1"}}"#)
+                .is_empty()
+        );
     }
 
     /// Fake server: conn 1 sends a book, goes silent (→ Stale), closes (→ Disconnected);
@@ -434,10 +516,16 @@ mod tests {
             for conn in 0..2 {
                 let (sock, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
-                let Some(Ok(Message::Text(t))) = ws.next().await else { panic!("no subscribe") };
+                let Some(Ok(Message::Text(t))) = ws.next().await else {
+                    panic!("no subscribe")
+                };
                 subs_seen.push(t.to_string());
-                ws.send(Message::text(book_msg("SOL", 10 + conn, "98"))).await.unwrap();
-                ws.send(Message::text(book_msg("SOL", 5, "1"))).await.unwrap(); // stale li, dropped
+                ws.send(Message::text(book_msg("SOL", 10 + conn, "98")))
+                    .await
+                    .unwrap();
+                ws.send(Message::text(book_msg("SOL", 5, "1")))
+                    .await
+                    .unwrap(); // stale li, dropped
                 if conn == 0 {
                     sleep(STALE_AFTER + Duration::from_secs(2)).await;
                     ws.close(None).await.unwrap();
@@ -448,24 +536,48 @@ mod tests {
             subs_seen
         });
 
-        let p = Pacifica::new(Config { ws_url: url, rest_url: "http://127.0.0.1:9".into(), ..Config::default() });
-        let (stx, srx) = watch::channel(vec![Subscription::Book { symbol: "SOL".into() }]);
+        let p = Pacifica::new(Config {
+            ws_url: url,
+            rest_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        });
+        let (stx, srx) = watch::channel(vec![Subscription::Book {
+            symbol: "SOL".into(),
+        }]);
         let (tx, mut rx) = mpsc::channel(64);
         let client = tokio::spawn(async move { p.run(srx, tx).await });
 
         let mut seen = vec![];
-        while seen.iter().filter(|s: &&String| s.starts_with("book")).count() < 2 {
-            let e = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("event").expect("open");
+        while seen
+            .iter()
+            .filter(|s: &&String| s.starts_with("book"))
+            .count()
+            < 2
+        {
+            let e = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+                .await
+                .expect("event")
+                .expect("open");
             seen.push(match e {
                 Event::Book { book, .. } => format!("book {}", book.bids[0].price),
                 Event::Status { status, .. } => format!("{status:?}"),
                 x => format!("{x:?}"),
             });
         }
-        assert_eq!(seen, ["Ok", "book 98", "Stale", "Disconnected", "Ok", "book 98"]);
+        assert_eq!(
+            seen,
+            ["Ok", "book 98", "Stale", "Disconnected", "Ok", "book 98"]
+        );
         drop(stx);
-        tokio::time::timeout(Duration::from_secs(5), client).await.expect("run returns").unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("run returns")
+            .unwrap()
+            .unwrap();
         let subs = server.await.unwrap();
-        assert!(subs.iter().all(|s| s.contains(r#""method":"subscribe""#) && s.contains(r#""source":"book""#)));
+        assert!(
+            subs.iter()
+                .all(|s| s.contains(r#""method":"subscribe""#) && s.contains(r#""source":"book""#))
+        );
     }
 }

@@ -29,7 +29,10 @@ pub(crate) const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqC
 /// (CPI variants are caught by the post-simulation state check in `JupPredict::guard`.)
 fn forbidden_ix(program: &str, data: &[u8]) -> Option<&'static str> {
     match program {
-        SYSTEM_PROGRAM => match data.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) {
+        SYSTEM_PROGRAM => match data
+            .get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        {
             Some(1) => Some("System Assign"),
             Some(10) => Some("System AssignWithSeed"),
             _ => None,
@@ -90,7 +93,10 @@ impl Tx {
         let signatures = (0..n)
             .map(|_| take(b, &mut pos, 64).map(|s| s.try_into().unwrap()))
             .collect::<Result<_>>()?;
-        Ok(Self { signatures, message: b[pos..].to_vec() })
+        Ok(Self {
+            signatures,
+            message: b[pos..].to_vec(),
+        })
     }
 
     pub fn from_b64(s: &str) -> Result<Self> {
@@ -145,25 +151,46 @@ impl Tx {
         let mut ixs = vec![];
         for _ in 0..nix {
             let idx = take(m, &mut pos, 1)?[0] as usize;
-            let program = *keys.get(idx).ok_or_else(|| bad("program id not in static keys"))?;
+            let program = *keys
+                .get(idx)
+                .ok_or_else(|| bad("program id not in static keys"))?;
             let na = shortvec(m, &mut pos)?;
             take(m, &mut pos, na)?;
             let nd = shortvec(m, &mut pos)?;
             ixs.push((program, take(m, &mut pos, nd)?.to_vec()));
         }
-        Ok(MessageInfo { num_signers, keys, ixs })
+        Ok(MessageInfo {
+            num_signers,
+            keys,
+            ixs,
+        })
     }
 
     /// Reject anything that isn't a Jupiter Prediction tx for `user`: fee payer (slot 0) = user,
     /// every other signer = Jupiter co-signer, invoked programs ⊆ allow-list.
     pub fn verify(&self, user: &Pubkey) -> Result<()> {
         let info = self.info()?;
-        let reject = |m: String| Err(Error::Rejected { code: "tx_verify_failed".into(), message: m });
-        if info.num_signers == 0 || info.num_signers != self.signatures.len() || info.keys.len() < info.num_signers {
-            return reject(format!("{} signers, {} signature slots", info.num_signers, self.signatures.len()));
+        let reject = |m: String| {
+            Err(Error::Rejected {
+                code: "tx_verify_failed".into(),
+                message: m,
+            })
+        };
+        if info.num_signers == 0
+            || info.num_signers != self.signatures.len()
+            || info.keys.len() < info.num_signers
+        {
+            return reject(format!(
+                "{} signers, {} signature slots",
+                info.num_signers,
+                self.signatures.len()
+            ));
         }
         if info.keys[0] != user.0 {
-            return reject(format!("fee payer {} is not the user", Pubkey(info.keys[0])));
+            return reject(format!(
+                "fee payer {} is not the user",
+                Pubkey(info.keys[0])
+            ));
         }
         let cosigner = Pubkey::from_base58(COSIGNER)?;
         for k in &info.keys[1..info.num_signers] {
@@ -184,7 +211,11 @@ impl Tx {
     }
 
     /// Sign the message into the user's slot (0). Nothing else is touched.
-    pub async fn sign_user(&mut self, signer: &dyn Signer, purpose: SignPurpose) -> Result<Signature> {
+    pub async fn sign_user(
+        &mut self,
+        signer: &dyn Signer,
+        purpose: SignPurpose,
+    ) -> Result<Signature> {
         let info = self.info()?;
         let pk = signer.pubkey();
         let slot = info.keys[..info.num_signers.min(info.keys.len())]
@@ -192,7 +223,10 @@ impl Tx {
             .position(|k| *k == pk.0)
             .ok_or_else(|| Error::Signer(format!("{pk} is not a signer of this tx")))?;
         let sig = signer.sign(&self.message, purpose).await?;
-        *self.signatures.get_mut(slot).ok_or_else(|| bad("missing signature slot"))? = sig.0;
+        *self
+            .signatures
+            .get_mut(slot)
+            .ok_or_else(|| bad("missing signature slot"))? = sig.0;
         Ok(sig)
     }
 }
@@ -227,14 +261,26 @@ pub(crate) mod tests {
     /// v0 tx shaped like the PROBED Jupiter build: 2 signers (user empty, co-signer filled),
     /// ComputeBudget + JUP6 + prediction program ixs, one address lookup table.
     pub fn build_tx(user: [u8; 32], extra_program: Option<[u8; 32]>) -> Tx {
-        build_tx_ixs(user, extra_program.map(|p| (p, vec![0xde, 0xad, 0xbe])).into_iter().collect())
+        build_tx_ixs(
+            user,
+            extra_program
+                .map(|p| (p, vec![0xde, 0xad, 0xbe]))
+                .into_iter()
+                .collect(),
+        )
     }
 
     /// Same, plus `extra` top-level instructions (program, data).
     pub fn build_tx_ixs(user: [u8; 32], extra: Vec<([u8; 32], Vec<u8>)>) -> Tx {
         let mut ixs = vec![
-            (pk("ComputeBudget111111111111111111111111111111"), vec![0xde, 0xad, 0xbe]),
-            (pk("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"), vec![0xde, 0xad, 0xbe]),
+            (
+                pk("ComputeBudget111111111111111111111111111111"),
+                vec![0xde, 0xad, 0xbe],
+            ),
+            (
+                pk("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"),
+                vec![0xde, 0xad, 0xbe],
+            ),
             (pk(PREDICTION_PROGRAM), vec![0xde, 0xad, 0xbe]),
         ];
         ixs.extend(extra);
@@ -256,7 +302,10 @@ pub(crate) mod tests {
         m.push(1); // one ALT
         m.extend_from_slice(&[9u8; 32]);
         m.extend_from_slice(&[1, 0, 1, 1]);
-        Tx { signatures: vec![[0; 64], [0xcc; 64]], message: m }
+        Tx {
+            signatures: vec![[0; 64], [0xcc; 64]],
+            message: m,
+        }
     }
 
     #[test]
@@ -287,7 +336,12 @@ pub(crate) mod tests {
         // co-signer swapped for an unknown signer
         let mut t = build_tx(user.0, None);
         t.message[5 + 32..5 + 64].copy_from_slice(&[4; 32]);
-        assert!(t.verify(&user).unwrap_err().to_string().contains("unexpected signer"));
+        assert!(
+            t.verify(&user)
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected signer")
+        );
         // slot count mismatch
         let mut t = build_tx(user.0, None);
         t.signatures.pop();
@@ -309,11 +363,14 @@ pub(crate) mod tests {
             assert!(reject(prog, vec![6, 2, 1]).contains("SetAuthority"));
         }
         // benign System Transfer (2), CreateAccount (0) and Token TransferChecked (12) still pass
-        let ok = build_tx_ixs(user.0, vec![
-            (pk(SYSTEM_PROGRAM), vec![2, 0, 0, 0, 1]),
-            (pk(SYSTEM_PROGRAM), vec![0, 0, 0, 0]),
-            (pk(TOKEN_PROGRAM), vec![12, 1]),
-        ]);
+        let ok = build_tx_ixs(
+            user.0,
+            vec![
+                (pk(SYSTEM_PROGRAM), vec![2, 0, 0, 0, 1]),
+                (pk(SYSTEM_PROGRAM), vec![0, 0, 0, 0]),
+                (pk(TOKEN_PROGRAM), vec![12, 1]),
+            ],
+        );
         ok.verify(&user).unwrap();
     }
 
@@ -324,15 +381,26 @@ pub(crate) mod tests {
         let before = tx.clone();
         let sig = tx.sign_user(&signer, SignPurpose::Trade).await.unwrap();
         assert_eq!(tx.message, before.message, "message/blockhash untouched");
-        assert_eq!(tx.signatures[1], before.signatures[1], "co-signer slot untouched");
+        assert_eq!(
+            tx.signatures[1], before.signatures[1],
+            "co-signer slot untouched"
+        );
         assert_ne!(tx.signatures[0], before.signatures[0]);
         assert_eq!(tx.signatures[0], sig.0);
         let vk = VerifyingKey::from_bytes(&signer.pubkey().0).unwrap();
-        vk.verify(&tx.message, &ed25519_dalek::Signature::from_bytes(&tx.signatures[0])).unwrap();
+        vk.verify(
+            &tx.message,
+            &ed25519_dalek::Signature::from_bytes(&tx.signatures[0]),
+        )
+        .unwrap();
         assert_eq!(tx.signature_b58(), sig.to_base58());
         // a stranger can't sign
         let mut tx2 = before.clone();
-        assert!(tx2.sign_user(&FakeSigner::new(9), SignPurpose::Trade).await.is_err());
+        assert!(
+            tx2.sign_user(&FakeSigner::new(9), SignPurpose::Trade)
+                .await
+                .is_err()
+        );
         assert_eq!(tx2, before);
     }
 }

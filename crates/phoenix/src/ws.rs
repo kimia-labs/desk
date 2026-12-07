@@ -36,12 +36,16 @@ const ACCOUNT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Min gap between market-meta loads kicked by books with unknown units.
 const META_MIN_GAP: Duration = Duration::from_secs(10);
 
-type AccountFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Result<desk_model::VenueAccount>>> + Send + 'a>>;
+type AccountFetch<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Vec<Result<desk_model::VenueAccount>>> + Send + 'a>,
+>;
 type MetaFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 
 /// Full-jitter exponential backoff. `jitter` in [0, 1).
 pub fn backoff(attempt: u32, jitter: f64) -> Duration {
-    let cap = BACKOFF_BASE_MS.saturating_mul(1u64 << attempt.min(16)).min(BACKOFF_MAX_MS);
+    let cap = BACKOFF_BASE_MS
+        .saturating_mul(1u64 << attempt.min(16))
+        .min(BACKOFF_MAX_MS);
     Duration::from_millis(((cap as f64) * jitter.clamp(0.0, 1.0)) as u64 + 100)
 }
 
@@ -84,7 +88,9 @@ pub fn desired(subs: &[Subscription]) -> Desired {
             }
             Subscription::Account { owner } => {
                 d.owners.insert(*owner);
-                add(json!({"channel": "traderState", "authority": owner.to_string(), "traderPdaIndex": 0}))
+                add(
+                    json!({"channel": "traderState", "authority": owner.to_string(), "traderPdaIndex": 0}),
+                )
             }
         }
     }
@@ -95,14 +101,29 @@ pub fn desired(subs: &[Subscription]) -> Desired {
 }
 
 /// (to subscribe, to unsubscribe)
-pub fn diff(active: &HashMap<String, Value>, want: &HashMap<String, Value>) -> (Vec<Value>, Vec<Value>) {
-    let add = want.iter().filter(|(k, _)| !active.contains_key(*k)).map(|(_, v)| v.clone()).collect();
-    let del = active.iter().filter(|(k, _)| !want.contains_key(*k)).map(|(_, v)| v.clone()).collect();
+pub fn diff(
+    active: &HashMap<String, Value>,
+    want: &HashMap<String, Value>,
+) -> (Vec<Value>, Vec<Value>) {
+    let add = want
+        .iter()
+        .filter(|(k, _)| !active.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+    let del = active
+        .iter()
+        .filter(|(k, _)| !want.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
     (add, del)
 }
 
 fn frame(kind: &str, sub: &Value) -> Message {
-    Message::Text(json!({"type": kind, "subscription": sub}).to_string().into())
+    Message::Text(
+        json!({"type": kind, "subscription": sub})
+            .to_string()
+            .into(),
+    )
 }
 
 // ---------- inbound ----------
@@ -127,7 +148,11 @@ impl StatsRow {
         Ticker {
             market_id: Market::make_id(VenueId::Phoenix, &self.symbol),
             last: self.mark_price,
-            change24h: if self.prev_day_mark_price > 0.0 { self.mark_price / self.prev_day_mark_price - 1.0 } else { 0.0 },
+            change24h: if self.prev_day_mark_price > 0.0 {
+                self.mark_price / self.prev_day_mark_price - 1.0
+            } else {
+                0.0
+            },
             // ponytail: marketStatsV2 has no 24h high/low; None until a source exists (candles_v2 1d).
             high24h: None,
             low24h: None,
@@ -159,7 +184,11 @@ pub enum WsMsg {
         asks: Vec<(f64, f64)>,
     },
     #[serde(rename = "candle", alias = "candles")]
-    Candle { symbol: String, timeframe: String, candle: ApiCandle },
+    Candle {
+        symbol: String,
+        timeframe: String,
+        candle: ApiCandle,
+    },
     #[serde(rename = "marketStatsV2")]
     Stats { stats: Vec<StatsRow> },
     #[serde(rename = "traderState")]
@@ -180,8 +209,12 @@ pub fn parse(text: &str) -> Option<WsMsg> {
 
 pub async fn snapshot_tickers(url: &str) -> Result<Vec<Ticker>> {
     let fut = async {
-        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.map_err(|e| Error::Network(e.to_string()))?;
-        ws.send(frame("subscribe", &json!({"channel": "marketStatsV2"}))).await.map_err(|e| Error::Network(e.to_string()))?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .map_err(|e| Error::Network(e.to_string()))?;
+        ws.send(frame("subscribe", &json!({"channel": "marketStatsV2"})))
+            .await
+            .map_err(|e| Error::Network(e.to_string()))?;
         while let Some(m) = ws.next().await {
             let m = m.map_err(|e| Error::Network(e.to_string()))?;
             if let Message::Text(t) = m
@@ -196,7 +229,9 @@ pub async fn snapshot_tickers(url: &str) -> Result<Vec<Ticker>> {
         }
         Err(Error::Network("ws closed before stats".into()))
     };
-    tokio::time::timeout(Duration::from_secs(10), fut).await.map_err(|_| Error::Timeout)?
+    tokio::time::timeout(Duration::from_secs(10), fut)
+        .await
+        .map_err(|_| Error::Timeout)?
 }
 
 // ---------- supervisor ----------
@@ -240,7 +275,10 @@ pub fn reset_attempt(attempt: u32, lived: Duration) -> u32 {
 }
 
 fn status(s: VenueStatus) -> Event {
-    Event::Status { venue: VenueId::Phoenix, status: s }
+    Event::Status {
+        venue: VenueId::Phoenix,
+        status: s,
+    }
 }
 
 async fn session(
@@ -384,7 +422,13 @@ fn handle(
         return vec![];
     };
     match msg {
-        WsMsg::Book { coin, slot, slot_index, bids, asks } => {
+        WsMsg::Book {
+            coin,
+            slot,
+            slot_index,
+            bids,
+            asks,
+        } => {
             let Some(u) = px.cached_units(&coin) else {
                 *need_meta = true;
                 return vec![];
@@ -393,9 +437,16 @@ fn handle(
                 return vec![];
             }
             let book = book_to_model(&bids, &asks, &u, now_ms());
-            vec![Event::Book { market_id: Market::make_id(VenueId::Phoenix, &coin), book }]
+            vec![Event::Book {
+                market_id: Market::make_id(VenueId::Phoenix, &coin),
+                book,
+            }]
         }
-        WsMsg::Candle { symbol, timeframe, candle } => vec![Event::Candle {
+        WsMsg::Candle {
+            symbol,
+            timeframe,
+            candle,
+        } => vec![Event::Candle {
             market_id: Market::make_id(VenueId::Phoenix, &symbol),
             interval: timeframe,
             candle: candle.to_model(1),
@@ -424,7 +475,12 @@ fn handle(
 }
 
 /// Monotonic (slot, slotIndex) guard per coin.
-pub fn accept_book(last: &mut HashMap<String, (u64, u32)>, coin: &str, slot: u64, idx: u32) -> bool {
+pub fn accept_book(
+    last: &mut HashMap<String, (u64, u32)>,
+    coin: &str,
+    slot: u64,
+    idx: u32,
+) -> bool {
     match last.get(coin) {
         Some(prev) if *prev >= (slot, idx) => false,
         _ => {
@@ -459,15 +515,28 @@ mod tests {
     fn desired_and_diff() {
         let owner = Pubkey([1; 32]);
         let subs = vec![
-            Subscription::Ticker { symbol: "SOL".into() },
-            Subscription::Ticker { symbol: "BTC".into() },
-            Subscription::Book { symbol: "SOL".into() },
-            Subscription::Candles { symbol: "SOL".into(), interval: "1m".into() },
+            Subscription::Ticker {
+                symbol: "SOL".into(),
+            },
+            Subscription::Ticker {
+                symbol: "BTC".into(),
+            },
+            Subscription::Book {
+                symbol: "SOL".into(),
+            },
+            Subscription::Candles {
+                symbol: "SOL".into(),
+                interval: "1m".into(),
+            },
             Subscription::Account { owner },
         ];
         let d = desired(&subs);
         assert_eq!(d.wire.len(), 4, "one shared marketStatsV2 for both tickers");
-        assert!(d.wire.values().any(|v| v["channel"] == "traderState" && v["traderPdaIndex"] == 0));
+        assert!(
+            d.wire
+                .values()
+                .any(|v| v["channel"] == "traderState" && v["traderPdaIndex"] == 0)
+        );
         let (add, del) = diff(&HashMap::new(), &d.wire);
         assert_eq!((add.len(), del.len()), (4, 0));
 
@@ -476,8 +545,13 @@ mod tests {
         assert!(add.is_empty());
         assert_eq!(del.len(), 3);
         assert!(!del.iter().any(|v| v["channel"] == "l2Book"));
-        assert_eq!(frame("subscribe", &json!({"channel":"l2Book","coin":"SOL"})).into_text().unwrap().as_str(),
-            r#"{"subscription":{"channel":"l2Book","coin":"SOL"},"type":"subscribe"}"#);
+        assert_eq!(
+            frame("subscribe", &json!({"channel":"l2Book","coin":"SOL"}))
+                .into_text()
+                .unwrap()
+                .as_str(),
+            r#"{"subscription":{"channel":"l2Book","coin":"SOL"},"type":"subscribe"}"#
+        );
     }
 
     /// Fake server: each connection reads the subscribe frame, sends one stats message, then
@@ -499,8 +573,13 @@ mod tests {
                 drop(ws);
             }
         });
-        let px = Phoenix::new(crate::Config { ws_url: format!("ws://{addr}"), ..Default::default() });
-        let (_keep, srx) = watch::channel(vec![Subscription::Ticker { symbol: "SOL".into() }]);
+        let px = Phoenix::new(crate::Config {
+            ws_url: format!("ws://{addr}"),
+            ..Default::default()
+        });
+        let (_keep, srx) = watch::channel(vec![Subscription::Ticker {
+            symbol: "SOL".into(),
+        }]);
         let (tx, mut rx) = mpsc::channel(32);
         let check = async {
             let mut seen = Vec::new();
@@ -517,9 +596,22 @@ mod tests {
             _ = run(&px, srx, tx) => panic!("run exited"),
             s = tokio::time::timeout(Duration::from_secs(10), check) => s.unwrap(),
         };
-        assert_eq!(seen, ["Ok", "phoenix:SOL", "Disconnected", "Ok", "phoenix:SOL", "Disconnected"]);
+        assert_eq!(
+            seen,
+            [
+                "Ok",
+                "phoenix:SOL",
+                "Disconnected",
+                "Ok",
+                "phoenix:SOL",
+                "Disconnected"
+            ]
+        );
         for _ in 0..2 {
-            assert_eq!(sub_rx.recv().await.unwrap(), r#"{"subscription":{"channel":"marketStatsV2"},"type":"subscribe"}"#);
+            assert_eq!(
+                sub_rx.recv().await.unwrap(),
+                r#"{"subscription":{"channel":"marketStatsV2"},"type":"subscribe"}"#
+            );
         }
     }
 
@@ -560,8 +652,12 @@ mod tests {
             ..Default::default()
         });
         let (_keep, srx) = watch::channel(vec![
-            Subscription::Ticker { symbol: "SOL".into() },
-            Subscription::Account { owner: Pubkey([2; 32]) },
+            Subscription::Ticker {
+                symbol: "SOL".into(),
+            },
+            Subscription::Account {
+                owner: Pubkey([2; 32]),
+            },
         ]);
         let (tx, mut rx) = mpsc::channel(64);
         let count = async {
@@ -597,7 +693,9 @@ mod tests {
             let (sock, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
             for i in 0..20 {
-                let book = format!(r#"{{"channel":"l2Book","coin":"SOL","timestamp":1,"slot":{i},"slotIndex":0,"bids":[[61.0,1.0]],"asks":[[61.1,1.0]]}}"#);
+                let book = format!(
+                    r#"{{"channel":"l2Book","coin":"SOL","timestamp":1,"slot":{i},"slotIndex":0,"bids":[[61.0,1.0]],"asks":[[61.1,1.0]]}}"#
+                );
                 ws.send(Message::Text(book.into())).await.unwrap();
             }
             let stats = r#"{"channel":"marketStatsV2","stats":[{"symbol":"SOL","timestamp":1,"markPrice":60.0,"prevDayMarkPrice":50.0,"dayVolumeUsd":1.0,"currentFundingRate":0.001,"eightHourFundingRate":0.008}]}"#;
@@ -610,8 +708,12 @@ mod tests {
             ..Default::default()
         });
         let (_keep, srx) = watch::channel(vec![
-            Subscription::Ticker { symbol: "SOL".into() },
-            Subscription::Book { symbol: "SOL".into() },
+            Subscription::Ticker {
+                symbol: "SOL".into(),
+            },
+            Subscription::Book {
+                symbol: "SOL".into(),
+            },
         ]);
         let (tx, mut rx) = mpsc::channel(64);
         let until_ticker = async {
@@ -636,11 +738,17 @@ mod tests {
 
     #[tokio::test]
     async fn run_returns_when_subs_sender_dropped() {
-        let px = Phoenix::new(crate::Config { ws_url: "ws://127.0.0.1:9".into(), ..Default::default() });
+        let px = Phoenix::new(crate::Config {
+            ws_url: "ws://127.0.0.1:9".into(),
+            ..Default::default()
+        });
         let (stx, srx) = watch::channel(vec![]);
         let (tx, _rx) = mpsc::channel(8);
         drop(stx);
-        tokio::time::timeout(Duration::from_secs(5), run(&px, srx, tx)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), run(&px, srx, tx))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -659,10 +767,19 @@ mod tests {
         let ack = r#"{"channel":"subscriptionStatus","status":"subscribed","subscription":{"channel":"l2Book","coin":"SOL"},"clientId":"56fc150f"}"#;
         assert!(matches!(parse(ack), Some(WsMsg::Ack { status }) if status == "subscribed"));
         let book = r#"{"channel":"l2Book","coin":"SOL","timestamp":1796653048,"slot":478617536,"slotIndex":378,"bids":[[61.06,58.0]],"asks":[[61.07,144.13]]}"#;
-        assert!(matches!(parse(book), Some(WsMsg::Book { slot: 478617536, slot_index: 378, .. })));
+        assert!(matches!(
+            parse(book),
+            Some(WsMsg::Book {
+                slot: 478617536,
+                slot_index: 378,
+                ..
+            })
+        ));
         let candle = r#"{"channel":"candle","candle":{"time":1796653020,"low":61.06,"high":61.06,"open":61.06,"close":61.06,"markOpen":61.06,"volume":0.04,"volumeQuote":2.4424,"tradeCount":1},"symbol":"SOL","timeframe":"1m"}"#;
         match parse(candle) {
-            Some(WsMsg::Candle { candle, timeframe, .. }) => {
+            Some(WsMsg::Candle {
+                candle, timeframe, ..
+            }) => {
                 assert_eq!(timeframe, "1m");
                 assert_eq!(candle.to_model(1).time, 1796653020);
             }
@@ -672,13 +789,18 @@ mod tests {
         assert!(matches!(parse(err), Some(WsMsg::Error { .. })));
         let ts = r#"{"channel":"traderState","authority":"DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm","traderPdaIndex":0,"slot":1,"messageType":"delta","deltas":[]}"#;
         assert!(matches!(parse(ts), Some(WsMsg::Trader { .. })));
-        assert!(matches!(parse(r#"{"channel":"exchange"}"#), Some(WsMsg::Other)));
+        assert!(matches!(
+            parse(r#"{"channel":"exchange"}"#),
+            Some(WsMsg::Other)
+        ));
     }
 
     #[test]
     fn stats_to_ticker_percent_to_fraction() {
         let s = r#"{"channel":"marketStatsV2","slot":1,"slotIndex":2,"stats":[{"cumulativeFundingQuoteLotsPerBaseLot":"-6356","symbol":"ZRO","timestamp":1796653048,"openInterest":68230.7,"markPrice":0.6831,"midPrice":0.6836,"oraclePrice":0.6839,"prevDayMarkPrice":0.7036,"dayVolumeUsd":60852.83,"dayVolumeBase":86882.9,"currentFundingRate":-0.004817905300997087,"eightHourFundingRate":-0.0385432424079767,"annualizedFundingRate":-42.20485043673449}]}"#;
-        let Some(WsMsg::Stats { stats }) = parse(s) else { panic!() };
+        let Some(WsMsg::Stats { stats }) = parse(s) else {
+            panic!()
+        };
         assert!(stats[0].funding_units_ok());
         let t = stats[0].to_ticker();
         assert_eq!(t.market_id, "phoenix:ZRO");

@@ -127,17 +127,32 @@ impl Phoenix {
         if !meta.markets.contains_key(symbol) {
             meta = self.load_meta().await?;
         }
-        let m = meta.markets.get(symbol).cloned().ok_or_else(|| reject("unknown_symbol", symbol))?;
+        let m = meta
+            .markets
+            .get(symbol)
+            .cloned()
+            .ok_or_else(|| reject("unknown_symbol", symbol))?;
         Ok((m, meta.keys.clone()))
     }
 
     pub(crate) async fn units(&self, symbol: &str) -> Option<Units> {
-        self.meta().await.ok()?.markets.get(symbol).map(ApiMarket::units)
+        self.meta()
+            .await
+            .ok()?
+            .markets
+            .get(symbol)
+            .map(ApiMarket::units)
     }
 
     /// Cached units only; never hits REST (WS hot path).
     pub(crate) fn cached_units(&self, symbol: &str) -> Option<Units> {
-        self.meta.try_lock().ok()?.as_ref()?.markets.get(symbol).map(ApiMarket::units)
+        self.meta
+            .try_lock()
+            .ok()?
+            .as_ref()?
+            .markets
+            .get(symbol)
+            .map(ApiMarket::units)
     }
 
     /// Loads market metadata into the cache.
@@ -151,12 +166,20 @@ impl Phoenix {
     }
 
     pub(crate) async fn fetch_account(&self, owner: &Pubkey) -> Result<VenueAccount> {
-        let st: TraderStateResponse = match self.http.get(&format!("/v1/trader/state/{owner}?traderPdaIndex=0")).await {
+        let st: TraderStateResponse = match self
+            .http
+            .get(&format!("/v1/trader/state/{owner}?traderPdaIndex=0"))
+            .await
+        {
             Err(Error::Http { status: 404, .. }) => return Err(Error::NotOnboarded),
             r => r?,
         };
         let meta = self.meta().await?;
-        let units = meta.markets.iter().map(|(k, m)| (k.clone(), m.units())).collect();
+        let units = meta
+            .markets
+            .iter()
+            .map(|(k, m)| (k.clone(), m.units()))
+            .collect();
         rest::account_to_model(&st, &units)
     }
 
@@ -179,9 +202,14 @@ impl Phoenix {
         let m = tx::compile(&payer, &full, bh)?;
         let (wire, sig) = tx::sign_message(&m, signer, purpose).await?;
         on_signed(&sig, last_valid).await?;
-        match tx::send_and_confirm(&self.rpc, &wire, &sig, last_valid, self.cfg.confirm_timeout).await? {
+        match tx::send_and_confirm(&self.rpc, &wire, &sig, last_valid, self.cfg.confirm_timeout)
+            .await?
+        {
             Landed::Failed(e) => Err(tx::map_tx_error(&e, &full)),
-            Landed::Expired => Err(reject("expired", format!("{sig} never landed (blockhash expired)"))),
+            Landed::Expired => Err(reject(
+                "expired",
+                format!("{sig} never landed (blockhash expired)"),
+            )),
             Landed::Ok => Ok((sig, Landed::Ok)),
         }
     }
@@ -200,8 +228,15 @@ impl Phoenix {
         let (ref_ticks, taking) = match req.kind {
             OrderKind::Market { .. } => {
                 let b = self.book(&req.symbol).await?;
-                let side = if req.side == OrderSide::Buy { &b.asks } else { &b.bids };
-                (side.first().and_then(|l| m.units().f64_to_ticks(l.price)), true)
+                let side = if req.side == OrderSide::Buy {
+                    &b.asks
+                } else {
+                    &b.bids
+                };
+                (
+                    side.first().and_then(|l| m.units().f64_to_ticks(l.price)),
+                    true,
+                )
             }
             OrderKind::Limit { tif, .. } => (None, tif == desk_model::TimeInForce::Ioc),
         };
@@ -209,16 +244,29 @@ impl Phoenix {
             true => Some(self.rpc.slot().await? + self.cfg.order_slot_window),
             false => None,
         };
-        tx::order_ix(req, &m, &keys, tx::spk(authority), ref_ticks, last_valid_slot)
+        tx::order_ix(
+            req,
+            &m,
+            &keys,
+            tx::spk(authority),
+            ref_ticks,
+            last_valid_slot,
+        )
     }
 
     /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned.
     async fn simulate(&self, ixs: &[Instruction], payer: &Pubkey) -> Result<(u64, u64)> {
-        let fee = self.rpc.priority_fee(&tx::writable_accounts(ixs), self.cfg.priority_fee_cap).await;
+        let fee = self
+            .rpc
+            .priority_fee(&tx::writable_accounts(ixs), self.cfg.priority_fee_cap)
+            .await;
         let probe = tx::with_budget(tx::MAX_CU, fee, ixs);
         // Blockhash is replaced by the RPC (replaceRecentBlockhash).
         let m = tx::compile(&tx::spk(payer), &probe, solana_hash::Hash::default())?;
-        let unsigned = tx::wire(&vec![[0u8; 64]; m.header.num_required_signatures as usize], &tx::message_bytes(&m));
+        let unsigned = tx::wire(
+            &vec![[0u8; 64]; m.header.num_required_signatures as usize],
+            &tx::message_bytes(&m),
+        );
         let (err, units, logs) = self.rpc.simulate(&unsigned).await?;
         if let Some(err) = err {
             tracing::info!(?logs, "phoenix simulation failed");
@@ -231,32 +279,65 @@ impl Phoenix {
     /// confirmation briefly, so retry a few times before giving up.
     /// `lots` = requested size if known (None when reconciled from history: then whatever
     /// filled without resting counts as filled).
-    async fn result_from_chain(&self, sig: &str, symbol: &str, lots: Option<u64>, client_id: &str) -> Result<OrderResult> {
+    async fn result_from_chain(
+        &self,
+        sig: &str,
+        symbol: &str,
+        lots: Option<u64>,
+        client_id: &str,
+    ) -> Result<OrderResult> {
         for _ in 0..5 {
             match self.rpc.transaction(sig).await {
-                Ok(v) if !v.is_null() => return self.result_from_tx(&v, sig, symbol, lots, client_id).await,
+                Ok(v) if !v.is_null() => {
+                    return self.result_from_tx(&v, sig, symbol, lots, client_id).await;
+                }
                 _ => tokio::time::sleep(Duration::from_secs(1)).await,
             }
         }
-        Err(Error::Unknown(format!("{sig}: landed but tx not readable yet")))
+        Err(Error::Unknown(format!(
+            "{sig}: landed but tx not readable yet"
+        )))
     }
 
-    async fn result_from_tx(&self, v: &serde_json::Value, sig: &str, symbol: &str, lots: Option<u64>, client_id: &str) -> Result<OrderResult> {
-        let u = self.units(symbol).await.ok_or_else(|| reject("unknown_symbol", symbol))?;
+    async fn result_from_tx(
+        &self,
+        v: &serde_json::Value,
+        sig: &str,
+        symbol: &str,
+        lots: Option<u64>,
+        client_id: &str,
+    ) -> Result<OrderResult> {
+        let u = self
+            .units(symbol)
+            .await
+            .ok_or_else(|| reject("unknown_symbol", symbol))?;
         if !v["meta"]["err"].is_null() {
             return Ok(rejected(client_id, sig, &v["meta"]["err"].to_string()));
         }
         let f = tx::parse_fills(v, tx::client_order_id(client_id))
             .map_err(|e| Error::Unknown(format!("{sig} landed, events unreadable: {e}")))?;
-        Ok(tx::fills_to_result(&f, &u, lots.unwrap_or(f.base_lots), client_id, sig))
+        Ok(tx::fills_to_result(
+            &f,
+            &u,
+            lots.unwrap_or(f.base_lots),
+            client_id,
+            sig,
+        ))
     }
 
     /// Id not in the journal (restart without state_dir, other process): scan recent trader-PDA
     /// txs for the client order id. Not found proves nothing -> Unknown.
-    async fn reconcile_from_history(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+    async fn reconcile_from_history(
+        &self,
+        owner: &Pubkey,
+        client_id: &str,
+    ) -> Result<Option<OrderResult>> {
         let coid = tx::client_order_id(client_id);
         let meta = self.meta().await?;
-        let sigs = self.rpc.signatures_for(&tx::trader_pda(&tx::spk(owner)), RECONCILE_SCAN).await?;
+        let sigs = self
+            .rpc
+            .signatures_for(&tx::trader_pda(&tx::spk(owner)), RECONCILE_SCAN)
+            .await?;
         for sig in sigs {
             let v = self.rpc.transaction(&sig).await?;
             if v.is_null() || !tx::tx_has_client_order_id(&v, coid) {
@@ -269,12 +350,21 @@ impl Phoenix {
                 .find(|m| keys.contains(&m.market_pubkey))
                 .map(|m| m.symbol.clone())
                 .ok_or_else(|| Error::Unknown(format!("{sig}: market not recognised")))?;
-            return self.result_from_tx(&v, &sig, &symbol, None, client_id).await.map(Some);
+            return self
+                .result_from_tx(&v, &sig, &symbol, None, client_id)
+                .await
+                .map(Some);
         }
-        Err(Error::Unknown(format!("{client_id}: not in journal or last {RECONCILE_SCAN} trader txs")))
+        Err(Error::Unknown(format!(
+            "{client_id}: not in journal or last {RECONCILE_SCAN} trader txs"
+        )))
     }
 
-    async fn order_status_inner(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+    async fn order_status_inner(
+        &self,
+        owner: &Pubkey,
+        client_id: &str,
+    ) -> Result<Option<OrderResult>> {
         let Some(s) = self.journal.get(client_id).await else {
             return self.reconcile_from_history(owner, client_id).await;
         };
@@ -283,12 +373,17 @@ impl Phoenix {
         };
         let landed = match self.rpc.status(&sig).await? {
             Some(_) => Landed::Ok,
-            None if self.rpc.block_height().await? > s.last_valid => tx::after_expiry(&self.rpc, &sig).await?,
+            None if self.rpc.block_height().await? > s.last_valid => {
+                tx::after_expiry(&self.rpc, &sig).await?
+            }
             None => return Err(Error::Unknown(format!("{sig} still pending"))),
         };
         match landed {
             Landed::Expired => Ok(None),
-            _ => self.result_from_chain(&sig, &s.symbol, Some(s.lots), client_id).await.map(Some),
+            _ => self
+                .result_from_chain(&sig, &s.symbol, Some(s.lots), client_id)
+                .await
+                .map(Some),
         }
     }
 
@@ -300,26 +395,55 @@ impl Phoenix {
         let pk = authority.to_string();
         let resp: tx::BuildRegisterResp = self
             .http
-            .post("/v1/exchange/build-register-ixs", &json!({"traderAuthority": pk, "txFeePayer": pk}), None)
+            .post(
+                "/v1/exchange/build-register-ixs",
+                &json!({"traderAuthority": pk, "txFeePayer": pk}),
+                None,
+            )
             .await?;
-        let ixs = resp.instructions.iter().map(tx::api_ix).collect::<Result<Vec<_>>>()?;
+        let ixs = resp
+            .instructions
+            .iter()
+            .map(tx::api_ix)
+            .collect::<Result<Vec<_>>>()?;
         let (bh, last_valid) = self.rpc.latest_blockhash().await?;
         let message = tx::compile(&tx::spk(authority), &ixs, bh)?;
-        tx::verify_register(&message, &tx::spk(authority), &tx::parse_pk(&resp.trader_onboarder)?)?;
-        Ok(RegisterTx { message, trader_pda: resp.trader_pda, last_valid })
+        tx::verify_register(
+            &message,
+            &tx::spk(authority),
+            &tx::parse_pk(&resp.trader_onboarder)?,
+        )?;
+        Ok(RegisterTx {
+            message,
+            trader_pda: resp.trader_pda,
+            last_valid,
+        })
     }
 
     /// Simulate the register tx and bound what it takes from `authority` (fee + rent).
-    async fn check_register_cost(&self, m: &solana_message::v0::Message, authority: &solana_pubkey::Pubkey) -> Result<()> {
+    async fn check_register_cost(
+        &self,
+        m: &solana_message::v0::Message,
+        authority: &solana_pubkey::Pubkey,
+    ) -> Result<()> {
         let before = self.rpc.balance(authority).await?;
-        let unsigned = tx::wire(&vec![[0u8; 64]; m.header.num_required_signatures as usize], &tx::message_bytes(m));
-        let (err, after) = self.rpc.simulate_lamports_after(&unsigned, authority).await?;
+        let unsigned = tx::wire(
+            &vec![[0u8; 64]; m.header.num_required_signatures as usize],
+            &tx::message_bytes(m),
+        );
+        let (err, after) = self
+            .rpc
+            .simulate_lamports_after(&unsigned, authority)
+            .await?;
         if let Some(e) = err {
             return Err(tx::map_tx_error(&e, &[]));
         }
         let spent = before.saturating_sub(after.unwrap_or(0));
         if spent > tx::MAX_REGISTER_LAMPORTS {
-            return Err(reject("register_unsafe", format!("register would cost {spent} lamports")));
+            return Err(reject(
+                "register_unsafe",
+                format!("register would cost {spent} lamports"),
+            ));
         }
         Ok(())
     }
@@ -342,9 +466,19 @@ impl Phoenix {
             "traderPdaIndex": 0,
             "traderSubaccountIndex": 0,
         });
-        let resp: Resp = self.http.post("/v1/exchange/send-register-ixs", &body, None).await?;
+        let resp: Resp = self
+            .http
+            .post("/v1/exchange/send-register-ixs", &body, None)
+            .await?;
         // Phoenix submitted it; we only poll (rebroadcasting our partial tx would be invalid).
-        match tx::confirm_only(&self.rpc, &resp.signature, r.last_valid, self.cfg.confirm_timeout).await? {
+        match tx::confirm_only(
+            &self.rpc,
+            &resp.signature,
+            r.last_valid,
+            self.cfg.confirm_timeout,
+        )
+        .await?
+        {
             Landed::Ok => Ok(resp.signature),
             Landed::Failed(e) => Err(tx::map_tx_error(&e, &[])),
             Landed::Expired => Err(reject("expired", "register tx never landed")),
@@ -389,12 +523,24 @@ impl Venue for Phoenix {
 
     async fn book(&self, symbol: &str) -> Result<Book> {
         let u = self.market(symbol).await?.0.units();
-        let b: ApiBook = self.http.get(&format!("/v1/view/orderbook/{symbol}")).await?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let b: ApiBook = self
+            .http
+            .get(&format!("/v1/view/orderbook/{symbol}"))
+            .await?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         Ok(rest::book_to_model(&b.bids, &b.asks, &u, now))
     }
 
-    async fn candles(&self, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Candle>> {
+    async fn candles(
+        &self,
+        symbol: &str,
+        interval: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<Candle>> {
         rest::check_interval(interval)?;
         let c: Vec<ApiCandle> = self
             .http
@@ -404,7 +550,11 @@ impl Venue for Phoenix {
                 to * 1000
             ))
             .await?;
-        let mut v: Vec<Candle> = c.iter().map(|c| c.to_model(1000)).filter(|c| c.time >= from && c.time <= to).collect();
+        let mut v: Vec<Candle> = c
+            .iter()
+            .map(|c| c.to_model(1000))
+            .filter(|c| c.time >= from && c.time <= to)
+            .collect();
         v.sort_by_key(|c| c.time);
         Ok(v)
     }
@@ -413,7 +563,11 @@ impl Venue for Phoenix {
         self.fetch_account(owner).await
     }
 
-    async fn run(&self, subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) -> Result<()> {
+    async fn run(
+        &self,
+        subs: watch::Receiver<Vec<Subscription>>,
+        tx: mpsc::Sender<Event>,
+    ) -> Result<()> {
         ws::run(self, subs, tx).await
     }
 
@@ -424,11 +578,19 @@ impl Venue for Phoenix {
             let plan = self.build_order(req, &signer.pubkey()).await?;
             let lots = plan.lots;
             let (sig, _) = self
-                .submit(&[plan.ix], signer, SignPurpose::Trade, async |sig: &str, last_valid: u64| {
-                    self.journal.record(&req.client_id, sig, last_valid, lots).await
-                })
+                .submit(
+                    &[plan.ix],
+                    signer,
+                    SignPurpose::Trade,
+                    async |sig: &str, last_valid: u64| {
+                        self.journal
+                            .record(&req.client_id, sig, last_valid, lots)
+                            .await
+                    },
+                )
                 .await?;
-            self.result_from_chain(&sig, &req.symbol, Some(lots), &req.client_id).await
+            self.result_from_chain(&sig, &req.symbol, Some(lots), &req.client_id)
+                .await
         }
         .await;
         if r.is_err() {
@@ -437,20 +599,34 @@ impl Venue for Phoenix {
         r
     }
 
-    async fn cancel_order(&self, symbol: &str, venue_order_id: &str, signer: &dyn Signer) -> Result<()> {
+    async fn cancel_order(
+        &self,
+        symbol: &str,
+        venue_order_id: &str,
+        signer: &dyn Signer,
+    ) -> Result<()> {
         let (m, keys) = self.market(symbol).await?;
         let ix = tx::cancel_ix(&m, &keys, tx::spk(&signer.pubkey()), venue_order_id)?;
-        self.submit(&[ix], signer, SignPurpose::Trade, async |_: &str, _: u64| Ok(())).await.map(|_| ())
+        self.submit(
+            &[ix],
+            signer,
+            SignPurpose::Trade,
+            async |_: &str, _: u64| Ok(()),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Journal (persisted before send) -> signature status; ids missing from the journal are
     /// looked up in recent trader-PDA history. `Ok(None)` only when the blockhash expired and
     /// repeated status checks show no trace; anything uncheckable is `Error::Unknown`.
     async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
-        self.order_status_inner(owner, client_id).await.map_err(|e| match e {
-            Error::Unknown(_) => e,
-            e => Error::Unknown(e.to_string()),
-        })
+        self.order_status_inner(owner, client_id)
+            .await
+            .map_err(|e| match e {
+                Error::Unknown(_) => e,
+                e => Error::Unknown(e.to_string()),
+            })
     }
 }
 
@@ -476,7 +652,10 @@ mod tests {
             symbol: "SOL".into(),
             side: OrderSide::Buy,
             outcome: None,
-            kind: OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc },
+            kind: OrderKind::Limit {
+                price: Decimal::from(61),
+                tif: TimeInForce::Gtc,
+            },
             size: Size::Base(Decimal::ONE),
             reduce_only: false,
             leverage: None,
@@ -488,13 +667,22 @@ mod tests {
         let p = offline();
         let owner = Pubkey([3; 32]);
         // Unknown id (e.g. after restart without journal): chain unreachable -> Unknown.
-        assert!(matches!(p.order_status(&owner, "x").await, Err(Error::Unknown(_))));
+        assert!(matches!(
+            p.order_status(&owner, "x").await,
+            Err(Error::Unknown(_))
+        ));
         // Claimed but not yet signed (Touch ID pending) -> Unknown.
         p.journal.claim("y", "SOL").await.unwrap();
-        assert!(matches!(p.order_status(&owner, "y").await, Err(Error::Unknown(_))));
+        assert!(matches!(
+            p.order_status(&owner, "y").await,
+            Err(Error::Unknown(_))
+        ));
         // Signed + journaled, RPC down -> Unknown.
         p.journal.record("y", "sig", 1, 1).await.unwrap();
-        assert!(matches!(p.order_status(&owner, "y").await, Err(Error::Unknown(_))));
+        assert!(matches!(
+            p.order_status(&owner, "y").await,
+            Err(Error::Unknown(_))
+        ));
     }
 
     #[tokio::test]
@@ -503,7 +691,10 @@ mod tests {
         let s = FakeSigner::new();
         p.journal.claim("dup", "SOL").await.unwrap(); // first place_order is mid-signing
         let e = p.place_order(&req("dup"), &s).await.unwrap_err();
-        assert!(matches!(e, Error::Rejected { ref code, .. } if code == "duplicate_client_id"), "{e:?}");
+        assert!(
+            matches!(e, Error::Rejected { ref code, .. } if code == "duplicate_client_id"),
+            "{e:?}"
+        );
         // A place that fails before signing frees its id for a retry.
         assert!(p.place_order(&req("fresh"), &s).await.is_err());
         assert!(p.journal.get("fresh").await.is_none());

@@ -35,7 +35,10 @@ pub struct Journal {
 }
 
 fn now_s() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Journal {
@@ -51,7 +54,10 @@ impl Journal {
             .into_iter()
             .filter(|(_, s)| s.sig.is_some()) // unsigned placeholders from a crash were never sent
             .collect();
-        Self { path, map: Mutex::new(map) }
+        Self {
+            path,
+            map: Mutex::new(map),
+        }
     }
 
     pub async fn claim(&self, client_id: &str, symbol: &str) -> Result<()> {
@@ -61,15 +67,29 @@ impl Journal {
         }
         m.insert(
             client_id.to_string(),
-            Sent { sig: None, symbol: symbol.to_string(), last_valid: 0, lots: 0, at: now_s() },
+            Sent {
+                sig: None,
+                symbol: symbol.to_string(),
+                last_valid: 0,
+                lots: 0,
+                at: now_s(),
+            },
         );
         Ok(())
     }
 
     /// Persist the signed tx; an error here must abort the send.
-    pub async fn record(&self, client_id: &str, sig: &str, last_valid: u64, lots: u64) -> Result<()> {
+    pub async fn record(
+        &self,
+        client_id: &str,
+        sig: &str,
+        last_valid: u64,
+        lots: u64,
+    ) -> Result<()> {
         let mut m = self.map.lock().await;
-        let e = m.get_mut(client_id).ok_or_else(|| Error::Other(format!("{client_id} not claimed")))?;
+        let e = m
+            .get_mut(client_id)
+            .ok_or_else(|| Error::Other(format!("{client_id} not claimed")))?;
         e.sig = Some(sig.to_string());
         e.last_valid = last_valid;
         e.lots = lots;
@@ -92,7 +112,9 @@ impl Journal {
     fn save(&self, m: &mut HashMap<String, Sent>) -> Result<()> {
         let cutoff = now_s().saturating_sub(KEEP_SECS);
         m.retain(|_, s| s.at >= cutoff);
-        let Some(path) = &self.path else { return Ok(()) };
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         let signed: HashMap<&String, &Sent> = m.iter().filter(|(_, s)| s.sig.is_some()).collect();
         let bytes = serde_json::to_vec(&signed).map_err(|e| Error::Other(e.to_string()))?;
         let tmp = path.with_extension("json.tmp");
@@ -119,7 +141,9 @@ mod tests {
     async fn claim_is_atomic_with_duplicate_check() {
         let j = Journal::open(None);
         j.claim("a", "SOL").await.unwrap();
-        assert!(matches!(j.claim("a", "SOL").await, Err(Error::Rejected { code, .. }) if code == "duplicate_client_id"));
+        assert!(
+            matches!(j.claim("a", "SOL").await, Err(Error::Rejected { code, .. }) if code == "duplicate_client_id")
+        );
         // Failure before signing frees the id; after signing it stays taken.
         j.release_unsigned("a").await;
         j.claim("a", "SOL").await.unwrap();
@@ -140,7 +164,10 @@ mod tests {
         drop(j);
         let j2 = Journal::open(Some(&d));
         let s = j2.get("signed").await.unwrap();
-        assert_eq!((s.sig.as_deref(), s.last_valid, s.lots), (Some("sigX"), 99, 3));
+        assert_eq!(
+            (s.sig.as_deref(), s.last_valid, s.lots),
+            (Some("sigX"), 99, 3)
+        );
         assert!(j2.get("unsigned").await.is_none());
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -27,7 +27,9 @@ fn rpc_url() -> String {
     match option_env!("HELIUS_RPC_URL") {
         Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
         _ => {
-            tracing::warn!("HELIUS_RPC_URL not set at build time; using the public mainnet RPC (rate limited)");
+            tracing::warn!(
+                "HELIUS_RPC_URL not set at build time; using the public mainnet RPC (rate limited)"
+            );
             PUBLIC_RPC.to_owned()
         }
     }
@@ -73,13 +75,25 @@ fn build_app(dir: PathBuf) -> Arc<App> {
         ..desk_jup_predict::Config::new(rpc)
     }));
     let venues: Vec<Arc<dyn Venue>> = vec![pacifica.clone(), phoenix.clone(), jupiter.clone()];
-    App::new(venues, Box::new(Live { pacifica, phoenix, jupiter }), desk_signer::Keystore::keychain(), dir)
+    App::new(
+        venues,
+        Box::new(Live {
+            pacifica,
+            phoenix,
+            jupiter,
+        }),
+        desk_signer::Keystore::keychain(),
+        dir,
+    )
 }
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
