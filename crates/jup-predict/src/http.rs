@@ -79,23 +79,36 @@ pub(crate) struct Http {
     base: String,
     key: Option<String>,
     pub limiter: Limiter,
+    /// Per-request timeout for reads and builds.
+    pub timeout: Duration,
 }
+
+/// `/execute` may legitimately take until the blockhash expires (~60–90 s); timing out
+/// earlier would turn a landed order into a false `Error::Unknown`.
+pub(crate) const EXECUTE_TIMEOUT: Duration = Duration::from_secs(90);
 
 impl Http {
     pub fn new(base: &str, key: Option<String>, rps: f64) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("reqwest client");
-        Self { client, base: base.trim_end_matches('/').to_string(), key, limiter: Limiter::new(rps) }
+        let client = reqwest::Client::builder().build().expect("reqwest client");
+        Self {
+            client,
+            base: base.trim_end_matches('/').to_string(),
+            key,
+            limiter: Limiter::new(rps),
+            timeout: Duration::from_secs(15),
+        }
     }
 
     pub async fn get(&self, prio: Prio, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        self.send(prio, self.client.get(format!("{}{path}", self.base)).query(query)).await
+        self.send(prio, self.client.get(format!("{}{path}", self.base)).query(query).timeout(self.timeout)).await
     }
 
     pub async fn post(&self, prio: Prio, path: &str, body: &Value) -> Result<Value> {
-        self.send(prio, self.client.post(format!("{}{path}", self.base)).json(body)).await
+        self.post_timeout(prio, path, body, self.timeout).await
+    }
+
+    pub async fn post_timeout(&self, prio: Prio, path: &str, body: &Value, timeout: Duration) -> Result<Value> {
+        self.send(prio, self.client.post(format!("{}{path}", self.base)).json(body).timeout(timeout)).await
     }
 
     async fn send(&self, prio: Prio, mut rb: reqwest::RequestBuilder) -> Result<Value> {

@@ -253,6 +253,23 @@ async fn keyed_urls_never_leak_into_errors() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_execute_is_not_a_false_unknown() {
+    let signer = FakeSigner::new(1);
+    let inner = handler(Sc::new(signer.pubkey()));
+    let f = serve(move |m: &str, p: &str, b: &Value| {
+        if p == "/execute" {
+            std::thread::sleep(Duration::from_millis(600)); // slower than the read timeout below
+        }
+        inner(m, p, b)
+    })
+    .await;
+    let mut v = venue(&f);
+    v.http.timeout = Duration::from_millis(200);
+    let r = v.place_order(&buy("10"), &signer).await.unwrap();
+    assert_eq!(r.status, OrderStatus::Pending);
+}
+
 #[tokio::test]
 async fn insufficient_sol_rejected_before_signing() {
     let signer = FakeSigner::new(1);

@@ -363,7 +363,7 @@ impl JupPredict {
             return self.send_rpc(tx, built.last_valid_block_height).await;
         };
         let body = json!({"signedTransaction": tx.to_b64(), "context": ctx});
-        match self.http.post(Prio::Trade, "/execute", &body).await {
+        match self.http.post_timeout(Prio::Trade, "/execute", &body, http::EXECUTE_TIMEOUT).await {
             Ok(v) => match v["status"].as_str() {
                 Some("Success") => Ok(s(&v["signature"]).unwrap_or(sig)),
                 Some("Failed") => Err(rejected("execute_failed", v["error"].as_str().unwrap_or("execution failed"))),
