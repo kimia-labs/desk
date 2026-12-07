@@ -13,7 +13,7 @@ import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
 import { PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey, depositPacifica } from "@/lib/venueSetup";
-import { VENUE_LABEL, type SecurityMode } from "@/model";
+import { VENUE_LABEL, type SecurityMode, type Venue } from "@/model";
 import { DEV_ORDER_STATES, source, toErrorDto, type DevOrderState, type DevVenueState } from "@/data/source";
 import { setWallet, useAccount, useDesk } from "@/store/account";
 import { VENUES, useMarket } from "@/store/market";
@@ -198,13 +198,18 @@ function SecurityTab() {
 function VenuesTab() {
   const desk = useDesk();
   const wallet = useAccount((s) => s.wallet);
+  const gates = useUi((s) => s.venueGates);
+  const setVenueGate = useUi((s) => s.setVenueGate);
   const canSign = wallet.kind === "key";
   const signHint = wallet.kind === "watch_only" ? "Watch-only wallet can't sign" : "Connect a wallet first";
   return (
     <div className="flex flex-col gap-1">
       {desk.venues.map((v) => (
-        <Row key={v.venue} label={VENUE_LABEL[v.venue]} hint={v.status === "ok" ? "Connected" : v.status === "stale" ? "Stale" : "Not connected"}>
+        <Row key={v.venue} label={VENUE_LABEL[v.venue]} hint={gates[v.venue] === "geo_blocked" ? GEO_HINT[v.venue] : v.status === "ok" ? "Connected" : v.status === "stale" ? "Stale" : "Not connected"}>
           <span className="flex items-center gap-2">
+            {gates[v.venue] === "geo_blocked" && (
+              <Button variant="secondary" size="xs" onClick={() => setVenueGate(v.venue, null)}>Retry</Button>
+            )}
             <span className={cn("h-2 w-2 rounded-full", STATUS_DOT[v.status])} aria-hidden />
             <VenueLogo venue={v.venue} size={18} />
           </span>
@@ -244,6 +249,12 @@ function AppearanceTab() {
     </Row>
   );
 }
+
+const GEO_HINT: Record<Venue, string> = {
+  phoenix: "Restricted in your region",
+  pacifica: "Restricted in your region",
+  jupiter_predict: "Buying restricted in your region. Selling and claiming still work.",
+};
 
 const ORDER_STATE_LABEL: Record<DevOrderState, string> = {
   none: "None",
