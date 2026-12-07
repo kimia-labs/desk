@@ -125,8 +125,9 @@ impl Http {
     }
 }
 
+/// Strips the URL: a keyed RPC URL (`?api-key=…`) must never reach errors or logs.
 pub(crate) fn net_err(e: reqwest::Error) -> Error {
-    if e.is_timeout() { Error::Timeout } else { Error::Network(e.to_string()) }
+    if e.is_timeout() { Error::Timeout } else { Error::Network(e.without_url().to_string()) }
 }
 
 /// Jupiter errors: `{type, message, code, param?, request_id}`. Match on `code`, not status.

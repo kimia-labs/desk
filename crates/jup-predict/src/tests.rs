@@ -227,6 +227,33 @@ async fn guard_blocks_authority_and_other_mint_drains() {
 }
 
 #[tokio::test]
+async fn keyed_urls_never_leak_into_errors() {
+    // Closed port → connect error on both the RPC and the API client.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    drop(l);
+    let v = JupPredict::new(Config {
+        base_url: format!("http://127.0.0.1:{port}/v1?api-key=SECRETKEY"),
+        api_key: None,
+        rpc_url: format!("http://127.0.0.1:{port}/?api-key=SECRETKEY"),
+        max_rps: Some(1000.0),
+    });
+    let signer = FakeSigner::new(1);
+    let errs = [
+        v.rpc.lamports("x").await.unwrap_err(),
+        v.rpc.send("AA==").await.unwrap_err(),
+        v.book("POLY-1").await.unwrap_err(),
+        v.place_order(&buy("10"), &signer).await.unwrap_err(),
+        v.claim("P", &signer).await.unwrap_err(),
+    ];
+    for e in errs {
+        let (s, d) = (e.to_string(), format!("{e:?}"));
+        assert!(!s.contains("SECRETKEY") && !d.contains("SECRETKEY"), "{d}");
+        assert!(matches!(e, Error::Network(_)), "{d}");
+    }
+}
+
+#[tokio::test]
 async fn insufficient_sol_rejected_before_signing() {
     let signer = FakeSigner::new(1);
     let mut sc = Sc::new(signer.pubkey());
