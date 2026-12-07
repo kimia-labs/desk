@@ -20,6 +20,21 @@ fn period(sub: &Subscription) -> Duration {
     })
 }
 
+/// Requests one poll costs (account = positions + pending orders).
+fn cost(sub: &Subscription) -> f64 {
+    if matches!(sub, Subscription::Account { .. }) { 2.0 } else { 1.0 }
+}
+
+/// Share of the request budget polling may use; the rest stays free for trades and events.
+const POLL_SHARE: f64 = 0.7;
+
+/// Multiplier on every period so that the whole subscription set fits `POLL_SHARE` of `rps`.
+pub(crate) fn cadence_scale<'a>(subs: impl Iterator<Item = &'a Subscription>, rps: f64) -> f64 {
+    let slow = (1.0 / rps).max(1.0);
+    let demand: f64 = subs.map(|s| cost(s) / (period(s).as_secs_f64() * slow)).sum();
+    (demand / (rps * POLL_SHARE)).max(1.0)
+}
+
 /// Account before market data when both are due.
 fn rank(sub: &Subscription) -> u8 {
     matches!(sub, Subscription::Account { .. }) as u8 ^ 1
@@ -61,6 +76,7 @@ pub(crate) async fn run(v: &JupPredict, mut subs: watch::Receiver<Vec<Subscripti
         for s in want {
             due.entry(s).or_insert((Instant::now(), 0));
         }
+        let scale = cadence_scale(due.keys(), v.cfg.rps());
         let next = due.iter().min_by_key(|(s, (at, _))| (*at, rank(s))).map(|(s, (at, _))| (s.clone(), *at));
         let wake = match &next {
             Some((_, at)) if status != Some(VenueStatus::Stale) => (*at).min(last_ok + stale_after),
@@ -90,7 +106,7 @@ pub(crate) async fn run(v: &JupPredict, mut subs: watch::Receiver<Vec<Subscripti
         match res {
             Ok(ev) => {
                 last_ok = Instant::now();
-                *slot = (last_ok + period(&sub).mul_f64(slow), 0);
+                *slot = (last_ok + period(&sub).mul_f64(slow * scale), 0);
                 if status != Some(VenueStatus::Ok) {
                     status = Some(VenueStatus::Ok);
                     if tx.send(status_ev(VenueStatus::Ok)).await.is_err() {
@@ -127,6 +143,21 @@ mod tests {
         assert_eq!(backoff(5), Duration::from_secs(32));
         assert_eq!(backoff(6), Duration::from_secs(60));
         assert_eq!(backoff(50), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn cadence_scales_with_subscription_count() {
+        let books = |n: usize| (0..n).map(|i| Subscription::Book { symbol: format!("m{i}") }).collect::<Vec<_>>();
+        assert_eq!(cadence_scale(books(0).iter(), 0.5), 1.0);
+        assert_eq!(cadence_scale(books(1).iter(), 0.5), 1.0, "one book every 6s fits 0.5 rps");
+        for (n, rps) in [(10, 0.5), (40, 0.5), (40, 1.0), (200, 10.0)] {
+            let subs = books(n);
+            let k = cadence_scale(subs.iter(), rps);
+            let slow = (1.0 / rps).max(1.0);
+            let used: f64 = subs.iter().map(|s| cost(s) / (period(s).as_secs_f64() * slow * k)).sum();
+            assert!(used <= rps * POLL_SHARE + 1e-9, "{n} subs @ {rps} rps uses {used}");
+        }
+        assert!(cadence_scale(books(40).iter(), 0.5) > cadence_scale(books(10).iter(), 0.5));
     }
 
     #[test]

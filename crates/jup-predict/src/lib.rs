@@ -97,7 +97,9 @@ pub struct JupPredict {
     cfg: Config,
     http: Http,
     rpc: Rpc,
-    events: tokio::sync::Mutex<EventCache>,
+    events: std::sync::Mutex<EventCache>,
+    /// Single-flight guard for event refreshes (the data lock above is never held across I/O).
+    events_refresh: tokio::sync::Mutex<()>,
     tracks: Tracks,
 }
 
@@ -155,7 +157,8 @@ impl JupPredict {
             rpc: Rpc::new(&cfg.rpc_url),
             tracks: Tracks::open(cfg.state_dir.clone()),
             cfg,
-            events: tokio::sync::Mutex::new(None),
+            events: std::sync::Mutex::new(None),
+            events_refresh: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -163,13 +166,46 @@ impl JupPredict {
         Duration::from_secs(if self.cfg.rps() < 1.0 { 300 } else { 120 })
     }
 
+    /// Fresh cache → served. Stale → served immediately to everyone except the single caller
+    /// that wins the refresh. Empty → callers wait for the one in-flight load. The data lock is
+    /// never held across a fetch.
     async fn cached_events(&self) -> Result<Arc<Vec<ParsedEvent>>> {
-        let mut cache = self.events.lock().await;
-        if let Some((at, ev)) = cache.as_ref()
-            && at.elapsed() < self.events_ttl()
-        {
-            return Ok(ev.clone());
+        let fresh = |c: &EventCache| c.as_ref().filter(|(at, _)| at.elapsed() < self.events_ttl()).map(|(_, ev)| ev.clone());
+        let cur = self.events.lock().unwrap().clone();
+        if let Some(ev) = fresh(&cur) {
+            return Ok(ev);
         }
+        let _refresh = match (self.events_refresh.try_lock(), &cur) {
+            (Ok(g), _) => g,
+            (Err(_), Some((_, stale))) => return Ok(stale.clone()),
+            (Err(_), None) => {
+                let g = self.events_refresh.lock().await;
+                if let Some((_, ev)) = self.events.lock().unwrap().clone() {
+                    return Ok(ev); // the in-flight load finished
+                }
+                g
+            }
+        };
+        if let Some(ev) = fresh(&self.events.lock().unwrap()) {
+            return Ok(ev);
+        }
+        match self.fetch_events().await {
+            Ok(all) => {
+                let all = Arc::new(all);
+                *self.events.lock().unwrap() = Some((Instant::now(), all.clone()));
+                Ok(all)
+            }
+            Err(e) => match cur {
+                Some((_, stale)) => {
+                    tracing::warn!("jup-predict events refresh failed, serving stale: {e}");
+                    Ok(stale)
+                }
+                None => Err(e),
+            },
+        }
+    }
+
+    async fn fetch_events(&self) -> Result<Vec<ParsedEvent>> {
         let mut all = vec![];
         for page in 0..EVENT_PAGES {
             let q = [
@@ -194,8 +230,6 @@ impl JupPredict {
                 break;
             }
         }
-        let all = Arc::new(all);
-        *cache = Some((Instant::now(), all.clone()));
         Ok(all)
     }
 

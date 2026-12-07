@@ -483,6 +483,37 @@ async fn run_returns_when_subs_dropped() {
     tokio::time::timeout(Duration::from_secs(2), v.run(srx, tx)).await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn events_cache_single_flight_and_serves_stale_while_refreshing() {
+    let inner = handler(Sc::new(Pubkey([0; 32])));
+    let f = serve(move |m: &str, p: &str, b: &Value| {
+        if p.starts_with("/events") {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        inner(m, p, b)
+    })
+    .await;
+    let v = std::sync::Arc::new(venue(&f));
+    // concurrent cold loads → one fetch
+    let (a, b) = tokio::join!(v.events(), v.markets());
+    assert_eq!((a.unwrap().len(), b.unwrap().len()), (2, 3));
+    assert_eq!(f.calls("/events").len(), 1);
+    // expire the cache, start a refresh, and read while it is in flight
+    {
+        let mut c = v.events.lock().unwrap();
+        let ev = c.as_ref().unwrap().1.clone();
+        *c = Some((tokio::time::Instant::now() - Duration::from_secs(3600), ev));
+    }
+    let v2 = v.clone();
+    let refresh = tokio::spawn(async move { v2.tickers().await.unwrap().len() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t0 = std::time::Instant::now();
+    assert_eq!(v.events().await.unwrap().len(), 2);
+    assert!(t0.elapsed() < Duration::from_millis(200), "stale served without waiting: {:?}", t0.elapsed());
+    assert_eq!(refresh.await.unwrap(), 2);
+    assert_eq!(f.calls("/events").len(), 2);
+}
+
 // ---- order tracking / reconciliation (double-buy protection) ----
 
 #[tokio::test]

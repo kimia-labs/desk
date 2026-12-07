@@ -19,12 +19,19 @@ pub(crate) enum Prio {
     Events = 3,
 }
 
+/// A waiter older than this jumps ahead of every non-aged waiter (no starvation).
+const AGE_AFTER: Duration = Duration::from_secs(10);
+/// Give up instead of queueing forever (e.g. after a long 429 pause).
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
+
 struct LimState {
     next: Instant,
-    waiting: [usize; 4],
+    /// Waiters per class: [aged, Trade, Account, Market, Events].
+    waiting: [usize; 5],
 }
 
-/// ONE request budget for the whole venue: slots `1/rps` apart, handed out by priority.
+/// ONE request budget for the whole venue: slots `1/rps` apart, handed out by priority, with
+/// aging so low priorities still get a share under sustained high-priority load.
 pub(crate) struct Limiter {
     interval: Duration,
     st: Mutex<LimState>,
@@ -42,26 +49,36 @@ impl Limiter {
     pub fn new(rps: f64) -> Self {
         Self {
             interval: Duration::from_secs_f64(1.0 / rps.max(0.01)),
-            st: Mutex::new(LimState { next: Instant::now(), waiting: [0; 4] }),
+            st: Mutex::new(LimState { next: Instant::now(), waiting: [0; 5] }),
         }
     }
 
-    pub async fn acquire(&self, prio: Prio) {
-        let p = prio as usize;
-        self.st.lock().unwrap().waiting[p] += 1;
-        let _w = Waiting(self, p);
+    pub async fn acquire(&self, prio: Prio) -> Result<()> {
+        let start = Instant::now();
+        let mut w = Waiting(self, prio as usize + 1);
+        self.st.lock().unwrap().waiting[w.1] += 1;
         loop {
             let wait_until = {
                 let mut st = self.st.lock().unwrap();
                 let now = Instant::now();
-                let higher_waiting = st.waiting[..p].iter().any(|&n| n > 0);
+                if w.1 != 0 && now - start >= AGE_AFTER {
+                    st.waiting[w.1] -= 1;
+                    st.waiting[0] += 1;
+                    w.1 = 0;
+                }
+                if now - start >= ACQUIRE_TIMEOUT {
+                    return Err(Error::Timeout);
+                }
+                let higher_waiting = st.waiting[..w.1].iter().any(|&n| n > 0);
                 if now >= st.next && !higher_waiting {
                     st.next = now + self.interval;
-                    return;
+                    return Ok(());
                 }
                 // ponytail: re-poll every 50ms while a higher priority is queued; a waker
                 // queue only matters at far higher request rates than this venue allows.
-                if higher_waiting { st.next.max(now) + Duration::from_millis(50) } else { st.next }
+                let at = if higher_waiting { st.next.max(now) + Duration::from_millis(50) } else { st.next };
+                let deadline = if w.1 == 0 { start + ACQUIRE_TIMEOUT } else { start + AGE_AFTER };
+                at.min(deadline)
             };
             tokio::time::sleep_until(wait_until).await;
         }
@@ -115,7 +132,7 @@ impl Http {
         if let Some(k) = &self.key {
             rb = rb.header("x-api-key", k);
         }
-        self.limiter.acquire(prio).await;
+        self.limiter.acquire(prio).await?;
         let resp = rb.send().await.map_err(net_err)?;
         let status = resp.status().as_u16();
         let h = resp.headers();
@@ -195,26 +212,53 @@ mod tests {
     async fn limiter_spaces_calls() {
         let l = Limiter::new(2.0);
         let t0 = Instant::now();
-        l.acquire(Prio::Market).await;
-        l.acquire(Prio::Market).await;
-        l.acquire(Prio::Market).await;
+        l.acquire(Prio::Market).await.unwrap();
+        l.acquire(Prio::Market).await.unwrap();
+        l.acquire(Prio::Market).await.unwrap();
         assert_eq!(t0.elapsed(), Duration::from_millis(1000));
         l.pause(Duration::from_secs(5));
-        l.acquire(Prio::Market).await;
+        l.acquire(Prio::Market).await.unwrap();
         assert!(t0.elapsed() >= Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limiter_ages_low_priority_and_times_out() {
+        use std::sync::Arc;
+        let l = Arc::new(Limiter::new(1.0));
+        // A Trade waiter is always queued: without aging Events would starve forever.
+        let l2 = l.clone();
+        let hog = tokio::spawn(async move {
+            loop {
+                l2.acquire(Prio::Trade).await.unwrap();
+            }
+        });
+        tokio::task::yield_now().await;
+        let t0 = Instant::now();
+        l.acquire(Prio::Events).await.unwrap();
+        let waited = t0.elapsed();
+        assert!(waited >= AGE_AFTER && waited <= AGE_AFTER + Duration::from_secs(2), "{waited:?}");
+        hog.abort();
+        let _ = hog.await;
+
+        // Budget paused past the timeout → bounded wait, then Error::Timeout.
+        l.pause(Duration::from_secs(600));
+        let t0 = Instant::now();
+        assert!(matches!(l.acquire(Prio::Trade).await, Err(Error::Timeout)));
+        assert_eq!(t0.elapsed(), ACQUIRE_TIMEOUT);
+        assert_eq!(l.st.lock().unwrap().waiting, [0; 5]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn limiter_serves_higher_priority_first() {
         use std::sync::Arc;
         let l = Arc::new(Limiter::new(1.0));
-        l.acquire(Prio::Events).await; // budget now spent for 1s
+        l.acquire(Prio::Events).await.unwrap(); // budget now spent for 1s
         let order = Arc::new(Mutex::new(vec![]));
         let mut tasks = vec![];
         for p in [Prio::Events, Prio::Market, Prio::Account, Prio::Trade] {
             let (l, order) = (l.clone(), order.clone());
             tasks.push(tokio::spawn(async move {
-                l.acquire(p).await;
+                l.acquire(p).await.unwrap();
                 order.lock().unwrap().push(p);
             }));
             tokio::task::yield_now().await;
@@ -223,6 +267,6 @@ mod tests {
             t.await.unwrap();
         }
         assert_eq!(*order.lock().unwrap(), vec![Prio::Trade, Prio::Account, Prio::Market, Prio::Events]);
-        assert_eq!(l.st.lock().unwrap().waiting, [0; 4]);
+        assert_eq!(l.st.lock().unwrap().waiting, [0; 5]);
     }
 }
