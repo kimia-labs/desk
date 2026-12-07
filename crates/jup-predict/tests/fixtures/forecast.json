@@ -1,0 +1,8 @@
+{"forecast_history":[
+{"market_ticker":"POLY-3215008","event_ticker":"POLY-770450","raw_numerical_forecast":96.15,"numerical_forecast":96.15,"formatted_forecast":"96.15%","end_period_ts":1796048113,"period_interval":5},
+{"market_ticker":"POLY-3215008","event_ticker":"POLY-770450","raw_numerical_forecast":90,"numerical_forecast":90,"formatted_forecast":"90%","end_period_ts":1796049010,"period_interval":5},
+{"market_ticker":"POLY-3215008","event_ticker":"POLY-770450","raw_numerical_forecast":97,"numerical_forecast":97,"formatted_forecast":"97%","end_period_ts":1796048412,"period_interval":5},
+{"market_ticker":"POLY-3215008","event_ticker":"POLY-770450","raw_numerical_forecast":95,"numerical_forecast":95,"formatted_forecast":"95%","end_period_ts":1796048700,"period_interval":5},
+{"market_ticker":"POLY-3215008","event_ticker":"POLY-770450","raw_numerical_forecast":96,"numerical_forecast":"96","formatted_forecast":"96%","end_period_ts":"1796048950","period_interval":5},
+{"market_ticker":"POLY-3215008","numerical_forecast":null,"end_period_ts":1796048951}
+]}

@@ -1,0 +1,13 @@
+{"data":[
+{"eventId":"POLY-770450","isActive":true,"isLive":false,"category":"economics","subcategory":"","tags":["economics","fed"],"metadata":{"slug":"fed-decision-in-december","title":"Fed Decision in December?","isLive":false,"series":"polymarket","eventId":"POLY-770450","imageUrl":"https://polymarket-upload.s3.us-east-2.amazonaws.com/fed.jpg","subtitle":"","closeTime":"2026-12-09T23:59:00Z"},"volumeUsd":"115596263000000","volume24hr":"6057123000000","beginAt":null,"closeCondition":"This market will close and expire after a winner is declared.","rulesPdf":"","sportsMarketGroups":[],
+ "markets":[
+  {"provider":"polymarket","marketId":"POLY-3215008","status":"open","result":null,"marketResultPubkey":null,"title":"25 bps increase","openTime":1785372913,"closeTime":1796860740,"isTeamMarket":false,"rulesPrimary":"...","rulesSecondary":"","resolveAt":null,"pricing":{"buyYesPriceUsd":971000,"sellYesPriceUsd":969000,"sellNoPriceUsd":29000,"buyNoPriceUsd":31000,"volume":23660824},"imageUrl":null,"team":null,"outcomes":["Yes","No"],"clobTokenIds":["111662129652828266889360374468657435151479595863413519836161861837506140152890","94483965432909797688470702512207472940215538148754820061518518664128018848687"],"conditionId":"0x8a4196617dcb703e49d9bb36d3847bf6a75fd364dbd19f8d408ac944bf1a03d8","comboStatus":"disabled","marketOptions":[{"label":"Yes","buyYes":true},{"label":"No","buyYes":false}],"sportsMarketType":null,"sportsLine":null,"periodType":null,"periodNumber":null,"gameNumber":null},
+  {"provider":"polymarket","marketId":"POLY-3215007","status":"open","result":null,"title":"No change","openTime":1785372228,"closeTime":1796860740,"pricing":null,"team":null,"outcomes":["Yes","No"]},
+  {"provider":"polymarket","status":"open","title":"broken row, no marketId"}
+ ]},
+{"eventId":"POLY-1517177","isActive":true,"category":"crypto","metadata":{"title":"Bitcoin Up or Down"},"volumeUsd":5000000,
+ "markets":[
+  {"provider":"polymarket","marketId":"POLY-7634440-1","status":"open","result":null,"title":"Down","closeTime":"1796652900","isTeamMarket":true,"team":{"name":"Down Team","imageUrl":null,"color":null,"abbreviation":"DN"},"pricing":{"buyYesPriceUsd":"80000","sellYesPriceUsd":"70000","sellNoPriceUsd":null,"buyNoPriceUsd":null,"volume":1}}
+ ]},
+{"isActive":true,"metadata":{"title":"no event id"}}
+],"pagination":{"start":0,"end":3,"hasNext":false}}
