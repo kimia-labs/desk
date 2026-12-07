@@ -18,9 +18,21 @@ async function run(what: string, command: () => Promise<void>): Promise<boolean>
     await command();
     return true;
   } catch (e) {
-    toast.error(`${what} failed: ${toErrorDto(e).message}`);
+    const err = toErrorDto(e);
+    if (err.code === BETA_CODE) useUi.getState().setVenueGate("pacifica", "beta_required");
+    toast.error(`${what} failed: ${err.message}`);
     return false;
   }
+}
+
+/** Pacifica's 403 for wallets without beta access (Rust `Error::Rejected` code). */
+export const BETA_CODE = "beta_access_required";
+
+export async function claimPacificaBeta(code: string): Promise<boolean> {
+  if (!(await run("Redeem Pacifica beta code", () => source.pacificaClaimAccess(code)))) return false;
+  useUi.getState().setVenueGate("pacifica", null);
+  toast.success("Pacifica beta access unlocked");
+  return true;
 }
 
 export async function activatePhoenix() {

@@ -49,6 +49,9 @@ impl Setup for Live {
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
         self.pacifica.bind_agent_wallet(main, agent).await
     }
+    async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()> {
+        self.pacifica.claim_access_code(main, code).await
+    }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         self.pacifica.set_main_account(main);
     }
@@ -154,6 +157,7 @@ pub fn run() {
             commands::security_set,
             commands::phoenix_register,
             commands::pacifica_bind_agent,
+            commands::pacifica_claim_access,
             commands::jupiter_claim,
         ])
         .build(tauri::generate_context!())

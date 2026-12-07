@@ -71,6 +71,8 @@ export interface DataSource {
   // venue setup
   phoenixRegister(): Promise<void>;
   pacificaBindAgent(): Promise<void>;
+  /** Rust code `beta_access_required` → redeem here */
+  pacificaClaimAccess(code: string): Promise<void>;
   jupiterClaim(positionPubkey: string): Promise<void>;
   // streams
   /** Replaces any previous stream; first event is `desk`. Returns close. */

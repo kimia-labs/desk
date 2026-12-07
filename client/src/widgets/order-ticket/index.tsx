@@ -14,7 +14,8 @@ import { formatCents, formatNumber, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { PHOENIX_RENT_NOTE, activatePhoenix, depositPacifica } from "@/lib/venueSetup";
+import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, depositPacifica } from "@/lib/venueSetup";
+import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
   DEFAULT_SLIPPAGE_BPS,
@@ -234,6 +235,10 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     const venue = VENUE_LABEL[market.venue];
     switch (err.kind) {
       case "rejected":
+        if (err.code === BETA_CODE) {
+          useUi.getState().setVenueGate(market.venue, "beta_required");
+          return toast.info(`${venue} needs a beta access code for this wallet`);
+        }
         return toast.error(`Rejected by ${venue}: ${err.message}`, { duration: Infinity });
       case "geo_blocked":
         useUi.getState().setVenueGate(market.venue, "geo_blocked");
@@ -444,8 +449,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         {flight?.phase === "checking" && (
           <CheckingStatus stale={now - flight.since > STILL_CHECKING_MS} refreshing={refreshing} onRefresh={refresh} />
         )}
-        {gate === "not_onboarded" && wallet.kind === "key" ? (
-          <VenueSetupCta venue={market.venue} />
+        {(gate === "not_onboarded" || gate === "beta_required") && wallet.kind === "key" ? (
+          <VenueSetupCta venue={market.venue} beta={gate === "beta_required"} />
         ) : wallet.kind === "none" ? (
           <Button
             variant="secondary"
@@ -530,7 +535,7 @@ function CheckingStatus({ stale, refreshing, onRefresh }: { stale: boolean; refr
 }
 
 /** Venue said not_onboarded: the one-time setup replaces the submit button. */
-function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
+function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean }) {
   const [running, setRunning] = useState(false);
   const go = async (action: () => unknown) => {
     setRunning(true);
@@ -545,6 +550,14 @@ function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
           Activate Phoenix
         </Button>
         <p className="text-center text-[11px] text-muted-foreground">{PHOENIX_RENT_NOTE}</p>
+      </div>
+    );
+  }
+  if (beta) {
+    return (
+      <div className="flex flex-col items-center gap-1.5">
+        <PacificaBetaCode />
+        <p className="text-center text-[11px] text-muted-foreground">{VENUE_LABEL[venue]} is invite-only. Enter your beta code.</p>
       </div>
     );
   }
