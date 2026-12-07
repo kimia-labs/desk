@@ -10,11 +10,20 @@ use crate::{
 /// the venue diffs it against what it has and (un)subscribes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Subscription {
-    Ticker { symbol: String },
-    Book { symbol: String },
+    Ticker {
+        symbol: String,
+    },
+    Book {
+        symbol: String,
+    },
     /// `interval` in Desk notation: "1m" "5m" "15m" "1h" "4h" "1d".
-    Candles { symbol: String, interval: String },
-    Account { owner: Pubkey },
+    Candles {
+        symbol: String,
+        interval: String,
+    },
+    Account {
+        owner: Pubkey,
+    },
 }
 
 /// Streamed updates. Book and Account are always full snapshots (never deltas) so the
@@ -22,11 +31,21 @@ pub enum Subscription {
 #[derive(Debug, Clone)]
 pub enum Event {
     Ticker(Ticker),
-    Book { market_id: String, book: Book },
-    Candle { market_id: String, interval: String, candle: Candle },
+    Book {
+        market_id: String,
+        book: Book,
+    },
+    Candle {
+        market_id: String,
+        interval: String,
+        candle: Candle,
+    },
     Account(VenueAccount),
     /// Connection health. Emit `Stale` when no message for the venue's heartbeat budget.
-    Status { venue: VenueId, status: VenueStatus },
+    Status {
+        venue: VenueId,
+        status: VenueStatus,
+    },
 }
 
 /// One implementation per venue crate. All methods are safe to call concurrently.
@@ -38,7 +57,13 @@ pub trait Venue: Send + Sync {
     async fn tickers(&self) -> Result<Vec<Ticker>>;
     async fn book(&self, symbol: &str) -> Result<Book>;
     /// `from` / `to` unix seconds, inclusive.
-    async fn candles(&self, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Candle>>;
+    async fn candles(
+        &self,
+        symbol: &str,
+        interval: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<Candle>>;
     /// Read-only, needs only the wallet address. `Error::NotOnboarded` if no account.
     async fn account(&self, owner: &Pubkey) -> Result<VenueAccount>;
 
@@ -59,7 +84,12 @@ pub trait Venue: Send + Sync {
     /// On ambiguous failure returns `Error::Unknown`; caller then calls `order_status`.
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult>;
     /// Venues without cancel (Jupiter Predict) return `Error::Rejected`.
-    async fn cancel_order(&self, symbol: &str, venue_order_id: &str, signer: &dyn Signer) -> Result<()>;
+    async fn cancel_order(
+        &self,
+        symbol: &str,
+        venue_order_id: &str,
+        signer: &dyn Signer,
+    ) -> Result<()>;
     /// Reconcile by client id after `Error::Unknown`.
     /// `Ok(None)` ONLY when it is proven the order can never execute (its signed expiry /
     /// blockhash has passed AND the venue shows no trace). While it still could land, or when

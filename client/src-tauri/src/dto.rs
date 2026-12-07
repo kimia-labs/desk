@@ -44,7 +44,9 @@ impl From<Error> for ErrorDto {
             Error::Network(_) => (ErrorKind::Network, None, None),
             Error::Timeout => (ErrorKind::Timeout, None, None),
             Error::Http { status, .. } => (ErrorKind::Http, Some(status.to_string()), None),
-            Error::RateLimited { retry_after_ms } => (ErrorKind::RateLimited, None, Some(retry_after_ms)),
+            Error::RateLimited { retry_after_ms } => {
+                (ErrorKind::RateLimited, None, Some(retry_after_ms))
+            }
             Error::Rejected { code, .. } => (ErrorKind::Rejected, Some(code), None),
             Error::GeoBlocked => (ErrorKind::GeoBlocked, None, None),
             Error::NotOnboarded => (ErrorKind::NotOnboarded, None, None),
@@ -54,7 +56,12 @@ impl From<Error> for ErrorDto {
             Error::Unknown(_) => (ErrorKind::Unknown, None, None),
             Error::Other(_) => (ErrorKind::Other, None, None),
         };
-        Self { kind, message, code, retry_after_ms }
+        Self {
+            kind,
+            message,
+            code,
+            retry_after_ms,
+        }
     }
 }
 
@@ -86,7 +93,9 @@ pub struct WalletStatus {
 pub enum SecurityMode {
     EveryTrade,
     /// 1..=60; the UI offers 5 / 15 / 60.
-    Window { minutes: u32 },
+    Window {
+        minutes: u32,
+    },
 }
 
 impl From<TouchIdMode> for SecurityMode {
@@ -127,7 +136,10 @@ pub enum BookVenue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Sub {
-    Ticker { venue: VenueId, symbol: String },
+    Ticker {
+        venue: VenueId,
+        symbol: String,
+    },
     /// `venue: "merged"` emits book events with `marketId = "merged:{symbol}"`.
     /// `depth` (default 50) and `venues` (default all perp venues) apply to merged only.
     Book {
@@ -141,7 +153,11 @@ pub enum Sub {
         venues: Option<Vec<VenueId>>,
     },
     /// `interval`: "1m" "5m" "15m" "1h" "4h" "1d".
-    Candles { venue: VenueId, symbol: String, interval: String },
+    Candles {
+        venue: VenueId,
+        symbol: String,
+        interval: String,
+    },
 }
 
 /// Stream message. JSON: `{"type": "...", "data": ...}`.
@@ -185,7 +201,15 @@ impl From<Event> for StreamEvent {
         match e {
             Event::Ticker(t) => Self::Ticker(t),
             Event::Book { market_id, book } => Self::Book(BookUpdate { market_id, book }),
-            Event::Candle { market_id, interval, candle } => Self::Candle(CandleUpdate { market_id, interval, candle }),
+            Event::Candle {
+                market_id,
+                interval,
+                candle,
+            } => Self::Candle(CandleUpdate {
+                market_id,
+                interval,
+                candle,
+            }),
             Event::Account(a) => Self::Account(a),
             Event::Status { venue, status } => Self::Status(StatusUpdate { venue, status }),
         }

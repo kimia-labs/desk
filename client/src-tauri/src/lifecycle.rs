@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use block2::RcBlock;
 use objc2_app_kit::{
-    NSWorkspace, NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
-    NSWorkspaceWillSleepNotification,
+    NSWorkspace, NSWorkspaceScreensDidSleepNotification,
+    NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString};
+use objc2_foundation::{
+    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSString,
+};
 
 pub fn on_lock(f: impl Fn(&'static str) + Send + Sync + 'static) {
     let f = Arc::new(f);
@@ -18,7 +20,9 @@ pub fn on_lock(f: impl Fn(&'static str) + Send + Sync + 'static) {
         let block = RcBlock::new(move |_: NonNull<NSNotification>| f(label));
         // SAFETY: no object filter; queue None = block runs on the posting thread, and the
         // closure is Send + Sync.
-        let token = unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) };
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+        };
         std::mem::forget(token); // never removed
     };
     let ws = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -26,7 +30,15 @@ pub fn on_lock(f: impl Fn(&'static str) + Send + Sync + 'static) {
     unsafe {
         observe(&ws, NSWorkspaceWillSleepNotification, "system sleep");
         observe(&ws, NSWorkspaceScreensDidSleepNotification, "screens sleep");
-        observe(&ws, NSWorkspaceSessionDidResignActiveNotification, "session resigned");
+        observe(
+            &ws,
+            NSWorkspaceSessionDidResignActiveNotification,
+            "session resigned",
+        );
     }
-    observe(&NSDistributedNotificationCenter::defaultCenter(), &NSString::from_str("com.apple.screenIsLocked"), "screen locked");
+    observe(
+        &NSDistributedNotificationCenter::defaultCenter(),
+        &NSString::from_str("com.apple.screenIsLocked"),
+        "screen locked",
+    );
 }

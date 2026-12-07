@@ -91,17 +91,31 @@ fn anchor_discriminator(name: &str) -> [u8; 8] {
 pub(crate) fn usdc_units(amount: Decimal, min: u64) -> Result<u64> {
     let units = amount * Decimal::from(1_000_000u64);
     if units.fract() != Decimal::ZERO || amount < Decimal::from(min) {
-        return Err(Error::Rejected { code: "local_amount".into(), message: format!("{amount} USDC: need ≥ {min} with ≤ 6 decimals") });
+        return Err(Error::Rejected {
+            code: "local_amount".into(),
+            message: format!("{amount} USDC: need ≥ {min} with ≤ 6 decimals"),
+        });
     }
-    u64::try_from(units).map_err(|_| Error::Rejected { code: "local_amount".into(), message: format!("{amount} USDC too large") })
+    u64::try_from(units).map_err(|_| Error::Rejected {
+        code: "local_amount".into(),
+        message: format!("{amount} USDC too large"),
+    })
 }
 
-pub(crate) fn deposit_ix(cfg: &DepositConfig, depositor: &Pubkey, amount: Decimal) -> Result<Instruction> {
+pub(crate) fn deposit_ix(
+    cfg: &DepositConfig,
+    depositor: &Pubkey,
+    amount: Decimal,
+) -> Result<Instruction> {
     let units = usdc_units(amount, MIN_DEPOSIT_USDC)?;
     let mint = pk(USDC_MINT);
     let mut data = anchor_discriminator("deposit").to_vec();
     data.extend_from_slice(&units.to_le_bytes());
-    let m = |pubkey, is_signer, is_writable| AccountMeta { pubkey, is_signer, is_writable };
+    let m = |pubkey, is_signer, is_writable| AccountMeta {
+        pubkey,
+        is_signer,
+        is_writable,
+    };
     let event_authority = find_program_address(&[b"__event_authority"], &cfg.program).0;
     Ok(Instruction {
         program_id: cfg.program,
@@ -124,34 +138,75 @@ pub(crate) fn deposit_ix(cfg: &DepositConfig, depositor: &Pubkey, amount: Decima
 impl Pacifica {
     /// Main and only main: refuse an agent key for setup and funds ops.
     fn require_main(&self, signer: &dyn Signer) -> Result<Pubkey> {
-        let main = self.main_account.read().unwrap().unwrap_or_else(|| signer.pubkey());
+        let main = self
+            .main_account
+            .read()
+            .unwrap()
+            .unwrap_or_else(|| signer.pubkey());
         if signer.pubkey() != main {
-            return Err(Error::Signer("this action needs the main wallet, not the agent key".into()));
+            return Err(Error::Signer(
+                "this action needs the main wallet, not the agent key".into(),
+            ));
         }
         Ok(main)
     }
 
-    async fn main_post(&self, signer: &dyn Signer, path: &'static str, op: &'static str, data: Map<String, Value>, purpose: SignPurpose) -> Result<Value> {
+    async fn main_post(
+        &self,
+        signer: &dyn Signer,
+        path: &'static str,
+        op: &'static str,
+        data: Map<String, Value>,
+        purpose: SignPurpose,
+    ) -> Result<Value> {
         let main = self.require_main(signer)?;
-        self.signed_post(Built { path, op, data }, main, signer, purpose, Prio::Write).await
+        self.signed_post(Built { path, op, data }, main, signer, purpose, Prio::Write)
+            .await
     }
 
     /// Main wallet authorizes `agent` to trade for it (`bind_agent_wallet`).
     pub async fn bind_agent_wallet(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
         let d = json!({"agent_wallet": agent.to_string()});
-        self.main_post(main, "/agent/bind", "bind_agent_wallet", obj(d), SignPurpose::Approve).await.map(drop)
+        self.main_post(
+            main,
+            "/agent/bind",
+            "bind_agent_wallet",
+            obj(d),
+            SignPurpose::Approve,
+        )
+        .await
+        .map(drop)
     }
 
     /// Approve a builder code with a fee ceiling. `max_fee_rate` is a fraction: 0.001 = 0.1%.
-    pub async fn approve_builder_code(&self, main: &dyn Signer, code: &str, max_fee_rate: Decimal) -> Result<()> {
+    pub async fn approve_builder_code(
+        &self,
+        main: &dyn Signer,
+        code: &str,
+        max_fee_rate: Decimal,
+    ) -> Result<()> {
         if !(3..=16).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(Error::Rejected { code: "local_builder_code".into(), message: format!("bad builder code {code:?}") });
+            return Err(Error::Rejected {
+                code: "local_builder_code".into(),
+                message: format!("bad builder code {code:?}"),
+            });
         }
         if max_fee_rate <= Decimal::ZERO || max_fee_rate > Decimal::new(1, 2) {
-            return Err(Error::Rejected { code: "local_fee_rate".into(), message: format!("max_fee_rate {max_fee_rate} outside (0, 0.01]") });
+            return Err(Error::Rejected {
+                code: "local_fee_rate".into(),
+                message: format!("max_fee_rate {max_fee_rate} outside (0, 0.01]"),
+            });
         }
         let d = json!({"builder_code": code, "max_fee_rate": max_fee_rate.normalize().to_string()});
-        self.main_post(main, "/account/builder_codes/approve", "approve_builder_code", obj(d), SignPurpose::Approve).await.map(drop)
+        self.main_post(
+            main,
+            "/account/builder_codes/approve",
+            "approve_builder_code",
+            obj(d),
+            SignPurpose::Approve,
+        )
+        .await
+        .map(drop)
     }
 
     /// Off-chain withdraw request; the relayer pays out USDC to the main wallet (fee $1, min $1).
@@ -162,18 +217,37 @@ impl Pacifica {
     pub async fn withdraw(&self, main: &dyn Signer, amount_usdc: Decimal) -> Result<()> {
         usdc_units(amount_usdc, 1)?;
         let d = json!({"amount": amount_usdc.normalize().to_string()});
-        self.main_post(main, "/account/withdraw", "withdraw", obj(d), SignPurpose::Withdraw).await.map(drop)
+        self.main_post(
+            main,
+            "/account/withdraw",
+            "withdraw",
+            obj(d),
+            SignPurpose::Withdraw,
+        )
+        .await
+        .map(drop)
     }
 
     /// Withdrawals at or after `since_ms` (unix ms), newest first, from `/account/balance/history`
     /// (first 100 rows). For reconciling a withdraw that came back `Unknown`.
-    pub async fn recent_withdrawals(&self, owner: &Pubkey, since_ms: i64) -> Result<Vec<Withdrawal>> {
+    pub async fn recent_withdrawals(
+        &self,
+        owner: &Pubkey,
+        since_ms: i64,
+    ) -> Result<Vec<Withdrawal>> {
         let q = [("account", owner.to_string()), ("limit", "100".to_string())];
-        Ok(withdrawals(&self.rest.get("/account/balance/history", &q).await?, since_ms))
+        Ok(withdrawals(
+            &self.rest.get("/account/balance/history", &q).await?,
+            since_ms,
+        ))
     }
 
     /// Unsigned USDC deposit instruction (min 10 USDC). Errors until `Config.deposit` is set.
-    pub fn deposit_instruction(&self, depositor: &Pubkey, amount_usdc: Decimal) -> Result<Instruction> {
+    pub fn deposit_instruction(
+        &self,
+        depositor: &Pubkey,
+        amount_usdc: Decimal,
+    ) -> Result<Instruction> {
         let cfg = self.cfg.deposit.as_ref().ok_or_else(|| {
             Error::Other("Pacifica deposit program unconfirmed (PCFA5… live vs pCfAcx… in bridge/info); set Config.deposit".into())
         })?;
@@ -183,26 +257,47 @@ impl Pacifica {
     /// Read-only RPC check that `Config.deposit` is coherent: program executable,
     /// vault is a USDC token account owned by `central_state`.
     pub async fn verify_deposit_config(&self) -> Result<()> {
-        let cfg = self.cfg.deposit.as_ref().ok_or_else(|| Error::Other("Config.deposit not set".into()))?;
-        let rpc = self.cfg.rpc_url.as_deref().ok_or_else(|| Error::Other("Config.rpc_url not set".into()))?;
+        let cfg = self
+            .cfg
+            .deposit
+            .as_ref()
+            .ok_or_else(|| Error::Other("Config.deposit not set".into()))?;
+        let rpc = self
+            .cfg
+            .rpc_url
+            .as_deref()
+            .ok_or_else(|| Error::Other("Config.rpc_url not set".into()))?;
         let http = reqwest::Client::new();
         let get = |key: Pubkey| {
             let http = http.clone();
             async move {
                 let body = json!({"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":[key.to_string(),{"encoding":"jsonParsed"}]});
-                let v: Value = http.post(rpc).json(&body).send().await.map_err(|e| transport_error(e, Kind::Read))?
-                    .json().await.map_err(|e| Error::Decode(e.without_url().to_string()))?;
+                let v: Value = http
+                    .post(rpc)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| transport_error(e, Kind::Read))?
+                    .json()
+                    .await
+                    .map_err(|e| Error::Decode(e.without_url().to_string()))?;
                 Ok::<Value, Error>(v["result"]["value"].clone())
             }
         };
         let program = get(cfg.program).await?;
         if program["executable"] != true {
-            return Err(Error::Other(format!("deposit program {} not executable", cfg.program)));
+            return Err(Error::Other(format!(
+                "deposit program {} not executable",
+                cfg.program
+            )));
         }
         let vault = get(cfg.vault).await?;
         let info = &vault["data"]["parsed"]["info"];
         if info["mint"] != USDC_MINT || info["owner"] != cfg.central_state.to_string().as_str() {
-            return Err(Error::Other(format!("vault {} is not a USDC account of {}", cfg.vault, cfg.central_state)));
+            return Err(Error::Other(format!(
+                "vault {} is not a USDC account of {}",
+                cfg.vault, cfg.central_state
+            )));
         }
         Ok(())
     }
@@ -250,14 +345,20 @@ mod tests {
 
     #[test]
     fn discriminator_matches_live_tx() {
-        assert_eq!(anchor_discriminator("deposit"), [0xf2, 0x23, 0xc6, 0x89, 0x52, 0xe1, 0xf2, 0xb6]);
+        assert_eq!(
+            anchor_discriminator("deposit"),
+            [0xf2, 0x23, 0xc6, 0x89, 0x52, 0xe1, 0xf2, 0xb6]
+        );
     }
 
     #[test]
     fn pdas_match_observed() {
         let c = DepositConfig::observed_pcfa5();
         let ea = find_program_address(&[b"__event_authority"], &c.program).0;
-        assert_eq!(ea.to_string(), "2cPFdP7ADcdQE2rG9BqASYAVosZv3PX5yCyTdYCfGq8V");
+        assert_eq!(
+            ea.to_string(),
+            "2cPFdP7ADcdQE2rG9BqASYAVosZv3PX5yCyTdYCfGq8V"
+        );
         // Vault is the central state's USDC ATA: checks our ATA derivation.
         assert_eq!(ata(&c.central_state, &pk(USDC_MINT)), c.vault);
     }
@@ -277,20 +378,39 @@ mod tests {
         assert!(deposit_ix(&c, &me.pubkey(), Decimal::from(9)).is_err());
         assert!(deposit_ix(&c, &me.pubkey(), Decimal::from_str("10.0000001").unwrap()).is_err());
         // Unconfirmed by default.
-        assert!(Pacifica::new(Config::default()).deposit_instruction(&me.pubkey(), Decimal::from(20)).is_err());
+        assert!(
+            Pacifica::new(Config::default())
+                .deposit_instruction(&me.pubkey(), Decimal::from(20))
+                .is_err()
+        );
     }
 
     #[tokio::test]
     async fn agent_cannot_withdraw_or_bind() {
-        let p = Pacifica::new(Config { rest_url: "http://127.0.0.1:9".into(), ..Config::default() });
+        let p = Pacifica::new(Config {
+            rest_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        });
         let main = FakeSigner::main();
         let agent = FakeSigner::agent();
         use desk_model::Signer as _;
         p.set_main_account(Some(main.pubkey()));
-        assert!(matches!(p.withdraw(&agent, Decimal::from(5)).await, Err(Error::Signer(_))));
-        assert!(matches!(p.bind_agent_wallet(&agent, &agent.pubkey()).await, Err(Error::Signer(_))));
-        assert!(matches!(p.approve_builder_code(&main, "x", Decimal::new(1, 3)).await, Err(Error::Rejected { .. })));
-        assert!(matches!(p.withdraw(&main, Decimal::from_str("0.5").unwrap()).await, Err(Error::Rejected { .. })));
+        assert!(matches!(
+            p.withdraw(&agent, Decimal::from(5)).await,
+            Err(Error::Signer(_))
+        ));
+        assert!(matches!(
+            p.bind_agent_wallet(&agent, &agent.pubkey()).await,
+            Err(Error::Signer(_))
+        ));
+        assert!(matches!(
+            p.approve_builder_code(&main, "x", Decimal::new(1, 3)).await,
+            Err(Error::Rejected { .. })
+        ));
+        assert!(matches!(
+            p.withdraw(&main, Decimal::from_str("0.5").unwrap()).await,
+            Err(Error::Rejected { .. })
+        ));
     }
 
     #[test]
@@ -301,7 +421,14 @@ mod tests {
             {"amount":"-5","event_type":"withdraw","created_at":100}
         ]);
         let w = withdrawals(&rows, 150);
-        assert_eq!(w, vec![Withdrawal { amount: Decimal::from(2000), event_type: "withdraw".into(), created_at: 200 }]);
+        assert_eq!(
+            w,
+            vec![Withdrawal {
+                amount: Decimal::from(2000),
+                event_type: "withdraw".into(),
+                created_at: 200
+            }]
+        );
         assert_eq!(withdrawals(&rows, 0).len(), 2);
     }
 
@@ -339,8 +466,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "live mainnet RPC; needs HELIUS_RPC_URL"]
     async fn observed_deposit_accounts_check_out() {
-        let Ok(rpc) = std::env::var("HELIUS_RPC_URL") else { return };
-        let p = Pacifica::new(Config { deposit: Some(DepositConfig::observed_pcfa5()), rpc_url: Some(rpc), ..Config::default() });
+        let Ok(rpc) = std::env::var("HELIUS_RPC_URL") else {
+            return;
+        };
+        let p = Pacifica::new(Config {
+            deposit: Some(DepositConfig::observed_pcfa5()),
+            rpc_url: Some(rpc),
+            ..Config::default()
+        });
         p.verify_deposit_config().await.unwrap();
     }
 }

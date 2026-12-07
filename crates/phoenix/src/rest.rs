@@ -88,11 +88,17 @@ impl Http {
             let resp = build(&self.client).send().await.map_err(net_err)?;
             let status = resp.status().as_u16();
             if status == 429 {
-                let wait = retry_after(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+                let wait = retry_after(
+                    resp.headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
                 self.back_off(wait).await;
                 attempt += 1;
                 if attempt > MAX_429_RETRIES {
-                    return Err(Error::RateLimited { retry_after_ms: wait.as_millis() as u64 });
+                    return Err(Error::RateLimited {
+                        retry_after_ms: wait.as_millis() as u64,
+                    });
                 }
                 tracing::debug!(?wait, "phoenix 429, backing off");
                 continue;
@@ -109,14 +115,21 @@ impl Http {
 
 /// Strips the URL: RPC URLs carry API keys (Helius `?api-key=`) and must never reach errors/logs.
 pub fn net_err(e: reqwest::Error) -> Error {
-    if e.is_timeout() { Error::Timeout } else { Error::Network(e.without_url().to_string()) }
+    if e.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Network(e.without_url().to_string())
+    }
 }
 
 fn http_err(status: u16, body: String) -> Error {
     if status == 451 || (status == 403 && body.to_lowercase().contains("region")) {
         return Error::GeoBlocked;
     }
-    Error::Http { status, body: truncate(&body) }
+    Error::Http {
+        status,
+        body: truncate(&body),
+    }
 }
 
 fn truncate(s: &str) -> String {
@@ -125,7 +138,10 @@ fn truncate(s: &str) -> String {
 
 /// `retry-after` in seconds (Phoenix sends `2`); default 2 s.
 pub fn retry_after(h: Option<&str>) -> Duration {
-    let secs = h.and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(2.0);
+    let secs = h
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| *s >= 0.0)
+        .unwrap_or(2.0);
     Duration::from_secs_f64(secs.min(60.0))
 }
 
@@ -154,7 +170,10 @@ pub struct LeverageTier {
 
 impl ApiMarket {
     pub fn units(&self) -> Units {
-        Units { tick_size: self.tick_size, base_lots_decimals: self.base_lots_decimals }
+        Units {
+            tick_size: self.tick_size,
+            base_lots_decimals: self.base_lots_decimals,
+        }
     }
 
     pub fn to_model(&self) -> Market {
@@ -208,7 +227,11 @@ pub fn book_to_model(bids: &[(f64, f64)], asks: &[(f64, f64)], u: &Units, now_ms
             })
             .collect()
     };
-    Book { bids: lv(bids), asks: lv(asks), updated_at: now_ms }
+    Book {
+        bids: lv(bids),
+        asks: lv(asks),
+        updated_at: now_ms,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,7 +265,10 @@ pub fn check_interval(interval: &str) -> Result<()> {
     if TIMEFRAMES.contains(&interval) {
         Ok(())
     } else {
-        Err(crate::units::reject("bad_interval", format!("unsupported interval {interval}")))
+        Err(crate::units::reject(
+            "bad_interval",
+            format!("unsupported interval {interval}"),
+        ))
     }
 }
 
@@ -339,11 +365,15 @@ pub struct PositionMargin {
 }
 
 fn int(s: &str) -> Result<i128> {
-    s.parse().map_err(|_| Error::Decode(format!("not an integer: {s}")))
+    s.parse()
+        .map_err(|_| Error::Decode(format!("not an integer: {s}")))
 }
 
 /// Trader state -> account. `units` maps symbol -> lot sizes.
-pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>) -> Result<VenueAccount> {
+pub fn account_to_model(
+    st: &TraderStateResponse,
+    units: &HashMap<String, Units>,
+) -> Result<VenueAccount> {
     let snap = &st.snapshot;
     if snap.capabilities.state == "uninitialized" || snap.subaccounts.is_empty() {
         return Err(Error::NotOnboarded);
@@ -417,7 +447,12 @@ pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>
 /// Resting orders of the cross subaccount: (symbol, price_ticks, sequence, remaining lots).
 pub fn open_orders(st: &TraderStateResponse) -> Vec<(String, u64, u64, u64)> {
     let mut out = Vec::new();
-    for sub in st.snapshot.subaccounts.iter().filter(|s| s.subaccount_index == 0) {
+    for sub in st
+        .snapshot
+        .subaccounts
+        .iter()
+        .filter(|s| s.subaccount_index == 0)
+    {
         for g in &sub.orders {
             for o in &g.orders {
                 if let (Ok(p), Ok(s), Ok(r)) = (
@@ -439,8 +474,20 @@ mod tests {
 
     fn units() -> HashMap<String, Units> {
         HashMap::from([
-            ("AAPL".to_string(), Units { tick_size: 10, base_lots_decimals: 3 }),
-            ("SOL".to_string(), Units { tick_size: 100, base_lots_decimals: 2 }),
+            (
+                "AAPL".to_string(),
+                Units {
+                    tick_size: 10,
+                    base_lots_decimals: 3,
+                },
+            ),
+            (
+                "SOL".to_string(),
+                Units {
+                    tick_size: 100,
+                    base_lots_decimals: 2,
+                },
+            ),
         ])
     }
 
@@ -459,7 +506,11 @@ mod tests {
         for _ in 0..4 {
             h.throttle().await;
         }
-        assert!(t0.elapsed() >= Duration::from_millis(290), "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(290),
+            "{:?}",
+            t0.elapsed()
+        );
         h.back_off(Duration::from_millis(200)).await;
         let t1 = Instant::now();
         h.throttle().await;
@@ -481,7 +532,10 @@ mod tests {
 
     #[test]
     fn book_snaps_float_noise() {
-        let u = Units { tick_size: 100, base_lots_decimals: 2 };
+        let u = Units {
+            tick_size: 100,
+            base_lots_decimals: 2,
+        };
         let b: ApiBook = serde_json::from_str(
             r#"{"slot":1,"symbol":"SOL","bids":[[61.06,19.0],[61.04999999999,2.0],[60.0,0.0]],"asks":[[61.07,144.13]],"mid":61.065}"#,
         )
@@ -505,7 +559,10 @@ mod tests {
     fn uninitialized_trader_is_not_onboarded() {
         let j = r#"{"authority":"x","traderPdaIndex":0,"slot":1,"slotIndex":1,"snapshot":{"version":1,"capabilities":{"flags":0,"state":"uninitialized","capabilities":{}},"makerFeeOverrideMultiplier":1.0,"takerFeeOverrideMultiplier":1.0,"subaccounts":[]}}"#;
         let st: TraderStateResponse = serde_json::from_str(j).unwrap();
-        assert!(matches!(account_to_model(&st, &units()), Err(Error::NotOnboarded)));
+        assert!(matches!(
+            account_to_model(&st, &units()),
+            Err(Error::NotOnboarded)
+        ));
     }
 
     /// Trimmed from a live trader (collateral in micro-USDC, short AAPL position).

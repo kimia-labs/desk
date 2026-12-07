@@ -16,10 +16,19 @@ pub struct Fake {
 
 impl Fake {
     pub fn calls(&self, path_prefix: &str) -> Vec<Value> {
-        self.log.lock().unwrap().iter().filter(|(_, p, _)| p.starts_with(path_prefix)).map(|c| c.2.clone()).collect()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p.starts_with(path_prefix))
+            .map(|c| c.2.clone())
+            .collect()
     }
     pub fn rpc_calls(&self, method: &str) -> usize {
-        self.calls("/rpc").iter().filter(|b| b["method"] == method).count()
+        self.calls("/rpc")
+            .iter()
+            .filter(|b| b["method"] == method)
+            .count()
     }
 }
 
@@ -31,7 +40,9 @@ pub async fn serve(h: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync 
     let log2 = log.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = l.accept().await else { return };
+            let Ok((mut sock, _)) = l.accept().await else {
+                return;
+            };
             let (h, log) = (h.clone(), log2.clone());
             tokio::spawn(async move {
                 let mut buf = vec![];
@@ -49,7 +60,11 @@ pub async fn serve(h: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync 
                 let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                 let len: usize = head
                     .lines()
-                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap_or(0))
+                    })
                     .unwrap_or(0);
                 while buf.len() < head_end + len {
                     let n = sock.read(&mut chunk).await.unwrap_or(0);
@@ -62,7 +77,9 @@ pub async fn serve(h: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync 
                 let method = first.next().unwrap_or_default().to_string();
                 let path = first.next().unwrap_or_default().to_string();
                 let body: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
-                log.lock().unwrap().push((method.clone(), path.clone(), body.clone()));
+                log.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
                 let (status, resp) = h(&method, &path, &body);
                 let resp = resp.to_string();
                 let out = format!(

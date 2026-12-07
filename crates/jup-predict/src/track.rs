@@ -39,11 +39,17 @@ impl Tracks {
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| {
                 serde_json::from_slice(&b)
-                    .map_err(|e| tracing::warn!("jup-predict: unreadable order records, starting empty: {e}"))
+                    .map_err(|e| {
+                        tracing::warn!("jup-predict: unreadable order records, starting empty: {e}")
+                    })
                     .ok()
             })
             .unwrap_or_default();
-        Self { path, map: Mutex::new(map), claimed: Mutex::default() }
+        Self {
+            path,
+            map: Mutex::new(map),
+            claimed: Mutex::default(),
+        }
     }
 
     pub fn get(&self, client_id: &str) -> Option<Track> {
@@ -53,8 +59,13 @@ impl Tracks {
     /// Reserve `client_id` for one place_order; known or in-flight ids are rejected.
     pub fn claim(&self, client_id: &str) -> Result<()> {
         let map = self.map.lock().unwrap();
-        if map.contains_key(client_id) || !self.claimed.lock().unwrap().insert(client_id.to_string()) {
-            return Err(Error::Rejected { code: "duplicate_client_id".into(), message: client_id.into() });
+        if map.contains_key(client_id)
+            || !self.claimed.lock().unwrap().insert(client_id.to_string())
+        {
+            return Err(Error::Rejected {
+                code: "duplicate_client_id".into(),
+                message: client_id.into(),
+            });
         }
         Ok(())
     }
@@ -70,7 +81,9 @@ impl Tracks {
         let cutoff = now_ms() - KEEP_MS;
         map.retain(|_, t| t.created_ms > cutoff);
         map.insert(client_id.to_string(), t);
-        let Some(path) = &self.path else { return Ok(()) };
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
         let io = |e: std::io::Error| Error::Other(format!("could not persist order record: {e}"));
         let bytes = serde_json::to_vec(&*map).map_err(|e| Error::Other(e.to_string()))?;
         if let Some(dir) = path.parent() {
@@ -87,7 +100,12 @@ mod tests {
     use super::*;
 
     fn t(sig: &str, created_ms: i64) -> Track {
-        Track { order_pubkey: Some("O".into()), signature: sig.into(), last_valid_block_height: 9, created_ms }
+        Track {
+            order_pubkey: Some("O".into()),
+            signature: sig.into(),
+            last_valid_block_height: 9,
+            created_ms,
+        }
     }
 
     #[test]

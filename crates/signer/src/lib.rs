@@ -56,7 +56,11 @@ impl<T: Zeroize> fmt::Debug for Secret<T> {
 pub type Seed = Secret<[u8; 32]>;
 
 pub fn pubkey_of(seed: &Seed) -> Pubkey {
-    Pubkey(SigningKey::from_bytes(seed.expose()).verifying_key().to_bytes())
+    Pubkey(
+        SigningKey::from_bytes(seed.expose())
+            .verifying_key()
+            .to_bytes(),
+    )
 }
 
 /// User pref (Settings > Security). JSON: `{"mode":"every_trade"}` | `{"mode":"window","minutes":15}`.
@@ -141,7 +145,8 @@ struct Unlocked {
 
 impl State {
     fn purge(&mut self, (now, wall): (Instant, SystemTime)) {
-        self.keys.retain(|_, u| now < u.until && wall < u.until_wall);
+        self.keys
+            .retain(|_, u| now < u.until && wall < u.until_wall);
     }
 }
 
@@ -152,8 +157,16 @@ fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if ok { Ok(()) } else { Err(Error::Signer(format!("bad key name {name:?}: use [a-z0-9_]"))) }
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Signer(format!(
+            "bad key name {name:?}: use [a-z0-9_]"
+        )))
+    }
 }
 
 fn reason(purpose: SignPurpose, name: &str) -> String {
@@ -178,9 +191,9 @@ fn window_for(mode: TouchIdMode, purpose: SignPurpose) -> Option<Duration> {
 
 fn check_expected(key: &SigningKey, expect: Option<Pubkey>) -> Result<()> {
     match expect {
-        Some(pk) if pk.0 != key.verifying_key().to_bytes() => {
-            Err(Error::Signer(format!("key changed since this signer was made (want {pk})")))
-        }
+        Some(pk) if pk.0 != key.verifying_key().to_bytes() => Err(Error::Signer(format!(
+            "key changed since this signer was made (want {pk})"
+        ))),
         _ => Ok(()),
     }
 }
@@ -189,13 +202,21 @@ impl fmt::Debug for Keystore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = guard(&self.0.state);
         let names: Vec<&String> = s.keys.keys().collect();
-        f.debug_struct("Keystore").field("mode", &s.mode).field("unlocked", &names).finish()
+        f.debug_struct("Keystore")
+            .field("mode", &s.mode)
+            .field("unlocked", &names)
+            .finish()
     }
 }
 
 impl Keystore {
     pub fn new(vault: Box<dyn Vault>, clock: Box<dyn Clock>) -> Self {
-        Self(Arc::new(Inner { vault, clock, state: Mutex::default(), prompt: Mutex::new(()) }))
+        Self(Arc::new(Inner {
+            vault,
+            clock,
+            state: Mutex::default(),
+            prompt: Mutex::new(()),
+        }))
     }
 
     /// Real Keychain backend; picks Secure Enclave or the dev fallback and logs which.
@@ -247,14 +268,18 @@ impl Keystore {
         check_name(name)?;
         let pk = Pubkey::from_base58(pubkey.trim())?;
         self.ensure_free(name)?;
-        self.0.vault.set(&format!("pub:{name}"), pk.to_string().as_bytes())?;
+        self.0
+            .vault
+            .set(&format!("pub:{name}"), pk.to_string().as_bytes())?;
         Ok(pk)
     }
 
     fn ensure_free(&self, name: &str) -> Result<()> {
         let v = &self.0.vault;
         if v.get(&format!("pub:{name}"))?.is_some() || v.get(&format!("key:{name}"))?.is_some() {
-            return Err(Error::Signer(format!("key {name:?} exists; delete it first")));
+            return Err(Error::Signer(format!(
+                "key {name:?} exists; delete it first"
+            )));
         }
         Ok(())
     }
@@ -265,7 +290,11 @@ impl Keystore {
         let pk = pubkey_of(seed);
         let blob = self.seal(seed)?;
         self.0.vault.set(&format!("key:{name}"), blob.expose())?;
-        if let Err(e) = self.0.vault.set(&format!("pub:{name}"), pk.to_string().as_bytes()) {
+        if let Err(e) = self
+            .0
+            .vault
+            .set(&format!("pub:{name}"), pk.to_string().as_bytes())
+        {
             let _ = self.0.vault.delete(&format!("key:{name}"));
             return Err(e);
         }
@@ -282,7 +311,9 @@ impl Keystore {
 
     /// `None` if no such key.
     pub fn pubkey(&self, name: &str) -> Result<Option<Pubkey>> {
-        let Some(raw) = self.0.vault.get(&format!("pub:{name}"))? else { return Ok(None) };
+        let Some(raw) = self.0.vault.get(&format!("pub:{name}"))? else {
+            return Ok(None);
+        };
         let s = std::str::from_utf8(raw.expose()).map_err(|e| Error::Decode(e.to_string()))?;
         Pubkey::from_base58(s).map(Some)
     }
@@ -314,8 +345,14 @@ impl Keystore {
     /// `Signer` for venue crates, pinned to the key's current pubkey: if the key is later
     /// replaced, this signer refuses to sign. Watch-only keys fail at sign time.
     pub fn signer(&self, name: &str) -> Result<KeySigner> {
-        let pubkey = self.pubkey(name)?.ok_or_else(|| Error::Signer(format!("no key {name:?}")))?;
-        Ok(KeySigner { ks: self.clone(), name: name.to_owned(), pubkey })
+        let pubkey = self
+            .pubkey(name)?
+            .ok_or_else(|| Error::Signer(format!("no key {name:?}")))?;
+        Ok(KeySigner {
+            ks: self.clone(),
+            name: name.to_owned(),
+            pubkey,
+        })
     }
 
     /// Blocking (may show Touch ID). Async callers go through `KeySigner`.
@@ -353,7 +390,14 @@ impl Keystore {
             let mut s = guard(&self.0.state);
             if s.epoch == epoch {
                 let (now, wall) = self.0.clock.now();
-                s.keys.insert(name.to_owned(), Unlocked { key, until: now + w, until_wall: wall + w });
+                s.keys.insert(
+                    name.to_owned(),
+                    Unlocked {
+                        key,
+                        until: now + w,
+                        until_wall: wall + w,
+                    },
+                );
                 drop(s);
                 self.schedule_expiry(w);
             }
@@ -392,12 +436,18 @@ impl Keystore {
         let seed = Seed::new(p[..32].try_into().expect("32"));
         let pk = pubkey_of(&seed);
         if pk.0 != p[32..] || Some(pk) != self.pubkey(name)? {
-            return Err(Error::Signer(format!("{name:?}: stored key does not match its pubkey")));
+            return Err(Error::Signer(format!(
+                "{name:?}: stored key does not match its pubkey"
+            )));
         }
         if self.0.vault.stale(blob.expose()) {
             let new = self.0.vault.seal(p)?;
             self.0.vault.set(&account, new.expose())?;
-            tracing::info!(name, protection = self.0.vault.kind(), "desk-signer: key re-sealed");
+            tracing::info!(
+                name,
+                protection = self.0.vault.kind(),
+                "desk-signer: key re-sealed"
+            );
         }
         Ok(seed)
     }
@@ -427,7 +477,10 @@ pub struct KeySigner {
 
 impl fmt::Debug for KeySigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeySigner").field("name", &self.name).field("pubkey", &self.pubkey).finish()
+        f.debug_struct("KeySigner")
+            .field("name", &self.name)
+            .field("pubkey", &self.pubkey)
+            .finish()
     }
 }
 
@@ -438,7 +491,12 @@ impl Signer for KeySigner {
     }
 
     async fn sign(&self, message: &[u8], purpose: SignPurpose) -> Result<Signature> {
-        let (ks, name, msg, pk) = (self.ks.clone(), self.name.clone(), message.to_vec(), self.pubkey);
+        let (ks, name, msg, pk) = (
+            self.ks.clone(),
+            self.name.clone(),
+            message.to_vec(),
+            self.pubkey,
+        );
         tokio::task::spawn_blocking(move || ks.sign_inner(&name, &msg, purpose, Some(pk)))
             .await
             .map_err(|e| Error::Signer(format!("sign task: {e}")))?

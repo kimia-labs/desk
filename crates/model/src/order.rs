@@ -21,7 +21,11 @@ pub enum TimeInForce {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OrderKind {
     /// `slippage_bps` ignored where the venue sets price itself (Jupiter Predict).
@@ -42,10 +46,22 @@ mod tests {
 
     #[test]
     fn order_kind_fields_are_camel_case() {
-        let v = serde_json::to_value(OrderKind::Market { slippage_bps: Some(50) }).unwrap();
+        let v = serde_json::to_value(OrderKind::Market {
+            slippage_bps: Some(50),
+        })
+        .unwrap();
         assert_eq!(v, serde_json::json!({"type": "market", "slippageBps": 50}));
-        let k: OrderKind = serde_json::from_value(serde_json::json!({"type": "limit", "price": "1.5", "tif": "post_only"})).unwrap();
-        assert_eq!(k, OrderKind::Limit { price: Decimal::new(15, 1), tif: TimeInForce::PostOnly });
+        let k: OrderKind = serde_json::from_value(
+            serde_json::json!({"type": "limit", "price": "1.5", "tif": "post_only"}),
+        )
+        .unwrap();
+        assert_eq!(
+            k,
+            OrderKind::Limit {
+                price: Decimal::new(15, 1),
+                tif: TimeInForce::PostOnly
+            }
+        );
     }
 }
 

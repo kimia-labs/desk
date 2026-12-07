@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_engine::{Accounts, merge_books};
 use desk_model::{
-    Book, Candle, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey, Result, Signer,
-    Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey,
+    Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
 use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
 use tokio::sync::{mpsc, watch};
@@ -70,23 +70,42 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Keychain calls block (and `export` shows Touch ID): keep them off the async workers.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| Error::Other(format!("task: {e}")))?
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Other(format!("task: {e}")))?
 }
 
 fn read_wallet(keys: &Keystore) -> Result<Wallet> {
     let pubkey = keys.pubkey(MAIN)?;
     let can_sign = pubkey.is_some() && keys.can_sign(MAIN)?;
-    let agent = if can_sign { keys.pubkey(PACIFICA_AGENT)? } else { None };
-    Ok(Wallet { pubkey, can_sign, agent })
+    let agent = if can_sign {
+        keys.pubkey(PACIFICA_AGENT)?
+    } else {
+        None
+    };
+    Ok(Wallet {
+        pubkey,
+        can_sign,
+        agent,
+    })
 }
 
 fn no_key_status(w: &Wallet) -> VenueStatus {
-    if w.pubkey.is_some() { VenueStatus::Disconnected } else { VenueStatus::NeedsKey }
+    if w.pubkey.is_some() {
+        VenueStatus::Disconnected
+    } else {
+        VenueStatus::NeedsKey
+    }
 }
 
 impl App {
     /// Reads the wallet and the saved Touch ID mode. Call `start` from inside the async runtime.
-    pub fn new(venues: Vec<Arc<dyn Venue>>, setup: Box<dyn Setup>, keys: Keystore, data_dir: PathBuf) -> Arc<Self> {
+    pub fn new(
+        venues: Vec<Arc<dyn Venue>>,
+        setup: Box<dyn Setup>,
+        keys: Keystore,
+        data_dir: PathBuf,
+    ) -> Arc<Self> {
         if let Ok(raw) = std::fs::read(data_dir.join(SECURITY_FILE)) {
             match serde_json::from_slice::<SecurityMode>(&raw).map(|m| keys.set_mode(m.into())) {
                 Ok(Ok(())) => {}
@@ -120,7 +139,11 @@ impl App {
     pub fn start(self: &Arc<Self>) {
         let (tx, mut rx) = mpsc::channel(1024);
         for v in &self.venues {
-            tokio::spawn(run_venue(v.clone(), self.routes[&v.id()].subscribe(), tx.clone()));
+            tokio::spawn(run_venue(
+                v.clone(),
+                self.routes[&v.id()].subscribe(),
+                tx.clone(),
+            ));
         }
         let app = self.clone();
         tokio::spawn(async move {
@@ -157,14 +180,25 @@ impl App {
     pub fn stream_set(&self, subs: Vec<Sub>) {
         let mut want: HashMap<String, (usize, Option<Vec<VenueId>>)> = HashMap::new();
         for s in &subs {
-            if let Sub::Book { venue: BookVenue::Merged(_), symbol, depth, venues } = s {
+            if let Sub::Book {
+                venue: BookVenue::Merged(_),
+                symbol,
+                depth,
+                venues,
+            } = s
+            {
                 let e = want.entry(symbol.clone()).or_insert((0, Some(vec![])));
                 e.0 = e.0.max(depth.map_or(DEFAULT_DEPTH, |d| d as usize));
                 // ponytail: widgets on one symbol share a merged stream (max depth, union of
                 // venues); the UI trims to each widget's own config.
                 e.1 = match (e.1.take(), venues) {
                     (Some(mut all), Some(vs)) => {
-                        all.extend(vs.iter().filter(|v| !all.contains(v)).copied().collect::<Vec<_>>());
+                        all.extend(
+                            vs.iter()
+                                .filter(|v| !all.contains(v))
+                                .copied()
+                                .collect::<Vec<_>>(),
+                        );
                         Some(all)
                     }
                     _ => None,
@@ -175,9 +209,14 @@ impl App {
             let mut m = lock(&self.merged);
             m.retain(|k, _| want.contains_key(k));
             for (sym, (depth, include)) in want {
-                let e = m.entry(sym).or_insert_with(|| MergedBook { depth, include: None, books: HashMap::new() });
+                let e = m.entry(sym).or_insert_with(|| MergedBook {
+                    depth,
+                    include: None,
+                    books: HashMap::new(),
+                });
                 e.depth = depth;
-                e.books.retain(|v, _| include.as_ref().is_none_or(|l| l.contains(v)));
+                e.books
+                    .retain(|v, _| include.as_ref().is_none_or(|l| l.contains(v)));
                 e.include = include;
             }
         }
@@ -186,7 +225,10 @@ impl App {
     }
 
     fn perp_venues(&self) -> impl Iterator<Item = VenueId> + '_ {
-        self.venues.iter().map(|v| v.id()).filter(|&v| v != VenueId::JupiterPredict)
+        self.venues
+            .iter()
+            .map(|v| v.id())
+            .filter(|&v| v != VenueId::JupiterPredict)
     }
 
     /// Push each venue its desired set (UI subs + the wallet's account).
@@ -195,7 +237,15 @@ impl App {
         let mut want: HashMap<VenueId, Vec<Subscription>> = self
             .routes
             .keys()
-            .map(|&v| (v, owner.map(|owner| Subscription::Account { owner }).into_iter().collect()))
+            .map(|&v| {
+                (
+                    v,
+                    owner
+                        .map(|owner| Subscription::Account { owner })
+                        .into_iter()
+                        .collect(),
+                )
+            })
             .collect();
         let mut add = |v: VenueId, s: Subscription| {
             if let Some(l) = want.get_mut(&v)
@@ -208,13 +258,34 @@ impl App {
         for s in lock(&self.subs).iter().cloned() {
             match s {
                 Sub::Ticker { venue, symbol } => add(venue, Subscription::Ticker { symbol }),
-                Sub::Book { venue: BookVenue::Venue(v), symbol, .. } => add(v, Subscription::Book { symbol }),
-                Sub::Book { venue: BookVenue::Merged(_), symbol, venues, .. } => {
-                    for &v in perps.iter().filter(|v| venues.as_ref().is_none_or(|l| l.contains(v))) {
-                        add(v, Subscription::Book { symbol: symbol.clone() });
+                Sub::Book {
+                    venue: BookVenue::Venue(v),
+                    symbol,
+                    ..
+                } => add(v, Subscription::Book { symbol }),
+                Sub::Book {
+                    venue: BookVenue::Merged(_),
+                    symbol,
+                    venues,
+                    ..
+                } => {
+                    for &v in perps
+                        .iter()
+                        .filter(|v| venues.as_ref().is_none_or(|l| l.contains(v)))
+                    {
+                        add(
+                            v,
+                            Subscription::Book {
+                                symbol: symbol.clone(),
+                            },
+                        );
                     }
                 }
-                Sub::Candles { venue, symbol, interval } => add(venue, Subscription::Candles { symbol, interval }),
+                Sub::Candles {
+                    venue,
+                    symbol,
+                    interval,
+                } => add(venue, Subscription::Candles { symbol, interval }),
             }
         }
         for (v, tx) in &self.routes {
@@ -231,14 +302,21 @@ impl App {
 
     fn venue_of(&self, market_id: &str) -> Option<(VenueId, String)> {
         let (v, sym) = market_id.split_once(':')?;
-        self.venues.iter().map(|x| x.id()).find(|id| id.as_str() == v).map(|id| (id, sym.to_owned()))
+        self.venues
+            .iter()
+            .map(|x| x.id())
+            .find(|id| id.as_str() == v)
+            .map(|id| (id, sym.to_owned()))
     }
 
     fn merged_update(&self, sym: &str, m: &MergedBook) -> StreamEvent {
         // Venue order, so equal-price rows don't swap between updates.
         let books = self.venues.iter().filter_map(|x| m.books.get(&x.id()));
         let book = merge_books(books, m.depth, m.include.as_deref());
-        StreamEvent::Book(BookUpdate { market_id: format!("merged:{sym}"), book })
+        StreamEvent::Book(BookUpdate {
+            market_id: format!("merged:{sym}"),
+            book,
+        })
     }
 
     pub(crate) fn on_event(&self, ev: Event) {
@@ -288,7 +366,9 @@ impl App {
     }
 
     fn owner(&self) -> Result<Pubkey> {
-        self.wallet().pubkey.ok_or_else(|| Error::Auth("no wallet: create, import or watch one".into()))
+        self.wallet()
+            .pubkey
+            .ok_or_else(|| Error::Auth("no wallet: create, import or watch one".into()))
     }
 
     pub async fn markets(&self, venue: VenueId) -> Result<Vec<Market>> {
@@ -307,7 +387,14 @@ impl App {
         self.venue(venue)?.book(symbol).await
     }
 
-    pub async fn candles(&self, venue: VenueId, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Candle>> {
+    pub async fn candles(
+        &self,
+        venue: VenueId,
+        symbol: &str,
+        interval: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<Candle>> {
         self.venue(venue)?.candles(symbol, interval, from, to).await
     }
 
@@ -335,7 +422,9 @@ impl App {
             return Err(Error::Signer("no wallet".into()));
         }
         if !w.can_sign {
-            return Err(Error::Signer("watch-only wallet: trading is disabled".into()));
+            return Err(Error::Signer(
+                "watch-only wallet: trading is disabled".into(),
+            ));
         }
         let keys = self.keys.clone();
         blocking(move || keys.signer(name)).await
@@ -343,7 +432,11 @@ impl App {
 
     /// Pacifica trades sign with the bound agent key when there is one.
     fn trade_key(&self, venue: VenueId) -> &'static str {
-        if venue == VenueId::Pacifica && self.wallet().agent.is_some() { PACIFICA_AGENT } else { MAIN }
+        if venue == VenueId::Pacifica && self.wallet().agent.is_some() {
+            PACIFICA_AGENT
+        } else {
+            MAIN
+        }
     }
 
     pub async fn place_order(&self, venue: VenueId, req: &OrderRequest) -> Result<OrderResult> {
@@ -352,14 +445,25 @@ impl App {
         v.place_order(req, &s).await
     }
 
-    pub async fn cancel_order(&self, venue: VenueId, symbol: &str, venue_order_id: &str) -> Result<()> {
+    pub async fn cancel_order(
+        &self,
+        venue: VenueId,
+        symbol: &str,
+        venue_order_id: &str,
+    ) -> Result<()> {
         let v = self.venue(venue)?;
         let s = self.signer(self.trade_key(venue)).await?;
         v.cancel_order(symbol, venue_order_id, &s).await
     }
 
-    pub async fn order_status(&self, venue: VenueId, client_id: &str) -> Result<Option<OrderResult>> {
-        self.venue(venue)?.order_status(&self.owner()?, client_id).await
+    pub async fn order_status(
+        &self,
+        venue: VenueId,
+        client_id: &str,
+    ) -> Result<Option<OrderResult>> {
+        self.venue(venue)?
+            .order_status(&self.owner()?, client_id)
+            .await
     }
 
     // ---------- wallet ----------
@@ -377,7 +481,10 @@ impl App {
         }
     }
 
-    async fn keys_do(&self, f: impl FnOnce(&Keystore) -> Result<()> + Send + 'static) -> Result<WalletStatus> {
+    async fn keys_do(
+        &self,
+        f: impl FnOnce(&Keystore) -> Result<()> + Send + 'static,
+    ) -> Result<WalletStatus> {
         let keys = self.keys.clone();
         let res = blocking(move || f(&keys)).await;
         let status = self.reload_wallet().await?;
@@ -388,7 +495,10 @@ impl App {
     async fn reload_wallet(&self) -> Result<WalletStatus> {
         let keys = self.keys.clone();
         let w = blocking(move || read_wallet(&keys)).await?;
-        let old = std::mem::replace(&mut *self.wallet.write().unwrap_or_else(|e| e.into_inner()), w);
+        let old = std::mem::replace(
+            &mut *self.wallet.write().unwrap_or_else(|e| e.into_inner()),
+            w,
+        );
         self.setup.pacifica_main(w.agent.and(w.pubkey));
         if old.pubkey != w.pubkey {
             let d = {
@@ -408,11 +518,13 @@ impl App {
 
     /// Base58 keypair / seed, or a 12/24-word phrase. Never logged.
     pub async fn wallet_import(&self, secret: String) -> Result<WalletStatus> {
-        self.keys_do(move |k| k.import(MAIN, &secret).map(drop)).await
+        self.keys_do(move |k| k.import(MAIN, &secret).map(drop))
+            .await
     }
 
     pub async fn wallet_watch(&self, pubkey: String) -> Result<WalletStatus> {
-        self.keys_do(move |k| k.import_watch_only(MAIN, &pubkey).map(drop)).await
+        self.keys_do(move |k| k.import_watch_only(MAIN, &pubkey).map(drop))
+            .await
     }
 
     /// Base58 64-byte keypair. Always prompts Touch ID.
@@ -479,7 +591,11 @@ impl App {
 }
 
 /// Runs a venue's stream until it ends cleanly; restarts with backoff when it errors.
-pub(crate) async fn run_venue(v: Arc<dyn Venue>, subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) {
+pub(crate) async fn run_venue(
+    v: Arc<dyn Venue>,
+    subs: watch::Receiver<Vec<Subscription>>,
+    tx: mpsc::Sender<Event>,
+) {
     let venue = v.id();
     let mut backoff = BACKOFF_MIN;
     loop {
@@ -488,7 +604,14 @@ pub(crate) async fn run_venue(v: Arc<dyn Venue>, subs: watch::Receiver<Vec<Subsc
             Ok(()) => return,
             Err(e) => {
                 tracing::warn!(venue = venue.as_str(), error = %e, retry_in = ?backoff, "venue stream failed");
-                if tx.send(Event::Status { venue, status: VenueStatus::Disconnected }).await.is_err() {
+                if tx
+                    .send(Event::Status {
+                        venue,
+                        status: VenueStatus::Disconnected,
+                    })
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }

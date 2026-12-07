@@ -63,7 +63,12 @@ impl Rest {
     /// Whole envelope, for `next_cursor` / `has_more` / `last_order_id`.
     pub async fn get_envelope(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         self.limiter.acquire(cost(path), Prio::Read).await?;
-        let res = self.http.get(format!("{}{path}", self.base)).query(query).send().await;
+        let res = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .query(query)
+            .send()
+            .await;
         self.finish(res, Kind::Read).await
     }
 
@@ -74,7 +79,12 @@ impl Rest {
 
     /// POST a signed body. Credits must already be taken via `acquire`.
     pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        let res = self.http.post(format!("{}{path}", self.base)).json(body).send().await;
+        let res = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .json(body)
+            .send()
+            .await;
         self.finish(res, Kind::Write).await.map(data)
     }
 
@@ -94,21 +104,34 @@ impl Rest {
     /// CDN-cached responses (`/info` is max-age=300) carry a frozen `Date`: skip any with
     /// an `age` header or `x-cache: Hit…`, or the offset would go minutes stale.
     fn observe_date(&self, h: &HeaderMap) {
-        let hit = h.get("x-cache").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().starts_with("hit"));
+        let hit = h
+            .get("x-cache")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().starts_with("hit"));
         if hit || h.contains_key("age") {
             return;
         }
-        let Some(date) = h.get("date").and_then(|v| v.to_str().ok()) else { return };
-        let Ok(t) = httpdate::parse_http_date(date) else { return };
-        let Ok(d) = t.duration_since(UNIX_EPOCH) else { return };
+        let Some(date) = h.get("date").and_then(|v| v.to_str().ok()) else {
+            return;
+        };
+        let Ok(t) = httpdate::parse_http_date(date) else {
+            return;
+        };
+        let Ok(d) = t.duration_since(UNIX_EPOCH) else {
+            return;
+        };
         let server = d.as_millis() as i64 + 500;
         let off = server - local_ms();
-        self.clock_offset_ms.store(if off.abs() > 1500 { off } else { 0 }, Ordering::Relaxed);
+        self.clock_offset_ms
+            .store(if off.abs() > 1500 { off } else { 0 }, Ordering::Relaxed);
     }
 }
 
 pub(crate) fn local_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Strips the URL: reqwest puts it in the message, and a keyed URL must never reach errors/logs.
@@ -129,7 +152,10 @@ pub(crate) fn transport_error(e: reqwest::Error, kind: Kind) -> Error {
 fn reset_ms(h: &HeaderMap) -> u64 {
     h.get("ratelimit")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(';').find_map(|p| p.trim().strip_prefix("t=")?.parse::<u64>().ok()))
+        .and_then(|s| {
+            s.split(';')
+                .find_map(|p| p.trim().strip_prefix("t=")?.parse::<u64>().ok())
+        })
         .map(|t| t * 1000)
         .unwrap_or(60_000)
 }
@@ -138,12 +164,18 @@ fn reset_ms(h: &HeaderMap) -> u64 {
 /// Order: HTTP class first for geo/429/5xx, then `error_id` → message → code.
 pub(crate) fn parse_envelope(status: u16, body: &str, kind: Kind, reset_ms: u64) -> Result<Value> {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let msg = v.get("error").and_then(Value::as_str).unwrap_or("").to_string();
+    let msg = v
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let error_id = v.get("error_id").and_then(Value::as_str).unwrap_or("");
     let low = format!("{msg} {body}").to_lowercase();
 
     if status == 429 || error_id == "rate_limited" {
-        return Err(Error::RateLimited { retry_after_ms: reset_ms });
+        return Err(Error::RateLimited {
+            retry_after_ms: reset_ms,
+        });
     }
     if status == 403 && low.contains("restricted region") {
         return Err(Error::GeoBlocked);
@@ -162,7 +194,10 @@ pub(crate) fn parse_envelope(status: u16, body: &str, kind: Kind, reset_ms: u64)
         if v.is_null() {
             // A write that got 2xx was accepted somehow: unreadable ≠ failed.
             return Err(match kind {
-                Kind::Write => Error::Unknown(format!("http {status}, unreadable body: {}", truncate(body))),
+                Kind::Write => Error::Unknown(format!(
+                    "http {status}, unreadable body: {}",
+                    truncate(body)
+                )),
                 Kind::Read => Error::Decode(format!("not json: {}", truncate(body))),
             });
         }
@@ -170,13 +205,22 @@ pub(crate) fn parse_envelope(status: u16, body: &str, kind: Kind, reset_ms: u64)
     }
     if v.is_null() {
         // Non-JSON (CloudFront HTML 403 etc.).
-        return Err(Error::Http { status, body: truncate(body) });
+        return Err(Error::Http {
+            status,
+            body: truncate(body),
+        });
     }
     if low.contains("beta access") {
-        return Err(Error::Rejected { code: "beta_access_required".into(), message: msg });
+        return Err(Error::Rejected {
+            code: "beta_access_required".into(),
+            message: msg,
+        });
     }
     let code = match error_id {
-        "" | "unspecified" => v.get("code").map(|c| c.to_string()).unwrap_or_else(|| status.to_string()),
+        "" | "unspecified" => v
+            .get("code")
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| status.to_string()),
         id => id.to_string(),
     };
     Err(Error::Rejected { code, message: msg })
@@ -227,7 +271,10 @@ pub(crate) struct Limiter {
 impl Limiter {
     pub fn new(quota_credits: f64) -> Self {
         let cap = quota_credits * 10.0;
-        Self { cap, state: Mutex::new((cap, Instant::now())) }
+        Self {
+            cap,
+            state: Mutex::new((cap, Instant::now())),
+        }
     }
 
     /// Takes `cost` tenths, waiting (lock released) up to `MAX_QUEUE`.
@@ -252,7 +299,9 @@ impl Limiter {
                 Duration::from_secs_f64((floor + cost - s.0) * 60.0 / self.cap)
             };
             if Instant::now() + wait > give_up {
-                return Err(Error::RateLimited { retry_after_ms: wait.as_millis() as u64 });
+                return Err(Error::RateLimited {
+                    retry_after_ms: wait.as_millis() as u64,
+                });
             }
             tokio::time::sleep(wait).await;
         }
@@ -273,28 +322,78 @@ mod tests {
     #[test]
     fn maps_errors() {
         let e = |status, body: &str, kind| parse_envelope(status, body, kind, 13_000).unwrap_err();
-        assert!(matches!(e(403, r#"{"success":false,"error":"Forbidden: restricted region","code":403}"#, Kind::Read), Error::GeoBlocked));
-        assert!(matches!(e(404, r#"{"success":false,"data":null,"error":"Account not found","code":404,"error_id":"unspecified"}"#, Kind::Read), Error::NotOnboarded));
-        assert!(matches!(e(404, r#"{"success":false,"error":"Not found","code":404}"#, Kind::Read), Error::Rejected { .. }));
-        assert!(matches!(e(429, "", Kind::Read), Error::RateLimited { retry_after_ms: 13_000 }));
-        assert!(matches!(e(500, r#"{"error":"Internal server error"}"#, Kind::Write), Error::Unknown(_)));
-        assert!(matches!(e(503, "oops", Kind::Read), Error::Http { status: 503, .. }));
-        assert!(matches!(e(200, "<html>proxy</html>", Kind::Write), Error::Unknown(_)));
+        assert!(matches!(
+            e(
+                403,
+                r#"{"success":false,"error":"Forbidden: restricted region","code":403}"#,
+                Kind::Read
+            ),
+            Error::GeoBlocked
+        ));
+        assert!(matches!(
+            e(
+                404,
+                r#"{"success":false,"data":null,"error":"Account not found","code":404,"error_id":"unspecified"}"#,
+                Kind::Read
+            ),
+            Error::NotOnboarded
+        ));
+        assert!(matches!(
+            e(
+                404,
+                r#"{"success":false,"error":"Not found","code":404}"#,
+                Kind::Read
+            ),
+            Error::Rejected { .. }
+        ));
+        assert!(matches!(
+            e(429, "", Kind::Read),
+            Error::RateLimited {
+                retry_after_ms: 13_000
+            }
+        ));
+        assert!(matches!(
+            e(500, r#"{"error":"Internal server error"}"#, Kind::Write),
+            Error::Unknown(_)
+        ));
+        assert!(matches!(
+            e(503, "oops", Kind::Read),
+            Error::Http { status: 503, .. }
+        ));
+        assert!(matches!(
+            e(200, "<html>proxy</html>", Kind::Write),
+            Error::Unknown(_)
+        ));
         assert!(matches!(e(200, "", Kind::Write), Error::Unknown(_)));
         assert!(matches!(e(200, "<html>", Kind::Read), Error::Decode(_)));
-        assert!(matches!(e(403, "<html>cloudfront</html>", Kind::Read), Error::Http { status: 403, .. }));
-        match e(403, r#"{"error":"Beta access required. Signer must redeem a valid beta code.","code":403}"#, Kind::Write) {
+        assert!(matches!(
+            e(403, "<html>cloudfront</html>", Kind::Read),
+            Error::Http { status: 403, .. }
+        ));
+        match e(
+            403,
+            r#"{"error":"Beta access required. Signer must redeem a valid beta code.","code":403}"#,
+            Kind::Write,
+        ) {
             Error::Rejected { code, .. } => assert_eq!(code, "beta_access_required"),
             x => panic!("{x:?}"),
         }
-        match e(422, r#"{"success":false,"error":"Order amount too low","code":7,"error_id":"invalid_amount"}"#, Kind::Write) {
+        match e(
+            422,
+            r#"{"success":false,"error":"Order amount too low","code":7,"error_id":"invalid_amount"}"#,
+            Kind::Write,
+        ) {
             Error::Rejected { code, message } => {
                 assert_eq!(code, "invalid_amount");
                 assert_eq!(message, "Order amount too low");
             }
             x => panic!("{x:?}"),
         }
-        match e(200, r#"{"success":false,"data":null,"error":"nope","code":400}"#, Kind::Read) {
+        match e(
+            200,
+            r#"{"success":false,"data":null,"error":"nope","code":400}"#,
+            Kind::Read,
+        ) {
             Error::Rejected { code, .. } => assert_eq!(code, "400"),
             x => panic!("{x:?}"),
         }
@@ -302,7 +401,15 @@ mod tests {
 
     #[test]
     fn unwraps_data() {
-        let d = data(parse_envelope(200, r#"{"success":true,"data":{"order_id":5},"error":null}"#, Kind::Write, 0).unwrap());
+        let d = data(
+            parse_envelope(
+                200,
+                r#"{"success":true,"data":{"order_id":5},"error":null}"#,
+                Kind::Write,
+                0,
+            )
+            .unwrap(),
+        );
         assert_eq!(d["order_id"], 5);
         let d = data(parse_envelope(200, r#"{"order_id":5}"#, Kind::Write, 0).unwrap());
         assert_eq!(d["order_id"], 5);
@@ -325,7 +432,10 @@ mod tests {
         r.observe_date(&h);
         let off = r.clock_offset_ms.load(Ordering::Relaxed);
         assert!((28_500..=31_500).contains(&off), "{off}");
-        h.insert("date", httpdate::fmt_http_date(SystemTime::now()).parse().unwrap());
+        h.insert(
+            "date",
+            httpdate::fmt_http_date(SystemTime::now()).parse().unwrap(),
+        );
         r.observe_date(&h);
         assert_eq!(r.clock_offset_ms.load(Ordering::Relaxed), 0);
     }
@@ -357,9 +467,15 @@ mod tests {
         l.acquire(1, Prio::Write).await.unwrap();
         assert!(t.elapsed() >= Duration::from_secs(5));
         // 120 tenths would need ~12 minutes: refused.
-        assert!(matches!(l.acquire(120, Prio::Write).await, Err(Error::RateLimited { .. })));
+        assert!(matches!(
+            l.acquire(120, Prio::Write).await,
+            Err(Error::RateLimited { .. })
+        ));
         l.drain(30_000);
-        assert!(matches!(l.acquire(10, Prio::Write).await, Err(Error::RateLimited { .. })));
+        assert!(matches!(
+            l.acquire(10, Prio::Write).await,
+            Err(Error::RateLimited { .. })
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -367,7 +483,10 @@ mod tests {
         let l = Limiter::new(10.0); // 100 tenths, reads keep 20 back
         l.acquire(90, Prio::Write).await.unwrap();
         // Read would dip into the reserve: needs 12s of refill → refused.
-        assert!(matches!(l.acquire(10, Prio::Read).await, Err(Error::RateLimited { .. })));
+        assert!(matches!(
+            l.acquire(10, Prio::Read).await,
+            Err(Error::RateLimited { .. })
+        ));
         // Write may use the reserve, immediately.
         let t = tokio::time::Instant::now();
         l.acquire(10, Prio::Write).await.unwrap();
@@ -376,6 +495,9 @@ mod tests {
         l.drain(60_000);
         l.acquire(5, Prio::Critical).await.unwrap();
         assert_eq!(t.elapsed(), Duration::ZERO);
-        assert!(matches!(l.acquire(10, Prio::Write).await, Err(Error::RateLimited { .. })));
+        assert!(matches!(
+            l.acquire(10, Prio::Write).await,
+            Err(Error::RateLimited { .. })
+        ));
     }
 }

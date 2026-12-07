@@ -49,7 +49,10 @@ impl Limiter {
     pub fn new(rps: f64) -> Self {
         Self {
             interval: Duration::from_secs_f64(1.0 / rps.max(0.01)),
-            st: Mutex::new(LimState { next: Instant::now(), waiting: [0; 5] }),
+            st: Mutex::new(LimState {
+                next: Instant::now(),
+                waiting: [0; 5],
+            }),
         }
     }
 
@@ -76,8 +79,16 @@ impl Limiter {
                 }
                 // ponytail: re-poll every 50ms while a higher priority is queued; a waker
                 // queue only matters at far higher request rates than this venue allows.
-                let at = if higher_waiting { st.next.max(now) + Duration::from_millis(50) } else { st.next };
-                let deadline = if w.1 == 0 { start + ACQUIRE_TIMEOUT } else { start + AGE_AFTER };
+                let at = if higher_waiting {
+                    st.next.max(now) + Duration::from_millis(50)
+                } else {
+                    st.next
+                };
+                let deadline = if w.1 == 0 {
+                    start + ACQUIRE_TIMEOUT
+                } else {
+                    start + AGE_AFTER
+                };
                 at.min(deadline)
             };
             tokio::time::sleep_until(wait_until).await;
@@ -117,15 +128,35 @@ impl Http {
     }
 
     pub async fn get(&self, prio: Prio, path: &str, query: &[(&str, String)]) -> Result<Value> {
-        self.send(prio, self.client.get(format!("{}{path}", self.base)).query(query).timeout(self.timeout)).await
+        self.send(
+            prio,
+            self.client
+                .get(format!("{}{path}", self.base))
+                .query(query)
+                .timeout(self.timeout),
+        )
+        .await
     }
 
     pub async fn post(&self, prio: Prio, path: &str, body: &Value) -> Result<Value> {
         self.post_timeout(prio, path, body, self.timeout).await
     }
 
-    pub async fn post_timeout(&self, prio: Prio, path: &str, body: &Value, timeout: Duration) -> Result<Value> {
-        self.send(prio, self.client.post(format!("{}{path}", self.base)).json(body).timeout(timeout)).await
+    pub async fn post_timeout(
+        &self,
+        prio: Prio,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.send(
+            prio,
+            self.client
+                .post(format!("{}{path}", self.base))
+                .json(body)
+                .timeout(timeout),
+        )
+        .await
     }
 
     async fn send(&self, prio: Prio, mut rb: reqwest::RequestBuilder) -> Result<Value> {
@@ -144,12 +175,18 @@ impl Http {
             .map(|reset| reset.saturating_mul(1000).saturating_sub(now_ms() as u64));
         let body = resp.text().await.map_err(net_err)?;
         if status == 429 || remaining.is_some_and(|r| r <= 0) {
-            let wait = reset_ms.filter(|&ms| ms > 0 && ms < 60_000).unwrap_or(2_000);
+            let wait = reset_ms
+                .filter(|&ms| ms > 0 && ms < 60_000)
+                .unwrap_or(2_000);
             self.limiter.pause(Duration::from_millis(wait));
         }
         if !(200..300).contains(&status) {
             tracing::debug!(status, req_id, body = %truncate(&body), "jup-predict http error");
-            return Err(map_error(status, &body, reset_ms.unwrap_or(2_000).min(60_000)));
+            return Err(map_error(
+                status,
+                &body,
+                reset_ms.unwrap_or(2_000).min(60_000),
+            ));
         }
         serde_json::from_str(&body).map_err(|e| Error::Decode(format!("{e}: {}", truncate(&body))))
     }
@@ -157,7 +194,11 @@ impl Http {
 
 /// Strips the URL: a keyed RPC URL (`?api-key=…`) must never reach errors or logs.
 pub(crate) fn net_err(e: reqwest::Error) -> Error {
-    if e.is_timeout() { Error::Timeout } else { Error::Network(e.without_url().to_string()) }
+    if e.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Network(e.without_url().to_string())
+    }
 }
 
 /// Jupiter errors: `{type, message, code, param?, request_id}`. Match on `code`, not status.
@@ -171,8 +212,18 @@ pub(crate) fn map_error(status: u16, body: &str, retry_after_ms: u64) -> Error {
     match status {
         429 => Error::RateLimited { retry_after_ms },
         401 | 403 => Error::Auth(message),
-        400 | 404 | 409 | 422 => Error::Rejected { code: if code.is_empty() { status.to_string() } else { code }, message },
-        _ => Error::Http { status, body: truncate(body) },
+        400 | 404 | 409 | 422 => Error::Rejected {
+            code: if code.is_empty() {
+                status.to_string()
+            } else {
+                code
+            },
+            message,
+        },
+        _ => Error::Http {
+            status,
+            body: truncate(body),
+        },
     }
 }
 
@@ -181,7 +232,10 @@ fn truncate(s: &str) -> String {
 }
 
 pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -201,11 +255,21 @@ mod tests {
             }
             e => panic!("{e:?}"),
         }
-        assert!(matches!(map_error(429, "[API Gateway] Too many requests", 1500), Error::RateLimited { retry_after_ms: 1500 }));
+        assert!(matches!(
+            map_error(429, "[API Gateway] Too many requests", 1500),
+            Error::RateLimited {
+                retry_after_ms: 1500
+            }
+        ));
         assert!(matches!(map_error(401, "{}", 0), Error::Auth(_)));
-        assert!(matches!(map_error(502, "bad gateway", 0), Error::Http { status: 502, .. }));
+        assert!(matches!(
+            map_error(502, "bad gateway", 0),
+            Error::Http { status: 502, .. }
+        ));
         let nf = r#"{"message":"No order history found","code":"order_history_not_found"}"#;
-        assert!(matches!(map_error(404, nf, 0), Error::Rejected { code, .. } if code == "order_history_not_found"));
+        assert!(
+            matches!(map_error(404, nf, 0), Error::Rejected { code, .. } if code == "order_history_not_found")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -236,7 +300,10 @@ mod tests {
         let t0 = Instant::now();
         l.acquire(Prio::Events).await.unwrap();
         let waited = t0.elapsed();
-        assert!(waited >= AGE_AFTER && waited <= AGE_AFTER + Duration::from_secs(2), "{waited:?}");
+        assert!(
+            waited >= AGE_AFTER && waited <= AGE_AFTER + Duration::from_secs(2),
+            "{waited:?}"
+        );
         hog.abort();
         let _ = hog.await;
 
@@ -266,7 +333,10 @@ mod tests {
         for t in tasks {
             t.await.unwrap();
         }
-        assert_eq!(*order.lock().unwrap(), vec![Prio::Trade, Prio::Account, Prio::Market, Prio::Events]);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec![Prio::Trade, Prio::Account, Prio::Market, Prio::Events]
+        );
         assert_eq!(l.st.lock().unwrap().waiting, [0; 5]);
     }
 }

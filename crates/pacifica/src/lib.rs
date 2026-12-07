@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_model::{
     Book, Candle, Decimal, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderStatus,
-    Pubkey, Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount,
-    VenueId,
+    Pubkey, Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
@@ -39,7 +38,9 @@ pub const TESTNET_WS: &str = "wss://test-ws.pacifica.fi/ws";
 /// a slow Touch ID prompt triggers a re-sign (`signed_body_fresh`).
 const EXPIRY_MS: i64 = 30_000;
 const MARKETS_TTL: Duration = Duration::from_secs(3600);
-const INTERVALS: [&str; 11] = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d"];
+const INTERVALS: [&str; 11] = [
+    "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d",
+];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -99,7 +100,10 @@ impl Pacifica {
     }
 
     fn account_for(&self, signer: &dyn Signer) -> Pubkey {
-        self.main_account.read().unwrap().unwrap_or_else(|| signer.pubkey())
+        self.main_account
+            .read()
+            .unwrap()
+            .unwrap_or_else(|| signer.pubkey())
     }
 
     async fn meta(&self, symbol: &str) -> Result<MarketMeta> {
@@ -113,15 +117,24 @@ impl Pacifica {
         }
         self.load_markets().await?;
         // Exact match: symbols are case-sensitive (kBONK) and the venue's spelling is what we sign.
-        self.markets.read().await.0.get(symbol).cloned().ok_or_else(|| Error::Rejected {
-            code: "unknown_symbol".into(),
-            message: format!("Pacifica has no perp {symbol}"),
-        })
+        self.markets
+            .read()
+            .await
+            .0
+            .get(symbol)
+            .cloned()
+            .ok_or_else(|| Error::Rejected {
+                code: "unknown_symbol".into(),
+                message: format!("Pacifica has no perp {symbol}"),
+            })
     }
 
     async fn load_markets(&self) -> Result<Vec<MarketMeta>> {
         let list = parse::markets(&self.rest.get("/info", &[]).await?)?;
-        *self.markets.write().await = (list.iter().map(|m| (m.symbol.clone(), m.clone())).collect(), Some(Instant::now()));
+        *self.markets.write().await = (
+            list.iter().map(|m| (m.symbol.clone(), m.clone())).collect(),
+            Some(Instant::now()),
+        );
         Ok(list)
     }
 
@@ -129,7 +142,10 @@ impl Pacifica {
         let prices = self.rest.get("/info/prices", &[]).await?;
         prices
             .as_array()
-            .and_then(|a| a.iter().find(|r| r.get("symbol").and_then(Value::as_str) == Some(symbol)))
+            .and_then(|a| {
+                a.iter()
+                    .find(|r| r.get("symbol").and_then(Value::as_str) == Some(symbol))
+            })
             .and_then(|r| parse::dec(r, "mark"))
             .ok_or_else(|| Error::Decode(format!("no mark for {symbol}")))
     }
@@ -141,7 +157,12 @@ impl Pacifica {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|r| Some((r.get("symbol")?.as_str()?.to_string(), parse::open_interest_usd(r)?)))
+            .filter_map(|r| {
+                Some((
+                    r.get("symbol")?.as_str()?.to_string(),
+                    parse::open_interest_usd(r)?,
+                ))
+            })
             .collect())
     }
 
@@ -156,11 +177,16 @@ impl Pacifica {
         prio: Prio,
     ) -> Result<Value> {
         self.rest.acquire(req.path, prio).await?;
-        let (body, ts) = canonical::signed_body_fresh(&req, account, signer, purpose, EXPIRY_MS, || self.rest.now_ms()).await?;
+        let (body, ts) =
+            canonical::signed_body_fresh(&req, account, signer, purpose, EXPIRY_MS, || {
+                self.rest.now_ms()
+            })
+            .await?;
         if req.op.starts_with("create")
             && let Some(cid) = req.data.get("client_order_id").and_then(Value::as_str)
         {
-            self.intents.record(cid, ts + EXPIRY_MS, self.rest.now_ms())?;
+            self.intents
+                .record(cid, ts + EXPIRY_MS, self.rest.now_ms())?;
         }
         self.rest.post(req.path, &body).await
     }
@@ -176,44 +202,85 @@ impl Pacifica {
         );
         let info = parse::info_rest(&info?);
         let positions = parse::positions_rest(&positions?)?;
-        let mut leverage: HashMap<String, f64> = self.markets.read().await.0.values().map(|m| (m.symbol.clone(), m.max_leverage as f64)).collect();
+        let mut leverage: HashMap<String, f64> = self
+            .markets
+            .read()
+            .await
+            .0
+            .values()
+            .map(|m| (m.symbol.clone(), m.max_leverage as f64))
+            .collect();
         if leverage.is_empty() {
-            leverage = self.load_markets().await?.iter().map(|m| (m.symbol.clone(), m.max_leverage as f64)).collect();
+            leverage = self
+                .load_markets()
+                .await?
+                .iter()
+                .map(|m| (m.symbol.clone(), m.max_leverage as f64))
+                .collect();
         }
         // Settings omit markets at default (max) leverage; a failed read keeps the defaults.
         leverage.extend(settings.map(|s| parse::leverages(&s)).unwrap_or_default());
-        Ok(parse::AccountState { info, positions, marks: parse::marks(&prices?), leverage })
+        Ok(parse::AccountState {
+            info,
+            positions,
+            marks: parse::marks(&prices?),
+            leverage,
+        })
     }
 
     async fn send_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<Value> {
         let m = self.meta(&req.symbol).await?;
         let account = self.account_for(signer);
         let needs_mark = matches!(req.kind, OrderKind::Market { .. });
-        let mark = if needs_mark { self.mark(&m.symbol).await? } else { Decimal::ZERO };
+        let mark = if needs_mark {
+            self.mark(&m.symbol).await?
+        } else {
+            Decimal::ZERO
+        };
         let built = order::build(req, &m, mark, self.cfg.builder_code.as_deref())?;
         if let Some(lev) = req.leverage {
             if lev == 0 || lev > m.max_leverage {
-                return Err(Error::Rejected { code: "local_leverage".into(), message: format!("leverage {lev} outside 1..={}", m.max_leverage) });
+                return Err(Error::Rejected {
+                    code: "local_leverage".into(),
+                    message: format!("leverage {lev} outside 1..={}", m.max_leverage),
+                });
             }
             // Leverage is per symbol and applies to the open position too: only send a change,
             // and say plainly that the order was not sent if it fails (lowering with a position open is refused).
-            let settings = self.rest.get("/account/settings", &[("account", account.to_string())]).await?;
+            let settings = self
+                .rest
+                .get("/account/settings", &[("account", account.to_string())])
+                .await?;
             let cur = order::current_leverage(&settings, &m);
             if cur != lev {
                 let mut d = Map::new();
                 d.insert("symbol".into(), m.symbol.clone().into());
                 d.insert("leverage".into(), lev.into());
-                let op = Built { path: "/account/leverage", op: "update_leverage", data: d };
-                self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Write).await.map_err(|e| leverage_error(e, cur, lev))?;
+                let op = Built {
+                    path: "/account/leverage",
+                    op: "update_leverage",
+                    data: d,
+                };
+                self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Write)
+                    .await
+                    .map_err(|e| leverage_error(e, cur, lev))?;
             }
         }
-        let prio = if req.reduce_only { Prio::Critical } else { Prio::Write };
-        self.signed_post(built, account, signer, SignPurpose::Trade, prio).await
+        let prio = if req.reduce_only {
+            Prio::Critical
+        } else {
+            Prio::Write
+        };
+        self.signed_post(built, account, signer, SignPurpose::Trade, prio)
+            .await
     }
 
     async fn lookup(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
         let acct = owner.to_string();
-        let open = self.rest.get("/orders", &[("account", acct.clone())]).await?;
+        let open = self
+            .rest
+            .get("/orders", &[("account", acct.clone())])
+            .await?;
         if let Some(r) = parse::open_order(&open, client_id) {
             return Ok(Some(r));
         }
@@ -225,8 +292,14 @@ impl Pacifica {
                 q.push(("cursor", c.clone()));
             }
             let env = self.rest.get_envelope("/orders/history", &q).await?;
-            let next = env.get("next_cursor").and_then(Value::as_str).map(str::to_string);
-            let more = env.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+            let next = env
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let more = env
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if let Some(r) = parse::history_order(&rest::data(env), client_id) {
                 return Ok(Some(r));
             }
@@ -248,8 +321,13 @@ fn is_duplicate_cloid(e: &Error) -> bool {
 fn leverage_error(e: Error, cur: u32, want: u32) -> Error {
     let what = format!("leverage {cur}x → {want}x");
     match e {
-        Error::Rejected { code, message } => Error::Rejected { code, message: format!("{what} refused, order not sent: {message}") },
-        Error::Unknown(m) => Error::Other(format!("{what} outcome unknown (check settings), order not sent: {m}")),
+        Error::Rejected { code, message } => Error::Rejected {
+            code,
+            message: format!("{what} refused, order not sent: {message}"),
+        },
+        Error::Unknown(m) => Error::Other(format!(
+            "{what} outcome unknown (check settings), order not sent: {m}"
+        )),
         e => e,
     }
 }
@@ -261,7 +339,12 @@ impl Venue for Pacifica {
     }
 
     async fn markets(&self) -> Result<Vec<Market>> {
-        Ok(self.load_markets().await?.iter().map(MarketMeta::to_model).collect())
+        Ok(self
+            .load_markets()
+            .await?
+            .iter()
+            .map(MarketMeta::to_model)
+            .collect())
     }
 
     async fn tickers(&self) -> Result<Vec<Ticker>> {
@@ -274,18 +357,36 @@ impl Venue for Pacifica {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|r| r.get("symbol").and_then(Value::as_str).is_some_and(|s| perps.0.contains_key(s)))
+            .filter(|r| {
+                r.get("symbol")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| perps.0.contains_key(s))
+            })
             .filter_map(parse::ticker)
             .collect())
     }
 
     async fn book(&self, symbol: &str) -> Result<Book> {
-        parse::book(&self.rest.get("/book", &[("symbol", symbol.to_string())]).await?)
+        parse::book(
+            &self
+                .rest
+                .get("/book", &[("symbol", symbol.to_string())])
+                .await?,
+        )
     }
 
-    async fn candles(&self, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Candle>> {
+    async fn candles(
+        &self,
+        symbol: &str,
+        interval: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<Candle>> {
         if !INTERVALS.contains(&interval) {
-            return Err(Error::Rejected { code: "local_interval".into(), message: format!("interval {interval} unsupported") });
+            return Err(Error::Rejected {
+                code: "local_interval".into(),
+                message: format!("interval {interval} unsupported"),
+            });
         }
         let q = [
             ("symbol", symbol.to_string()),
@@ -300,7 +401,11 @@ impl Venue for Pacifica {
         Ok(self.account_state(owner).await?.snapshot())
     }
 
-    async fn run(&self, subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) -> Result<()> {
+    async fn run(
+        &self,
+        subs: watch::Receiver<Vec<Subscription>>,
+        tx: mpsc::Sender<Event>,
+    ) -> Result<()> {
         ws::run(self, subs, tx).await
     }
 
@@ -309,11 +414,17 @@ impl Venue for Pacifica {
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
         let owner = self.account_for(signer);
         let order_id = match self.send_order(req, signer).await {
-            Ok(d) => d.get("order_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())),
+            Ok(d) => d.get("order_id").map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            }),
             Err(e) if is_duplicate_cloid(&e) => {
                 return match self.lookup(&owner, &req.client_id).await {
                     Ok(Some(r)) => Ok(r),
-                    _ => Err(Error::Unknown(format!("client id already used, order not visible yet: {e}"))),
+                    _ => Err(Error::Unknown(format!(
+                        "client id already used, order not visible yet: {e}"
+                    ))),
                 };
             }
             Err(Error::Unknown(why)) => {
@@ -346,24 +457,44 @@ impl Venue for Pacifica {
         })
     }
 
-    async fn cancel_order(&self, symbol: &str, venue_order_id: &str, signer: &dyn Signer) -> Result<()> {
+    async fn cancel_order(
+        &self,
+        symbol: &str,
+        venue_order_id: &str,
+        signer: &dyn Signer,
+    ) -> Result<()> {
         let id = match venue_order_id.parse::<u64>() {
             Ok(n) => ("order_id", json!(n)),
-            Err(_) if order::valid_cloid(venue_order_id) => ("client_order_id", json!(venue_order_id)),
-            Err(_) => return Err(Error::Rejected { code: "local_order_id".into(), message: format!("bad order id {venue_order_id}") }),
+            Err(_) if order::valid_cloid(venue_order_id) => {
+                ("client_order_id", json!(venue_order_id))
+            }
+            Err(_) => {
+                return Err(Error::Rejected {
+                    code: "local_order_id".into(),
+                    message: format!("bad order id {venue_order_id}"),
+                });
+            }
         };
         let mut d = Map::new();
         d.insert("symbol".into(), symbol.into());
         d.insert(id.0.into(), id.1);
         let account = self.account_for(signer);
-        let op = Built { path: "/orders/cancel", op: "cancel_order", data: d };
-        self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Critical).await?;
+        let op = Built {
+            path: "/orders/cancel",
+            op: "cancel_order",
+            data: d,
+        };
+        self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Critical)
+            .await?;
         Ok(())
     }
 
     /// `Ok(None)` only after this client id's signature expired (+ history lag) with no trace.
     async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
-        let found = self.lookup(owner, client_id).await.map_err(|e| Error::Unknown(format!("cannot check venue: {e}")))?;
+        let found = self
+            .lookup(owner, client_id)
+            .await
+            .map_err(|e| Error::Unknown(format!("cannot check venue: {e}")))?;
         intents::verdict(found, self.intents.deadline(client_id), self.rest.now_ms())
     }
 }
@@ -376,15 +507,33 @@ mod tests {
     fn leverage_failure_never_looks_like_order_unknown() {
         let e = leverage_error(Error::Unknown("timeout".into()), 20, 5);
         assert!(matches!(&e, Error::Other(m) if m.contains("order not sent")));
-        let e = leverage_error(Error::Rejected { code: "422".into(), message: "cannot lower".into() }, 20, 5);
-        assert!(matches!(&e, Error::Rejected { message, .. } if message.contains("20x → 5x") && message.contains("order not sent")));
+        let e = leverage_error(
+            Error::Rejected {
+                code: "422".into(),
+                message: "cannot lower".into(),
+            },
+            20,
+            5,
+        );
+        assert!(
+            matches!(&e, Error::Rejected { message, .. } if message.contains("20x → 5x") && message.contains("order not sent"))
+        );
     }
 
     #[test]
     fn detects_duplicate_client_id() {
-        assert!(is_duplicate_cloid(&Error::Rejected { code: "36".into(), message: "x".into() }));
-        assert!(is_duplicate_cloid(&Error::Rejected { code: "422".into(), message: "Duplicate client order id".into() }));
-        assert!(!is_duplicate_cloid(&Error::Rejected { code: "7".into(), message: "amount too low".into() }));
+        assert!(is_duplicate_cloid(&Error::Rejected {
+            code: "36".into(),
+            message: "x".into()
+        }));
+        assert!(is_duplicate_cloid(&Error::Rejected {
+            code: "422".into(),
+            message: "Duplicate client order id".into()
+        }));
+        assert!(!is_duplicate_cloid(&Error::Rejected {
+            code: "7".into(),
+            message: "amount too low".into()
+        }));
         assert!(!is_duplicate_cloid(&Error::Unknown("duplicate".into())));
     }
 
@@ -392,17 +541,31 @@ mod tests {
     #[tokio::test]
     async fn records_intent_before_send() {
         use canonical::tests::FakeSigner;
-        let p = Pacifica::new(Config { rest_url: "http://127.0.0.1:9".into(), ..Config::default() });
+        let p = Pacifica::new(Config {
+            rest_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        });
         let cid = "12345678-1234-1234-1234-123456789abc";
         let mut d = Map::new();
         d.insert("client_order_id".into(), cid.into());
-        let op = Built { path: "/orders/create", op: "create_order", data: d };
+        let op = Built {
+            path: "/orders/create",
+            op: "create_order",
+            data: d,
+        };
         let main = FakeSigner::main();
-        assert!(p.signed_post(op, main.pubkey(), &main, SignPurpose::Trade, Prio::Write).await.is_err());
+        assert!(
+            p.signed_post(op, main.pubkey(), &main, SignPurpose::Trade, Prio::Write)
+                .await
+                .is_err()
+        );
         let dl = p.intents.deadline(cid).expect("recorded");
         assert!((dl - p.rest.now_ms() - EXPIRY_MS).abs() < 5_000);
         // Still inside the window: never "not found".
-        assert!(matches!(intents::verdict(None, Some(dl), p.rest.now_ms()), Err(Error::Unknown(_))));
+        assert!(matches!(
+            intents::verdict(None, Some(dl), p.rest.now_ms()),
+            Err(Error::Unknown(_))
+        ));
     }
 }
 
@@ -427,7 +590,10 @@ mod live {
         assert_eq!(sol.tick, 0.01);
         assert!(!m.iter().any(|m| m.symbol.contains("-USDC")), "spot leaked");
         let t = v.tickers().await.unwrap();
-        assert!(t.iter().any(|t| t.market_id == "pacifica:SOL" && t.last > 0.0 && t.funding_long.is_some()));
+        assert!(
+            t.iter()
+                .any(|t| t.market_id == "pacifica:SOL" && t.last > 0.0 && t.funding_long.is_some())
+        );
         assert!(v.open_interest_usd().await.unwrap()["BTC"] > 0.0);
     }
 
@@ -448,16 +614,29 @@ mod live {
     #[ignore = "live mainnet"]
     async fn account_reads() {
         let v = p();
-        let a = v.account(&Pubkey::from_base58(PUBLIC).unwrap()).await.unwrap();
+        let a = v
+            .account(&Pubkey::from_base58(PUBLIC).unwrap())
+            .await
+            .unwrap();
         assert!(a.equity_usd > 0.0);
         assert!(a.positions.iter().all(|p| p.size > 0.0 && p.mark > 0.0));
-        let none = v.account(&Pubkey::from_base58("11111111111111111111111111111111").unwrap()).await;
+        let none = v
+            .account(&Pubkey::from_base58("11111111111111111111111111111111").unwrap())
+            .await;
         assert!(matches!(none, Err(Error::NotOnboarded)), "{none:?}");
         // Never sent by us → no send record → can't prove dead → Unknown, never Ok(None).
-        let missing = v.order_status(&Pubkey::from_base58(PUBLIC).unwrap(), "00000000-0000-0000-0000-000000000000").await;
+        let missing = v
+            .order_status(
+                &Pubkey::from_base58(PUBLIC).unwrap(),
+                "00000000-0000-0000-0000-000000000000",
+            )
+            .await;
         assert!(matches!(missing, Err(Error::Unknown(_))), "{missing:?}");
         // Public wallet has a past withdraw in its balance history.
-        let w = v.recent_withdrawals(&Pubkey::from_base58(PUBLIC).unwrap(), 0).await.unwrap();
+        let w = v
+            .recent_withdrawals(&Pubkey::from_base58(PUBLIC).unwrap(), 0)
+            .await
+            .unwrap();
         assert!(w.iter().all(|w| w.amount > Decimal::ZERO));
     }
 
@@ -465,7 +644,9 @@ mod live {
     #[ignore = "live mainnet"]
     async fn ws_book_snapshot() {
         let v = p();
-        let (stx, srx) = watch::channel(vec![Subscription::Book { symbol: "SOL".into() }]);
+        let (stx, srx) = watch::channel(vec![Subscription::Book {
+            symbol: "SOL".into(),
+        }]);
         let (tx, mut rx) = mpsc::channel(64);
         let run = tokio::spawn(async move { v.run(srx, tx).await });
         let got = tokio::time::timeout(Duration::from_secs(15), async {

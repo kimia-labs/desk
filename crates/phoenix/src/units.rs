@@ -38,7 +38,9 @@ fn round(v: Decimal, r: Round) -> Decimal {
 
 impl Units {
     pub fn tick_usd(&self) -> Decimal {
-        (Decimal::from(self.tick_size) * pow10(self.base_lots_decimals) / Decimal::from(1_000_000u32)).normalize()
+        (Decimal::from(self.tick_size) * pow10(self.base_lots_decimals)
+            / Decimal::from(1_000_000u32))
+        .normalize()
     }
 
     pub fn lot(&self) -> Decimal {
@@ -70,9 +72,12 @@ impl Units {
             return Err(reject("bad_size", format!("size {size} must be > 0")));
         }
         let l = (size * pow10(self.base_lots_decimals)).floor();
-        l.to_u64()
-            .filter(|l| *l > 0)
-            .ok_or_else(|| reject("min_size", format!("size {size} is below 1 lot ({})", self.lot())))
+        l.to_u64().filter(|l| *l > 0).ok_or_else(|| {
+            reject(
+                "min_size",
+                format!("size {size} is below 1 lot ({})", self.lot()),
+            )
+        })
     }
 
     pub fn lots_to_size(&self, lots: i128) -> Decimal {
@@ -88,25 +93,36 @@ impl Units {
 }
 
 pub fn reject(code: &str, message: impl Into<String>) -> Error {
-    Error::Rejected { code: code.into(), message: message.into() }
+    Error::Rejected {
+        code: code.into(),
+        message: message.into(),
+    }
 }
 
 /// Integer micro-USDC (quote lots) from exact USDC. Rejects sub-micro amounts.
 pub fn usdc_to_micro(usdc: Decimal) -> Result<u64> {
     let m = usdc * Decimal::from(1_000_000u32);
     if m.fract() != Decimal::ZERO || m <= Decimal::ZERO {
-        return Err(reject("bad_amount", format!("{usdc} USDC is not a positive multiple of 0.000001")));
+        return Err(reject(
+            "bad_amount",
+            format!("{usdc} USDC is not a positive multiple of 0.000001"),
+        ));
     }
-    m.to_u64().ok_or_else(|| reject("bad_amount", "amount too large"))
+    m.to_u64()
+        .ok_or_else(|| reject("bad_amount", "amount too large"))
 }
 
 /// Lamports from exact SOL.
 pub fn sol_to_lamports(sol: Decimal) -> Result<u64> {
     let m = sol * Decimal::from(1_000_000_000u32);
     if m.fract() != Decimal::ZERO || m <= Decimal::ZERO {
-        return Err(reject("bad_amount", format!("{sol} SOL is not a positive multiple of 1 lamport")));
+        return Err(reject(
+            "bad_amount",
+            format!("{sol} SOL is not a positive multiple of 1 lamport"),
+        ));
     }
-    m.to_u64().ok_or_else(|| reject("bad_amount", "amount too large"))
+    m.to_u64()
+        .ok_or_else(|| reject("bad_amount", "amount too large"))
 }
 
 #[cfg(test)]
@@ -117,10 +133,22 @@ mod tests {
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
     }
-    const SOL: Units = Units { tick_size: 100, base_lots_decimals: 2 };
-    const BTC: Units = Units { tick_size: 100, base_lots_decimals: 4 };
-    const KBONK: Units = Units { tick_size: 100, base_lots_decimals: -2 };
-    const EURUSD: Units = Units { tick_size: 1, base_lots_decimals: 1 };
+    const SOL: Units = Units {
+        tick_size: 100,
+        base_lots_decimals: 2,
+    };
+    const BTC: Units = Units {
+        tick_size: 100,
+        base_lots_decimals: 4,
+    };
+    const KBONK: Units = Units {
+        tick_size: 100,
+        base_lots_decimals: -2,
+    };
+    const EURUSD: Units = Units {
+        tick_size: 1,
+        base_lots_decimals: 1,
+    };
 
     /// Fixtures from the live exchange table (research §4).
     #[test]
@@ -143,9 +171,18 @@ mod tests {
         assert_eq!(SOL.price_to_ticks(d("61.07"), Round::Down).unwrap(), 6107);
         assert_eq!(SOL.price_to_ticks(d("61.075"), Round::Down).unwrap(), 6107);
         assert_eq!(SOL.price_to_ticks(d("61.075"), Round::Up).unwrap(), 6108);
-        assert_eq!(BTC.price_to_ticks(d("97000.4"), Round::Down).unwrap(), 97000);
-        assert_eq!(KBONK.price_to_ticks(d("0.012345"), Round::Up).unwrap(), 12345);
-        assert_eq!(EURUSD.price_to_ticks(d("1.16123"), Round::Down).unwrap(), 116123);
+        assert_eq!(
+            BTC.price_to_ticks(d("97000.4"), Round::Down).unwrap(),
+            97000
+        );
+        assert_eq!(
+            KBONK.price_to_ticks(d("0.012345"), Round::Up).unwrap(),
+            12345
+        );
+        assert_eq!(
+            EURUSD.price_to_ticks(d("1.16123"), Round::Down).unwrap(),
+            116123
+        );
         assert_eq!(SOL.ticks_to_price(6107), d("61.07"));
         assert!(SOL.price_to_ticks(d("0.001"), Round::Down).is_err());
         assert!(SOL.price_to_ticks(d("-1"), Round::Up).is_err());
