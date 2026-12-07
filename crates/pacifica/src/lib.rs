@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 
 pub use canonical::{canonical, message as signing_message};
-pub use funds::{AccountMeta, DepositConfig, Instruction};
+pub use funds::{AccountMeta, DepositConfig, Instruction, Withdrawal};
 
 use canonical::Built;
 use parse::MarketMeta;
@@ -456,6 +456,9 @@ mod live {
         // Never sent by us → no send record → can't prove dead → Unknown, never Ok(None).
         let missing = v.order_status(&Pubkey::from_base58(PUBLIC).unwrap(), "00000000-0000-0000-0000-000000000000").await;
         assert!(matches!(missing, Err(Error::Unknown(_))), "{missing:?}");
+        // Public wallet has a past withdraw in its balance history.
+        let w = v.recent_withdrawals(&Pubkey::from_base58(PUBLIC).unwrap(), 0).await.unwrap();
+        assert!(w.iter().all(|w| w.amount > Decimal::ZERO));
     }
 
     #[tokio::test]

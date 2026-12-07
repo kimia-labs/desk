@@ -155,10 +155,21 @@ impl Pacifica {
     }
 
     /// Off-chain withdraw request; the relayer pays out USDC to the main wallet (fee $1, min $1).
+    ///
+    /// NEVER auto-retry. Withdraw has no idempotency key, so a retry after `Error::Unknown` can pay
+    /// out twice. Reconcile first: `recent_withdrawals(main, sent_at_ms - 60_000)` (and the WS
+    /// `account_transfers` stream); re-send only if the user sees it missing.
     pub async fn withdraw(&self, main: &dyn Signer, amount_usdc: Decimal) -> Result<()> {
         usdc_units(amount_usdc, 1)?;
         let d = json!({"amount": amount_usdc.normalize().to_string()});
         self.main_post(main, "/account/withdraw", "withdraw", obj(d), SignPurpose::Withdraw).await.map(drop)
+    }
+
+    /// Withdrawals at or after `since_ms` (unix ms), newest first, from `/account/balance/history`
+    /// (first 100 rows). For reconciling a withdraw that came back `Unknown`.
+    pub async fn recent_withdrawals(&self, owner: &Pubkey, since_ms: i64) -> Result<Vec<Withdrawal>> {
+        let q = [("account", owner.to_string()), ("limit", "100".to_string())];
+        Ok(withdrawals(&self.rest.get("/account/balance/history", &q).await?, since_ms))
     }
 
     /// Unsigned USDC deposit instruction (min 10 USDC). Errors until `Config.deposit` is set.
@@ -195,6 +206,32 @@ impl Pacifica {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Withdrawal {
+    /// USDC, positive.
+    pub amount: Decimal,
+    /// Venue label, e.g. "withdraw".
+    pub event_type: String,
+    /// Unix ms.
+    pub created_at: i64,
+}
+
+pub(crate) fn withdrawals(rows: &Value, since_ms: i64) -> Vec<Withdrawal> {
+    rows.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let event_type = r.get("event_type")?.as_str()?;
+            let created_at = r.get("created_at")?.as_i64()?;
+            (event_type.starts_with("withdraw") && created_at >= since_ms).then(|| Withdrawal {
+                amount: crate::parse::dec(r, "amount").unwrap_or_default().abs(),
+                event_type: event_type.to_string(),
+                created_at,
+            })
+        })
+        .collect()
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -254,6 +291,18 @@ mod tests {
         assert!(matches!(p.bind_agent_wallet(&agent, &agent.pubkey()).await, Err(Error::Signer(_))));
         assert!(matches!(p.approve_builder_code(&main, "x", Decimal::new(1, 3)).await, Err(Error::Rejected { .. })));
         assert!(matches!(p.withdraw(&main, Decimal::from_str("0.5").unwrap()).await, Err(Error::Rejected { .. })));
+    }
+
+    #[test]
+    fn finds_withdrawals_since() {
+        let rows = json!([
+            {"amount":"57350.5","balance":"9","pending_balance":"0","event_type":"deposit","created_at":300},
+            {"amount":"-2000","balance":"1","pending_balance":"0","event_type":"withdraw","created_at":200},
+            {"amount":"-5","event_type":"withdraw","created_at":100}
+        ]);
+        let w = withdrawals(&rows, 150);
+        assert_eq!(w, vec![Withdrawal { amount: Decimal::from(2000), event_type: "withdraw".into(), created_at: 200 }]);
+        assert_eq!(withdrawals(&rows, 0).len(), 2);
     }
 
     /// reqwest error text includes the URL; a keyed RPC/REST URL must never surface.
