@@ -66,6 +66,9 @@ type BoardsStore = {
 
 export const newId = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
 
+/** First free row below every widget (grid has no auto-compaction, so new widgets go here). */
+const bottomOf = (layout: GridItem[]) => layout.reduce((max, l) => Math.max(max, l.y + l.h), 0);
+
 function updateActive(s: BoardsStore, fn: (b: Board) => Board): Partial<BoardsStore> {
   return { boards: s.boards.map((b) => (b.id === s.activeBoardId ? fn(b) : b)) };
 }
@@ -105,8 +108,7 @@ export const useBoards = create<BoardsStore>()(
           updateActive(s, (b) => ({
             ...b,
             widgets: [...b.widgets, widget],
-            // y: Infinity → RGL places it at the bottom
-            layout: [...b.layout, { i: widget.id, x: 0, y: Number.MAX_SAFE_INTEGER, ...size }],
+            layout: [...b.layout, { i: widget.id, x: 0, y: bottomOf(b.layout), ...size }],
           })),
         ),
       updateWidget: (id, patch) =>
@@ -129,7 +131,7 @@ export const useBoards = create<BoardsStore>()(
             return {
               ...b,
               widgets: [...b.widgets, copy],
-              layout: [...b.layout, { ...item, i: copy.id, y: Number.MAX_SAFE_INTEGER }],
+              layout: [...b.layout, { ...item, i: copy.id, y: bottomOf(b.layout) }],
             };
           }),
         ),
@@ -148,6 +150,13 @@ export const useBoards = create<BoardsStore>()(
 
 export function useActiveBoard() {
   return useBoards((s) => s.boards.find((b) => b.id === s.activeBoardId) ?? null);
+}
+
+/** Link colour of a widget instance on the active board. */
+export function useWidgetLink(id: string): LinkColor {
+  return useBoards(
+    (s) => s.boards.find((b) => b.id === s.activeBoardId)?.widgets.find((w) => w.id === id)?.link ?? "none",
+  );
 }
 
 /** Market a widget shows: its link group's market, or its own config when unlinked. */

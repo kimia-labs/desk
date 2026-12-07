@@ -96,6 +96,8 @@ export function buildDesk(
       equityUsd,
       uPnl,
       positions: valued,
+      // ponytail: mock limit orders aren't stored yet; real ones come from the venue feeds
+      openOrders: [],
       collateralUsd,
       availableUsd: collateralUsd,
       marginUsedUsd,

@@ -159,7 +159,7 @@ export const SidebarLink = ({
 }: {
   link: Links;
   className?: string;
-}) => {
+} & Omit<React.ComponentProps<"a">, "href">) => {
   const { open, animate } = useSidebar();
   return (
     <a

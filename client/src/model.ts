@@ -25,6 +25,26 @@ export type Position = {
   margin: number;
   liqPx?: number;
   equityUsd: number;
+  /** Jupiter Predict: resolved win not yet claimed → Claim button */
+  claimable?: boolean;
+};
+
+/** Mirrors crates/model (Rust). Jupiter Predict pending orders arrive as status "pending" (not cancellable). */
+export type OpenOrder = {
+  venue: Venue;
+  symbol: string;
+  side: "buy" | "sell";
+  /** predictions only */
+  outcome?: "yes" | "no";
+  /** absent for market / pending */
+  price?: number;
+  /** remaining, base units or shares */
+  size: number;
+  status: "filled" | "partially_filled" | "open" | "pending" | "cancelled" | "rejected";
+  venueOrderId: string;
+  clientId?: string;
+  /** unix ms */
+  createdAt?: number;
 };
 
 export type VenueAccount = {
@@ -33,6 +53,8 @@ export type VenueAccount = {
   equityUsd: number;
   uPnl: number;
   positions: Position[];
+  /** always present, may be empty */
+  openOrders: OpenOrder[];
   collateralUsd?: number;
   availableUsd?: number;
   marginUsedUsd?: number;
@@ -63,9 +85,12 @@ export type Ticker = {
   last: number;
   /** fraction, 0.0076 = +0.76% */
   change24h: number;
-  high24h: number;
-  low24h: number;
+  /** optional: Pacifica/Phoenix don't provide them → render "—" */
+  high24h?: number;
+  low24h?: number;
   volume24h: number;
+  /** perps only */
+  openInterestUsd?: number;
   /** hourly funding as fraction, perps only */
   fundingLong?: number;
   fundingShort?: number;

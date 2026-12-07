@@ -1,0 +1,84 @@
+import {
+  Command,
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+  CommandSeparator,
+} from "@/components/ui/command";
+import { VenueLogo } from "@/components/market";
+import { VENUE_LABEL } from "@/model";
+import { MARKETS } from "@/mock/catalog";
+import { useBoards } from "@/store/boards";
+import { useUi } from "@/store/ui";
+import { CATALOG, REGISTRY } from "@/widgets/registry";
+import { addWidgetToBoard } from "@/overlays/WidgetPalette";
+
+/** ⌘K: jump to market (focused widget's link group, else red), add widget, switch board, settings. */
+export function CommandPalette() {
+  const open = useUi((s) => s.commandOpen);
+  const boards = useBoards((s) => s.boards);
+  const close = () => useUi.getState().set({ commandOpen: false });
+  const run = (fn: () => void) => () => {
+    fn();
+    close();
+  };
+
+  const jumpTo = (symbol: string, venue: (typeof MARKETS)[number]["venue"]) => {
+    const { boards, activeBoardId, focusedWidgetId, setLinkMarket } = useBoards.getState();
+    const focused = boards.find((b) => b.id === activeBoardId)?.widgets.find((w) => w.id === focusedWidgetId);
+    setLinkMarket(focused && focused.link !== "none" ? focused.link : "red", { symbol, venue });
+  };
+
+  return (
+    <CommandDialog open={open} onOpenChange={(o) => useUi.getState().set({ commandOpen: o })}>
+      <Command>
+      <CommandInput placeholder="Jump to market, add widget, switch board…" />
+      <CommandList>
+        <CommandEmpty>Nothing matches.</CommandEmpty>
+        <CommandGroup heading="Markets">
+          {MARKETS.map((m) => (
+            <CommandItem key={m.id} value={`market ${m.name} ${m.symbol} ${VENUE_LABEL[m.venue]}`} onSelect={run(() => jumpTo(m.symbol, m.venue))}>
+              <VenueLogo venue={m.venue} />
+              <span className="truncate">{m.name}</span>
+              <span className="ml-auto text-[11px] text-muted-foreground">{VENUE_LABEL[m.venue]}</span>
+            </CommandItem>
+          ))}
+        </CommandGroup>
+        <CommandSeparator />
+        <CommandGroup heading="Add widget">
+          {CATALOG.filter((w) => REGISTRY[w.type]).map((w) => (
+            <CommandItem key={w.type} value={`add widget ${w.title}`} onSelect={run(() => addWidgetToBoard(w.type))}>
+              Add {w.title}
+            </CommandItem>
+          ))}
+        </CommandGroup>
+        <CommandSeparator />
+        <CommandGroup heading="Boards">
+          {boards.map((b, i) => (
+            <CommandItem key={b.id} value={`board ${b.name} ${i}`} onSelect={run(() => useBoards.getState().setActiveBoard(b.id))}>
+              Switch to {b.name}
+              {i < 9 && <span className="ml-auto font-mono text-[11px] text-muted-foreground">⌘{i + 1}</span>}
+            </CommandItem>
+          ))}
+        </CommandGroup>
+        <CommandSeparator />
+        <CommandGroup heading="App">
+          <CommandItem value="open settings" onSelect={run(() => useUi.getState().set({ settingsOpen: true }))}>
+            Open settings
+          </CommandItem>
+          <CommandItem
+            value="toggle edit mode"
+            onSelect={run(() => useBoards.getState().setEditMode(!useBoards.getState().editMode))}
+          >
+            Toggle edit mode
+            <span className="ml-auto font-mono text-[11px] text-muted-foreground">⌘E</span>
+          </CommandItem>
+        </CommandGroup>
+      </CommandList>
+      </Command>
+    </CommandDialog>
+  );
+}

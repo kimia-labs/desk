@@ -1,0 +1,327 @@
+import { Fragment, useState, type ReactNode } from "react";
+import { toast } from "sonner";
+import { IconLoader2 } from "@tabler/icons-react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { VenueLogo } from "@/components/market";
+import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
+import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
+import { authorize } from "@/lib/touchId";
+import { cn } from "@/lib/utils";
+import { VENUE_LABEL, type Position, type Venue } from "@/model";
+import { MARKET_BY_ID } from "@/mock/catalog";
+import { useAccount, valuePosition, type OpenPosition } from "@/store/account";
+import { useMarket } from "@/store/market";
+import type { WidgetModule } from "@/widgets/types";
+
+type Config = { groupByVenue: boolean };
+
+const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+const CLOSE_LATENCY_MS = 700;
+
+/** Valued position plus its store object; close looks the index up again by identity after the await. */
+type Row = Position & { index: number; source: OpenPosition };
+
+const marketName = (p: Position) => MARKET_BY_ID.get(`${p.venue}:${p.symbol}`)?.name ?? p.symbol;
+const priceDecimals = (p: Position) => MARKET_BY_ID.get(`${p.venue}:${p.symbol}`)?.decimals ?? 2;
+const sizeText = (size: number) => formatNumber(size, size < 1 ? 4 : 2);
+const sideLabel = (p: Position) => p.side[0].toUpperCase() + p.side.slice(1);
+const costBasis = (p: Position) => (p.kind === "prediction" ? p.entry * p.size : p.margin);
+const pnlPct = (p: Position) => (costBasis(p) > 0 ? p.uPnl / costBasis(p) : 0);
+
+function closeReason(p: Position) {
+  if (p.kind === "prediction") return `Sell ${sizeText(p.size)} ${sideLabel(p)} · ${marketName(p)}`;
+  return `Close ${marketName(p)} ${p.side}`;
+}
+
+function Positions({ groupByVenue }: Config) {
+  const positions = useAccount((s) => s.positions);
+  const tickers = useMarket((s) => s.tickers);
+  const [closing, setClosing] = useState<OpenPosition | null>(null);
+
+  const rows: Row[] = positions.map((p, index) => ({ ...valuePosition(p, tickers), index, source: p }));
+  const close = (r: Row) => setClosing(r.source);
+  const closingRow = rows.find((r) => r.source === closing) ?? null;
+  if (rows.length === 0) return <WidgetEmpty message="No open positions" />;
+
+  const perps = rows.filter((r) => r.kind !== "prediction");
+  const predictions = rows.filter((r) => r.kind === "prediction");
+
+  return (
+    <div className="h-full overflow-auto p-3 text-[12px]">
+      {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
+      {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
+      <CloseDialog row={closingRow} onDone={() => setClosing(null)} />
+    </div>
+  );
+}
+
+function Pill({ positive, children }: { positive: boolean; children: ReactNode }) {
+  return (
+    <span className={cn("rounded-md px-1.5 py-0.5 font-medium", positive ? "bg-pos/15 text-pos" : "bg-neg/15 text-neg")}>
+      {children}
+    </span>
+  );
+}
+
+function Pnl({ value, pct }: { value: number; pct?: number }) {
+  return (
+    <span className={cn("font-mono", value >= 0 ? "text-pos" : "text-neg")}>
+      {formatSignedUsd(value)}
+      {pct !== undefined && <span className="ml-1 opacity-80">{formatPct(pct)}</span>}
+    </span>
+  );
+}
+
+const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
+const td = "px-2 py-1.5 whitespace-nowrap";
+const num = "font-mono tabular-nums";
+
+/** Jupiter Predict resolved win: claim payout (mock: Touch ID → toast). */
+function ClaimButton({ row }: { row: Row }) {
+  const claim = async () => {
+    if (await authorize(`Claim ${formatUsd(row.size)} · ${marketName(row)}`)) toast.success(`Claimed ${formatUsd(row.size)} (mock)`);
+  };
+  return (
+    <Button size="xs" className="bg-pos text-neutral-950 hover:bg-pos/90" aria-label={`Claim ${marketName(row)}`} onClick={claim}>
+      Claim
+    </Button>
+  );
+}
+
+function CloseButton({ row, onClose }: { row: Row; onClose: (r: Row) => void }) {
+  return (
+    <Button size="xs" variant="secondary" aria-label={closeReason(row)} onClick={() => onClose(row)}>
+      Close
+    </Button>
+  );
+}
+
+function groupRows(rows: Row[], groupByVenue: boolean): [Venue | null, Row[]][] {
+  if (!groupByVenue) return [[null, rows]];
+  return ALL_VENUES.map((v): [Venue, Row[]] => [v, rows.filter((r) => r.venue === v)]).filter(([, rs]) => rs.length > 0);
+}
+
+function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue: boolean; onClose: (r: Row) => void }) {
+  const totalPnl = rows.reduce((s, r) => s + r.uPnl, 0);
+  const totalMargin = rows.reduce((s, r) => s + r.margin, 0);
+  return (
+    <table className="w-full">
+      <caption className="pb-1 text-left text-muted-foreground">Perps</caption>
+      <thead className="border-b border-line">
+        <tr>
+          <th className={th}>Market</th>
+          <th className={th}>Venue</th>
+          <th className={th}>Side</th>
+          <th className={th}>Size</th>
+          <th className={th}>Entry</th>
+          <th className={th}>Mark</th>
+          <th className={th}>uPnL</th>
+          <th className={th}>Liq. price</th>
+          <th className={th}>Margin</th>
+          <th className={th}>
+            <span className="sr-only">Actions</span>
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {groupRows(rows, groupByVenue).map(([venue, group]) => (
+          <Fragment key={venue ?? "all"}>
+            {venue && (
+              <tr>
+                <th colSpan={10} scope="colgroup" className="px-2 pt-2 pb-1 text-left font-medium text-muted-foreground">
+                  {VENUE_LABEL[venue]}
+                </th>
+              </tr>
+            )}
+            {group.map((r) => (
+              <tr key={r.index} className="hover:bg-panel-2/50">
+                <td className={cn(td, "font-medium")}>{marketName(r)}</td>
+                <td className={td}>
+                  <VenueLogo venue={r.venue} />
+                </td>
+                <td className={td}>
+                  <Pill positive={r.side === "long"}>{sideLabel(r)}</Pill>
+                </td>
+                <td className={cn(td, num)}>{sizeText(r.size)}</td>
+                <td className={cn(td, num)}>{formatNumber(r.entry, priceDecimals(r))}</td>
+                <td className={cn(td, num)}>{formatNumber(r.mark, priceDecimals(r))}</td>
+                <td className={td}>
+                  <Pnl value={r.uPnl} pct={pnlPct(r)} />
+                </td>
+                <td className={cn(td, num)}>{r.liqPx ? formatNumber(r.liqPx, priceDecimals(r)) : "—"}</td>
+                <td className={cn(td, num)}>{formatUsd(r.margin)}</td>
+                <td className={cn(td, "text-right")}>
+                  <CloseButton row={r} onClose={onClose} />
+                </td>
+              </tr>
+            ))}
+          </Fragment>
+        ))}
+      </tbody>
+      <tfoot className="border-t border-line">
+        <tr>
+          <th scope="row" colSpan={6} className={cn(th, "font-medium")}>
+            Total
+          </th>
+          <td className={td}>
+            <Pnl value={totalPnl} />
+          </td>
+          <td className={td} />
+          <td className={cn(td, num)}>{formatUsd(totalMargin)}</td>
+          <td className={td} />
+        </tr>
+      </tfoot>
+    </table>
+  );
+}
+
+function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => void }) {
+  const totalValue = rows.reduce((s, r) => s + r.equityUsd, 0);
+  const totalPnl = rows.reduce((s, r) => s + r.uPnl, 0);
+  return (
+    <table className="mt-4 w-full">
+      <caption className="pb-1 text-left text-muted-foreground">Predictions</caption>
+      <thead className="border-b border-line">
+        <tr>
+          <th className={th}>Market</th>
+          <th className={th}>Outcome</th>
+          <th className={th}>Shares</th>
+          <th className={th}>Avg price</th>
+          <th className={th}>Mark</th>
+          <th className={th}>Value</th>
+          <th className={th}>uPnL</th>
+          <th className={th}>
+            <span className="sr-only">Actions</span>
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => (
+          <tr key={r.index} className="hover:bg-panel-2/50">
+            <td className={cn(td, "max-w-64 truncate font-medium")} title={marketName(r)}>
+              {marketName(r)}
+            </td>
+            <td className={td}>
+              <Pill positive={r.side === "yes"}>{sideLabel(r)}</Pill>
+            </td>
+            <td className={cn(td, num)}>{formatNumber(r.size, 0)}</td>
+            <td className={cn(td, num)}>{formatCents(r.entry)}</td>
+            <td className={cn(td, num)}>{formatCents(r.mark)}</td>
+            <td className={cn(td, num)}>{formatUsd(r.equityUsd)}</td>
+            <td className={td}>
+              <Pnl value={r.uPnl} pct={pnlPct(r)} />
+            </td>
+            <td className={cn(td, "text-right")}>
+              {r.claimable ? <ClaimButton row={r} /> : <CloseButton row={r} onClose={onClose} />}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+      <tfoot className="border-t border-line">
+        <tr>
+          <th scope="row" colSpan={5} className={cn(th, "font-medium")}>
+            Total
+          </th>
+          <td className={cn(td, num)}>{formatUsd(totalValue)}</td>
+          <td className={td}>
+            <Pnl value={totalPnl} />
+          </td>
+          <td className={td} />
+        </tr>
+      </tfoot>
+    </table>
+  );
+}
+
+function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
+  const [pending, setPending] = useState(false);
+
+  const confirm = async () => {
+    if (!row || pending) return;
+    const reason = closeReason(row);
+    if (!(await authorize(reason))) {
+      toast.info("Close cancelled");
+      return onDone();
+    }
+    setPending(true);
+    await new Promise((r) => setTimeout(r, CLOSE_LATENCY_MS));
+    const { positions, closePosition } = useAccount.getState();
+    const index = positions.indexOf(row.source);
+    setPending(false);
+    onDone();
+    if (index < 0) return void toast.error("Position already closed", { duration: Infinity });
+    // predictions credit sale proceeds; perps credit margin + realized PnL (store adds margin back)
+    closePosition(index, row.kind === "prediction" ? row.equityUsd : row.uPnl);
+    toast.success(`${reason} · ${formatSignedUsd(row.uPnl)} realized`);
+  };
+
+  return (
+    <Dialog open={row !== null} onOpenChange={(open) => !open && !pending && onDone()}>
+      <DialogContent showCloseButton={!pending}>
+        <DialogHeader>
+          <DialogTitle>{row?.kind === "prediction" ? "Sell position" : "Close position"}</DialogTitle>
+          <DialogDescription>Market close at the current mark. Touch ID required.</DialogDescription>
+        </DialogHeader>
+        {row && (
+          <dl className="grid grid-cols-2 gap-y-1.5 text-[12px]">
+            <dt className="text-muted-foreground">Market</dt>
+            <dd className="flex items-center justify-end gap-1.5 text-right">
+              <VenueLogo venue={row.venue} /> {marketName(row)}
+            </dd>
+            <dt className="text-muted-foreground">Side</dt>
+            <dd className="text-right">
+              <Pill positive={row.side === "long" || row.side === "yes"}>{sideLabel(row)}</Pill>
+            </dd>
+            <dt className="text-muted-foreground">{row.kind === "prediction" ? "Shares" : "Size"}</dt>
+            <dd className={cn(num, "text-right")}>{sizeText(row.size)}</dd>
+            <dt className="text-muted-foreground">Est. realized PnL</dt>
+            <dd className="text-right">
+              <Pnl value={row.uPnl} />
+            </dd>
+          </dl>
+        )}
+        <DialogFooter>
+          <Button variant="secondary" disabled={pending} onClick={onDone}>
+            Cancel
+          </Button>
+          <Button variant="destructive" disabled={pending} onClick={confirm}>
+            {pending && <IconLoader2 className="animate-spin" aria-hidden />}
+            {pending ? "Closing…" : row?.kind === "prediction" ? "Sell" : "Close"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function Settings({ config, onChange }: { config: Config; onChange: (c: Config) => void }) {
+  return (
+    <div className="flex items-center justify-between text-[12px]">
+      <Label htmlFor="positions-group">Group by venue</Label>
+      <Switch id="positions-group" checked={config.groupByVenue} onCheckedChange={(groupByVenue) => onChange({ ...config, groupByVenue })} />
+    </div>
+  );
+}
+
+const positions: WidgetModule<Config> = {
+  type: "positions",
+  title: "Positions",
+  group: "Account",
+  usesMarket: false,
+  defaultConfig: { groupByVenue: false },
+  defaultSize: { w: 8, h: 6 },
+  minSize: { w: 4, h: 4 },
+  Settings,
+  View: ({ config }) => (
+    <WalletGate action="see positions">
+      <FeedGate venues={ALL_VENUES}>
+        <Positions groupByVenue={config.groupByVenue} />
+      </FeedGate>
+    </WalletGate>
+  ),
+};
+
+export default positions;

@@ -118,7 +118,7 @@ export const WALLET_PUBKEY = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJ9fPq";
 /** Collateral (perps) or cash (predictions) per venue; positions add uPnL / value on top. */
 export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412 };
 
-type PositionSeed = Pick<Position, "venue" | "kind" | "symbol" | "side" | "size" | "entry" | "margin" | "liqPx">;
+type PositionSeed = Pick<Position, "venue" | "kind" | "symbol" | "side" | "size" | "entry" | "margin" | "liqPx" | "claimable">;
 
 export const POSITION_SEEDS: PositionSeed[] = [
   { venue: "pacifica", kind: "perp", symbol: "SOL", side: "long", size: 12, entry: 188.4, margin: 452.16, liqPx: 151.2 },
@@ -129,7 +129,8 @@ export const POSITION_SEEDS: PositionSeed[] = [
   { venue: "jupiter_predict", kind: "prediction", symbol: "sol-300-mar", side: "yes", size: 500, entry: 0.18, margin: 0 },
   { venue: "jupiter_predict", kind: "prediction", symbol: "fed-cut-jan", side: "no", size: 300, entry: 0.62, margin: 0 },
   { venue: "jupiter_predict", kind: "prediction", symbol: "btc-120k", side: "yes", size: 800, entry: 0.21, margin: 0 },
-  { venue: "jupiter_predict", kind: "prediction", symbol: "sol-etf-1b", side: "yes", size: 400, entry: 0.4, margin: 0 },
+  // resolved win, not yet claimed → exercises the Claim button
+  { venue: "jupiter_predict", kind: "prediction", symbol: "sol-etf-1b", side: "yes", size: 400, entry: 0.4, margin: 0, claimable: true },
 ];
 
 const minutesAgo = (m: number) => Date.now() - m * 60_000;

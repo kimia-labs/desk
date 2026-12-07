@@ -1,3 +1,4 @@
+import { motion } from "motion/react";
 import { IconChevronDown, IconCopy, IconSettings, IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -54,11 +55,15 @@ export function WidgetFrame({ widget, module }: Props) {
   };
 
   return (
-    <div
+    <motion.div
+      initial={{ opacity: 0, scale: 0.98 }}
+      animate={{ opacity: 1, scale: 1 }}
+      transition={{ duration: 0.2, ease: "easeOut" }}
       onMouseDownCapture={() => focusWidget(widget.id)}
       className={cn(
-        "flex h-full flex-col overflow-hidden rounded-panel bg-panel",
-        editMode && "outline-1 outline-neutral-500 outline-dashed",
+        // border, not outline: the board's scroll container clips outlines at its edges
+        "flex h-full flex-col overflow-hidden rounded-panel border border-transparent bg-panel",
+        editMode && "border-dashed border-neutral-500",
       )}
     >
       <header
@@ -127,7 +132,7 @@ export function WidgetFrame({ widget, module }: Props) {
           <module.View id={widget.id} config={widget.config} market={market as MarketRef} />
         )}
       </div>
-    </div>
+    </motion.div>
   );
 }
 

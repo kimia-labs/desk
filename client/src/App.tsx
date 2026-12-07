@@ -1,27 +1,73 @@
+import { useCallback, useEffect, useState } from "react";
 import { MotionConfig } from "motion/react";
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { Board } from "@/board/Board";
+import { createDefaultBoard } from "@/board/defaultBoard";
+import { startMockFeed } from "@/mock/feed";
+import { useBoards } from "@/store/boards";
 import { DeskSidebar } from "@/shell/Sidebar";
 import { TopNav } from "@/shell/TopNav";
 import { TabStrip } from "@/shell/TabStrip";
+import { useShortcuts } from "@/shell/useShortcuts";
+import { CommandPalette } from "@/overlays/CommandPalette";
+import { Onboarding } from "@/overlays/Onboarding";
+import { SettingsSheet } from "@/overlays/SettingsSheet";
+import { TouchIdDialog } from "@/overlays/TouchIdDialog";
+import { WidgetPalette } from "@/overlays/WidgetPalette";
+
+/** First run: give the user an editable copy of the Default board. */
+function seedDefaultBoard() {
+  const { boards, addBoard } = useBoards.getState();
+  if (boards.length === 0) addBoard(createDefaultBoard());
+}
 
 export default function App() {
+  const [closingBoardId, setClosingBoardId] = useState<string | null>(null);
+  const closingBoard = useBoards((s) => s.boards.find((b) => b.id === closingBoardId));
+  const requestCloseBoard = useCallback((id: string) => setClosingBoardId(id), []);
+  useShortcuts(requestCloseBoard);
+
+  useEffect(() => {
+    startMockFeed();
+    if (useBoards.persist.hasHydrated()) seedDefaultBoard();
+    return useBoards.persist.onFinishHydration(seedDefaultBoard);
+  }, []);
+
   return (
     <MotionConfig reducedMotion="user">
-      <div className="flex h-full flex-col bg-background">
-        <h1 className="sr-only">Desk</h1>
-        <div data-tauri-drag-region className="h-10 shrink-0" />
-        <div className="min-h-0 flex-1 px-2 pb-2">
-          <div className="flex h-full overflow-hidden rounded-window bg-surface">
-            <DeskSidebar />
-            <div className="flex min-w-0 flex-1 flex-col gap-3 py-4 pr-4">
-              <TopNav />
-              <TabStrip />
-              <section className="flex min-h-0 flex-1 items-center justify-center rounded-panel bg-panel">
-                <span className="text-[13px] text-muted-foreground">Add your first widget</span>
-              </section>
+      <TooltipProvider delayDuration={300}>
+        <div className="flex h-full flex-col bg-background">
+          <h1 className="sr-only">Desk</h1>
+          <div data-tauri-drag-region className="h-10 shrink-0" />
+          <div className="min-h-0 flex-1 px-2 pb-2">
+            <div className="flex h-full overflow-hidden rounded-window bg-surface">
+              <DeskSidebar />
+              <div className="flex min-w-0 flex-1 flex-col gap-3 py-4 pr-4">
+                <TopNav />
+                <TabStrip onCloseBoard={requestCloseBoard} />
+                <Board />
+              </div>
             </div>
           </div>
         </div>
-      </div>
+
+        <CommandPalette />
+        <WidgetPalette />
+        <SettingsSheet />
+        <Onboarding />
+        <TouchIdDialog />
+        <Toaster position="bottom-right" duration={4000} />
+        <ConfirmDialog
+          open={!!closingBoard}
+          onOpenChange={(open) => !open && setClosingBoardId(null)}
+          title={`Close ${closingBoard?.name ?? "board"}?`}
+          description="The board and its widget layout are deleted. Your sidebar and account are not affected."
+          confirmLabel="Close board"
+          onConfirm={() => closingBoardId && useBoards.getState().deleteBoard(closingBoardId)}
+        />
+      </TooltipProvider>
     </MotionConfig>
   );
 }

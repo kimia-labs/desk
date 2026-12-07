@@ -1,10 +1,18 @@
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { formatPct } from "@/lib/format";
-import { VENUE_LABEL, type Venue } from "@/model";
+import { VENUE_LABEL, type Venue, type VenueStatus } from "@/model";
 import pacificaLogo from "@/assets/venues/pacifica.png";
 import phoenixLogo from "@/assets/venues/phoenix.png";
 import jupiterLogo from "@/assets/venues/jupiter.svg";
+
+/** green ok · amber stale · grey disconnected · blue connect CTA (UI.md §2) */
+export const STATUS_DOT: Record<VenueStatus, string> = {
+  ok: "bg-pos",
+  stale: "bg-warn",
+  disconnected: "bg-neutral-500",
+  needs_key: "bg-up",
+};
 
 export const VENUE_LOGO: Record<Venue, string> = {
   pacifica: pacificaLogo,
@@ -27,7 +35,25 @@ export function VenueLogo({ venue, size = 14, className }: { venue: Venue; size?
 }
 
 /** Coin mark: letter tile (real coin logos later). */
+// ponytail: Hyperliquid's public coin CDN covers every perp symbol; swap for venue-supplied logo URLs once real APIs land.
+const coinLogoUrl = (symbol: string) => `https://app.hyperliquid.xyz/coins/${symbol}.svg`;
+
+/** Coin logo fetched by symbol; letter tile if it fails to load (unknown coin, offline). */
 export function CoinIcon({ symbol, size = 20, className }: { symbol: string; size?: number; className?: string }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => setFailed(false), [symbol]);
+  if (!failed)
+    return (
+      <img
+        src={coinLogoUrl(symbol)}
+        alt=""
+        width={size}
+        height={size}
+        onError={() => setFailed(true)}
+        className={cn("shrink-0 rounded-full", className)}
+        style={{ width: size, height: size }}
+      />
+    );
   return (
     <span
       aria-hidden

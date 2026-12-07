@@ -1,23 +1,34 @@
-import ReactGridLayout, { useContainerWidth } from "react-grid-layout";
+import ReactGridLayout, { noCompactor, useContainerWidth } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
+import { AnimatePresence, motion } from "motion/react";
 import { IconPlus } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { WidgetFrame } from "@/board/WidgetFrame";
 import { createDefaultBoard } from "@/board/defaultBoard";
-import { useActiveBoard, useBoards, type GridItem } from "@/store/boards";
+import { useActiveBoard, useBoards, type Board as BoardModel, type GridItem } from "@/store/boards";
+import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { REGISTRY } from "@/widgets/registry";
 
-const GRID = { cols: 12, rowHeight: 32, margin: [8, 8] as [number, number], containerPadding: [0, 0] as [number, number] };
+const GRID = { cols: 12, margin: [8, 8] as [number, number], containerPadding: [0, 0] as [number, number] };
+const ROW_HEIGHT = 32;
+const ROW_HEIGHT_COMPACT = 28;
+
+const RESIZE_HANDLES = ["s", "e", "w", "n", "se", "sw", "ne", "nw"] as const;
 
 export function Board() {
   const board = useActiveBoard();
-  const editMode = useBoards((s) => s.editMode);
-  const { width, containerRef, mounted } = useContainerWidth();
-
   if (!board) return <NoBoard />;
   if (board.widgets.length === 0) return <EmptyBoard />;
+  return <Grid board={board} />;
+}
+
+/** Own component so useContainerWidth measures a container that exists on mount. */
+function Grid({ board }: { board: BoardModel }) {
+  const editMode = useBoards((s) => s.editMode);
+  const compact = useSettings((s) => s.compact);
+  const { width, containerRef, mounted } = useContainerWidth();
 
   const layout = board.layout.map((item) => {
     const type = board.widgets.find((w) => w.id === item.i)?.type;
@@ -35,9 +46,11 @@ export function Board() {
         <ReactGridLayout
           width={width}
           layout={layout}
-          gridConfig={GRID}
+          gridConfig={{ ...GRID, rowHeight: compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT }}
           dragConfig={{ enabled: editMode, handle: ".widget-drag-handle", cancel: "button, input, [role=menuitem]" }}
-          resizeConfig={{ enabled: editMode, handles: ["se"] }}
+          resizeConfig={{ enabled: editMode, handles: [...RESIZE_HANDLES] }}
+          // free placement: widgets stay where dropped (no pull-up into gaps), still never overlap
+          compactor={noCompactor}
           onLayoutChange={saveLayout}
         >
           {board.widgets.map((widget) => {
@@ -46,19 +59,24 @@ export function Board() {
           })}
         </ReactGridLayout>
       )}
-      {editMode && <AddWidgetButton />}
+      <AnimatePresence>{editMode && <AddWidgetButton />}</AnimatePresence>
     </div>
   );
 }
 
 function AddWidgetButton() {
   return (
-    <Button
-      className="fixed right-8 bottom-8 z-20 h-11 rounded-chip px-5 shadow-xl"
-      onClick={() => useUi.getState().set({ widgetPaletteOpen: true })}
+    <motion.div
+      className="fixed right-8 bottom-8 z-20"
+      initial={{ opacity: 0, y: 16 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 16 }}
+      transition={{ duration: 0.18, ease: "easeOut" }}
     >
-      <IconPlus aria-hidden /> Add widget
-    </Button>
+      <Button className="h-11 rounded-chip px-5 shadow-xl" onClick={() => useUi.getState().set({ widgetPaletteOpen: true })}>
+        <IconPlus aria-hidden /> Add widget
+      </Button>
+    </motion.div>
   );
 }
 
