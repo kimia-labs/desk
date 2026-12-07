@@ -153,7 +153,11 @@ pub(crate) fn parse_envelope(status: u16, body: &str, kind: Kind, reset_ms: u64)
     }
     if (200..300).contains(&status) && v.get("success").and_then(Value::as_bool) != Some(false) {
         if v.is_null() {
-            return Err(Error::Decode(format!("not json: {}", truncate(body))));
+            // A write that got 2xx was accepted somehow: unreadable ≠ failed.
+            return Err(match kind {
+                Kind::Write => Error::Unknown(format!("http {status}, unreadable body: {}", truncate(body))),
+                Kind::Read => Error::Decode(format!("not json: {}", truncate(body))),
+            });
         }
         return Ok(v);
     }
@@ -249,6 +253,9 @@ mod tests {
         assert!(matches!(e(429, "", Kind::Read), Error::RateLimited { retry_after_ms: 13_000 }));
         assert!(matches!(e(500, r#"{"error":"Internal server error"}"#, Kind::Write), Error::Unknown(_)));
         assert!(matches!(e(503, "oops", Kind::Read), Error::Http { status: 503, .. }));
+        assert!(matches!(e(200, "<html>proxy</html>", Kind::Write), Error::Unknown(_)));
+        assert!(matches!(e(200, "", Kind::Write), Error::Unknown(_)));
+        assert!(matches!(e(200, "<html>", Kind::Read), Error::Decode(_)));
         assert!(matches!(e(403, "<html>cloudfront</html>", Kind::Read), Error::Http { status: 403, .. }));
         match e(403, r#"{"error":"Beta access required. Signer must redeem a valid beta code.","code":403}"#, Kind::Write) {
             Error::Rejected { code, .. } => assert_eq!(code, "beta_access_required"),
