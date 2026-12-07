@@ -316,6 +316,8 @@ fn merged_book_and_desk_events() {
 
     // Disconnected venue drops out of the merge.
     r.app.on_event(Event::Status { venue: VenueId::Phoenix, status: VenueStatus::Disconnected });
+    let ev = r.events.lock().unwrap().last().cloned().unwrap();
+    assert!(matches!(ev, StreamEvent::Book(b) if b.market_id == "merged:SOL" && b.book.asks == vec![lv(100.5, VenueId::Pacifica)]), "emitted on disconnect");
     r.app.on_event(Event::Book { market_id: "pacifica:SOL".into(), book: Book { bids: vec![], asks: vec![], updated_at: 6 } });
     let ev = r.events.lock().unwrap().last().cloned().unwrap();
     assert!(matches!(ev, StreamEvent::Book(b) if b.market_id == "merged:SOL" && b.book.asks.is_empty()));

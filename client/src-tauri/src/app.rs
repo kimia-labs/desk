@@ -234,6 +234,13 @@ impl App {
         self.venues.iter().map(|x| x.id()).find(|id| id.as_str() == v).map(|id| (id, sym.to_owned()))
     }
 
+    fn merged_update(&self, sym: &str, m: &MergedBook) -> StreamEvent {
+        // Venue order, so equal-price rows don't swap between updates.
+        let books = self.venues.iter().filter_map(|x| m.books.get(&x.id()));
+        let book = merge_books(books, m.depth, m.include.as_deref());
+        StreamEvent::Book(BookUpdate { market_id: format!("merged:{sym}"), book })
+    }
+
     pub(crate) fn on_event(&self, ev: Event) {
         let mut extra = vec![];
         match &ev {
@@ -249,7 +256,11 @@ impl App {
                     extra.push(StreamEvent::Desk(acc.desk()));
                 }
                 if *status == VenueStatus::Disconnected {
-                    lock(&self.merged).values_mut().for_each(|m| drop(m.books.remove(venue)));
+                    for (sym, m) in lock(&self.merged).iter_mut() {
+                        if m.books.remove(venue).is_some() {
+                            extra.push(self.merged_update(sym, m));
+                        }
+                    }
                 }
             }
             Event::Book { market_id, book } => {
@@ -258,10 +269,7 @@ impl App {
                     && m.include.as_ref().is_none_or(|l| l.contains(&v))
                 {
                     m.books.insert(v, book.clone());
-                    // Venue order, so equal-price rows don't swap between updates.
-                    let books = self.venues.iter().filter_map(|x| m.books.get(&x.id()));
-                    let book = merge_books(books, m.depth, m.include.as_deref());
-                    extra.push(StreamEvent::Book(BookUpdate { market_id: format!("merged:{sym}"), book }));
+                    extra.push(self.merged_update(&sym, m));
                 }
             }
             _ => {}
