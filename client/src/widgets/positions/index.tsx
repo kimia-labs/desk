@@ -10,9 +10,9 @@ import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
 import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type OpenOrder, type OrderRequest, type Position, type Venue } from "@/model";
+import { VENUE_LABEL, type OpenOrder, type OrderRequest, type OrderResult, type Position, type Venue } from "@/model";
 import { source, toErrorDto } from "@/data/source";
-import { DEFAULT_SLIPPAGE_BPS, decimal, stepDecimals } from "@/lib/trading";
+import { DEFAULT_SLIPPAGE_BPS, decimal, orderOutcome, stepDecimals } from "@/lib/trading";
 import { useAccount, usePositions } from "@/store/account";
 import { VENUES as ALL_VENUES, marketById } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
@@ -337,6 +337,34 @@ function closeOrder(row: Row): OrderRequest {
   };
 }
 
+function reportClose(row: Row, reason: string, result: OrderResult) {
+  const price = result.avgPrice ?? row.mark;
+  const at = row.kind === "prediction" ? formatCents(price) : formatNumber(price, priceDecimals(row));
+  const o = orderOutcome(result, reason, row.size, at);
+  toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
+}
+
+/** Venue never confirmed: close may have landed. Sticky until user asks orderStatus; never auto-retried. */
+function checkClose(row: Row, reason: string, clientId: string) {
+  toast.warning(`${reason}: not confirmed. Check before closing again.`, {
+    duration: Infinity,
+    action: {
+      label: "Check",
+      onClick: async () => {
+        try {
+          const result = await source.orderStatus(row.venue, clientId);
+          if (result === null) toast.error(`${reason} didn't go through. Nothing was filled.`);
+          else reportClose(row, reason, result);
+        } catch (e) {
+          const err = toErrorDto(e);
+          if (err.kind !== "unknown") toast.error(`Couldn't check the order: ${err.message}`);
+          checkClose(row, reason, clientId);
+        }
+      },
+    },
+  });
+}
+
 function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
   const [pending, setPending] = useState(false);
 
@@ -348,11 +376,13 @@ function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
       return onDone();
     }
     setPending(true);
+    const order = closeOrder(row);
     try {
-      await source.placeOrder(row.venue, closeOrder(row));
-      toast.success(`${reason} · ${formatSignedUsd(row.uPnl)} realized`);
+      reportClose(row, reason, await source.placeOrder(row.venue, order));
     } catch (e) {
-      toast.error(`${reason} failed: ${toErrorDto(e).message}`, { duration: Infinity });
+      const err = toErrorDto(e);
+      if (err.kind === "unknown") checkClose(row, reason, order.clientId);
+      else toast.error(`${reason} failed: ${err.message}`, { duration: Infinity });
     } finally {
       setPending(false);
       onDone();

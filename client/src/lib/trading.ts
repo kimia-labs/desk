@@ -1,4 +1,4 @@
-import type { Market, Position, Side } from "@/model";
+import type { Market, OrderResult, Position, Side } from "@/model";
 
 export const TAKER_FEE = 0.0005;
 /** Jupiter Predict fee band is ~2.6–4.7%; estimates use the midpoint. */
@@ -33,4 +33,22 @@ export function stepDecimals(step: number | undefined, fallback: number) {
   if (!step) return fallback;
   const s = String(step);
   return s.includes("e-") ? Number(s.split("e-")[1]) : (s.split(".")[1]?.length ?? 0);
+}
+
+export type OrderOutcome = { level: "success" | "info" | "error"; text: string };
+
+/** Toast for a venue OrderResult. `at` = formatted avg price, `requested` = size sent. */
+export function orderOutcome(result: OrderResult, describe: string, requested: number, at: string): OrderOutcome {
+  switch (result.status) {
+    case "filled":
+      return { level: "success", text: `Filled ${describe} @ ${at}` };
+    case "partially_filled":
+      return { level: "info", text: `Filled ${decimal(result.filledSize, 4)} / ${decimal(requested, 4)} · ${describe} @ ${at}. The rest is open.` };
+    case "pending":
+      return { level: "info", text: `Pending: ${describe}. Waiting for the venue to match it; it can't be cancelled.` };
+    case "open":
+      return { level: "info", text: `Resting ${describe}` };
+    default:
+      return { level: "error", text: `Order ${result.status}: ${result.message ?? describe}` };
+  }
 }
