@@ -16,7 +16,7 @@ fn period(sub: &Subscription) -> Duration {
     Duration::from_secs(match sub {
         Subscription::Account { .. } => 10,
         Subscription::Ticker { .. } | Subscription::Book { .. } => 3,
-        Subscription::Candles { .. } => 60,
+        Subscription::Candles { .. } | Subscription::Trades { .. } => 60,
     })
 }
 
@@ -58,6 +58,7 @@ async fn fetch(v: &JupPredict, sub: &Subscription) -> Result<Option<Event>> {
             book: v.book(symbol).await?,
         },
         Subscription::Account { owner } => Event::Account(v.account(owner).await?),
+        Subscription::Trades { .. } => return Ok(None),
         Subscription::Candles { symbol, interval } => {
             let step = api::interval_secs(interval).unwrap_or(300);
             let now = now_ms() / 1000;
@@ -93,7 +94,13 @@ pub(crate) async fn run(
     let mut last_ok = Instant::now();
     let mut status: Option<VenueStatus> = None;
     loop {
-        let want: HashSet<Subscription> = subs.borrow_and_update().iter().cloned().collect();
+        // no public trades feed: never poll for it
+        let want: HashSet<Subscription> = subs
+            .borrow_and_update()
+            .iter()
+            .filter(|s| !matches!(s, Subscription::Trades { .. }))
+            .cloned()
+            .collect();
         due.retain(|k, _| want.contains(k));
         for s in want {
             due.entry(s).or_insert((Instant::now(), 0));

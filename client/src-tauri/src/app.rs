@@ -297,6 +297,7 @@ impl App {
                     symbol,
                     interval,
                 } => add(venue, Subscription::Candles { symbol, interval }),
+                Sub::Trades { venue, symbol } => add(venue, Subscription::Trades { symbol }),
             }
         }
         for (v, tx) in &self.routes {

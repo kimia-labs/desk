@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Book, Market, MarketRef, NewsItem, PredictionEvent, Ticker, Venue } from "@/model";
+import type { Book, Market, MarketRef, NewsItem, PredictionEvent, Ticker, Trade, Venue } from "@/model";
 
 // Cache of market data, filled only by data/connect.ts from the active DataSource.
 
@@ -8,6 +8,8 @@ export type Feed = { status: FeedStatus; updatedAt: number };
 
 export const STALE_AFTER_MS = 10_000;
 export const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+/** prints kept per market (newest first) */
+export const TRADES_KEPT = 200;
 
 type MarketStore = {
   /** markets + events loaded */
@@ -17,6 +19,9 @@ type MarketStore = {
   tickers: Record<string, Ticker>;
   /** keyed by marketId; merged books by "merged:{symbol}" */
   books: Record<string, Book>;
+  /** keyed by marketId, newest first; liquidations kept apart so busy tapes don't evict them */
+  trades: Record<string, Trade[]>;
+  liquidations: Record<string, Trade[]>;
   news: NewsItem[];
   feeds: Record<Venue, Feed>;
 };
@@ -29,6 +34,8 @@ export const useMarket = create<MarketStore>()(() => ({
   events: [],
   tickers: {},
   books: {},
+  trades: {},
+  liquidations: {},
   news: [],
   feeds: { pacifica: initialFeed(), phoenix: initialFeed(), jupiter_predict: initialFeed() },
 }));

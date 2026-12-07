@@ -47,6 +47,7 @@ pub(crate) struct WsState {
     tickers: HashSet<String>,
     books: HashSet<String>,
     candles: HashSet<(String, String)>,
+    trades: HashSet<String>,
     pub account: Option<Pubkey>,
     last_li: HashMap<String, i64>,
     pub acct: AccountState,
@@ -60,6 +61,7 @@ impl WsState {
         self.tickers.clear();
         self.books.clear();
         self.candles.clear();
+        self.trades.clear();
         let mut account = None;
         let mut wire = BTreeSet::new();
         for s in subs {
@@ -76,6 +78,10 @@ impl WsState {
                     wire.insert(
                         json!({"source":"candle","symbol":symbol,"interval":interval}).to_string(),
                     );
+                }
+                Subscription::Trades { symbol } => {
+                    self.trades.insert(symbol.clone());
+                    wire.insert(json!({"source":"trades","symbol":symbol}).to_string());
                 }
                 // ponytail: one account per connection; account_* messages carry no owner, so a
                 // second owner can't be told apart. Desk is single-wallet. Add a socket per owner if not.
@@ -189,6 +195,27 @@ impl WsState {
                         }]
                     })
                     .unwrap_or_default()
+            }
+            Some("trades") => {
+                let rows = d.as_array().map(Vec::as_slice).unwrap_or_default();
+                let Some(sym) = rows
+                    .first()
+                    .and_then(|r| r.get("s"))
+                    .and_then(Value::as_str)
+                else {
+                    return vec![];
+                };
+                if !self.trades.contains(sym) {
+                    return vec![];
+                }
+                let trades: Vec<_> = rows.iter().filter_map(parse::trade).collect();
+                if trades.is_empty() {
+                    return vec![];
+                }
+                vec![Event::Trades {
+                    market_id: Market::make_id(VenueId::Pacifica, sym),
+                    trades,
+                }]
             }
             Some("account_info") if self.account.is_some() => {
                 self.acct.info = parse::info_ws(d);
@@ -471,6 +498,28 @@ mod tests {
                 .is_empty()
         );
         assert!(st.handle("garbage").is_empty());
+    }
+
+    #[test]
+    fn routes_trades() {
+        let mut st = WsState::default();
+        let w = st.set_desired(&[Subscription::Trades {
+            symbol: "BTC".into(),
+        }]);
+        assert!(w.contains(&json!({"source":"trades","symbol":"BTC"}).to_string()));
+        // Shape captured live; second row a liquidation.
+        let msg = r#"{"channel":"trades","data":[{"h":1,"s":"BTC","a":"0.00025","p":"47314","d":"open_long","tc":"normal","t":1796665046334,"li":1,"it":0},{"h":2,"s":"BTC","a":"1","p":"47000","d":"close_long","tc":"market_liquidation","t":1796665046335,"li":2,"it":0}]}"#;
+        match &st.handle(msg)[..] {
+            [Event::Trades { market_id, trades }] => {
+                assert_eq!(market_id, "pacifica:BTC");
+                assert_eq!(trades[0].side, desk_model::OrderSide::Buy);
+                assert!(!trades[0].liquidation);
+                assert_eq!(trades[1].side, desk_model::OrderSide::Sell);
+                assert!(trades[1].liquidation);
+            }
+            x => panic!("{x:?}"),
+        }
+        assert!(st.handle(&msg.replace("BTC", "SOL")).is_empty());
     }
 
     #[test]

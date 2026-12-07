@@ -15,6 +15,7 @@ import type {
   SecurityMode,
   StreamEvent,
   Ticker,
+  Trade,
   Venue,
   VenueAccount,
   WalletStatus,
@@ -346,6 +347,17 @@ let emit: ((e: StreamEvent) => void) | null = null;
 let timer: ReturnType<typeof setInterval> | undefined;
 let ticks = 0;
 
+/** 0–3 prints near `last`; like Rust, only Pacifica flags liquidations */
+function mockTrades(market: Market, last: number): Trade[] {
+  return Array.from({ length: Math.floor(Math.random() * 4) }, () => ({
+    price: Math.round((last * (1 + (Math.random() - 0.5) * 0.0004)) / market.tick) * market.tick,
+    size: (2000 / last) * Math.random() * 3,
+    side: Math.random() < 0.5 ? "buy" : "sell",
+    time: Date.now(),
+    liquidation: market.venue === "pacifica" && Math.random() < 0.02,
+  }));
+}
+
 function tick() {
   ticks++;
   for (const market of MARKETS) {
@@ -356,6 +368,7 @@ function tick() {
     books.set(market.id, book);
     emit?.({ type: "ticker", data: ticker });
     emit?.({ type: "book", data: { marketId: market.id, book } });
+    if (market.kind === "perp") emit?.({ type: "trades", data: { marketId: market.id, trades: mockTrades(market, ticker.last) } });
   }
   for (const symbol of new Set(MARKETS.filter((m) => m.kind === "perp").map((m) => m.symbol))) {
     emit?.({ type: "book", data: { marketId: `merged:${symbol}`, book: mergedBook(symbol) } });

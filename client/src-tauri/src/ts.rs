@@ -40,6 +40,7 @@ fn generate() -> String {
         Level,
         Book,
         Candle,
+        Trade,
         PredictionOutcome,
         PredictionEvent,
         NewsItem,
@@ -64,6 +65,7 @@ fn generate() -> String {
         StreamEvent,
         BookUpdate,
         CandleUpdate,
+        TradesUpdate,
         StatusUpdate,
     );
     out

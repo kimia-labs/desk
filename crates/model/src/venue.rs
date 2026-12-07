@@ -3,7 +3,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     Book, Candle, Error, Fill, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey, Result,
-    Signer, Ticker, VenueAccount, VenueId, VenueStatus,
+    Signer, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
 };
 
 /// What the app wants streamed. The full desired set is sent on a `watch` channel;
@@ -24,6 +24,10 @@ pub enum Subscription {
     Account {
         owner: Pubkey,
     },
+    /// Public prints. Venues without a trades feed ignore it.
+    Trades {
+        symbol: String,
+    },
 }
 
 /// Streamed updates. Book and Account are always full snapshots (never deltas) so the
@@ -41,6 +45,11 @@ pub enum Event {
         candle: Candle,
     },
     Account(VenueAccount),
+    /// New prints, oldest first.
+    Trades {
+        market_id: String,
+        trades: Vec<Trade>,
+    },
     /// Connection health. Emit `Stale` when no message for the venue's heartbeat budget.
     Status {
         venue: VenueId,

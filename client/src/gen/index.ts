@@ -137,6 +137,24 @@ export type Candle = {
  */
 time: number, open: number, high: number, low: number, close: number, volume: number, };
 
+export type Trade = { price: number, 
+/**
+ * Base units.
+ */
+size: number, 
+/**
+ * Taker side.
+ */
+side: OrderSide, 
+/**
+ * Unix ms.
+ */
+time: number, 
+/**
+ * Venue flagged it a liquidation (Pacifica only; others always false).
+ */
+liquidation: boolean, };
+
 export type PredictionOutcome = { marketId: string, label: string, };
 
 export type PredictionEvent = { id: string, title: string, category: string, 
@@ -219,12 +237,14 @@ export type Merged = "merged";
 
 export type BookVenue = VenueId | Merged;
 
-export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, };
+export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, } | { "type": "trades", venue: VenueId, symbol: string, };
 
-export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk };
+export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk };
 
 export type BookUpdate = { marketId: string, book: Book, };
 
 export type CandleUpdate = { marketId: string, interval: string, candle: Candle, };
+
+export type TradesUpdate = { marketId: string, trades: Array<Trade>, };
 
 export type StatusUpdate = { venue: VenueId, status: VenueStatus, };
