@@ -7,10 +7,11 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { VenueLogo } from "@/components/market";
 import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
+import { OrdersTable } from "@/components/OrdersTable";
 import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type OpenOrder, type OrderRequest, type OrderResult, type Position, type Venue } from "@/model";
+import { VENUE_LABEL, type OrderRequest, type OrderResult, type Position, type Venue } from "@/model";
 import { source, toErrorDto } from "@/data/source";
 import { DEFAULT_SLIPPAGE_BPS, decimal, orderOutcome, stepDecimals } from "@/lib/trading";
 import { useAccount, usePositions } from "@/store/account";
@@ -53,84 +54,9 @@ function Positions({ groupByVenue }: Config) {
     <div className="h-full overflow-auto p-3 text-[12px]">
       {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
       {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
-      {orders.length > 0 && <OrdersTable orders={orders} />}
+      {orders.length > 0 && <OrdersTable orders={orders} className="mt-4" />}
       <CloseDialog row={closingRow} onDone={() => setClosing(null)} />
     </div>
-  );
-}
-
-const STATUS_LABEL: Record<OpenOrder["status"], string> = {
-  open: "Open",
-  pending: "Pending",
-  partially_filled: "Partly filled",
-  filled: "Filled",
-  cancelled: "Cancelled",
-  rejected: "Rejected",
-};
-
-function OrdersTable({ orders }: { orders: OpenOrder[] }) {
-  return (
-    <table className="mt-4 w-full">
-      <caption className="pb-1 text-left text-muted-foreground">Open orders</caption>
-      <thead className="border-b border-line">
-        <tr>
-          <th className={th}>Market</th>
-          <th className={th}>Side</th>
-          <th className={th}>Price</th>
-          <th className={th}>Size</th>
-          <th className={th}>Status</th>
-          <th className={th}>
-            <span className="sr-only">Actions</span>
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        {orders.map((o) => {
-          const market = marketById(`${o.venue}:${o.symbol}`);
-          const isPrediction = market?.kind === "prediction";
-          const side = o.outcome ? `${o.side} ${o.outcome}` : o.side === "buy" ? "Long" : "Short";
-          return (
-            <tr key={o.venueOrderId} className="hover:bg-panel-2/50">
-              <td className={cn(td, "max-w-64 truncate font-medium")} title={market?.name}>
-                <span className="inline-flex items-center gap-1.5">
-                  <VenueLogo venue={o.venue} /> {market?.name ?? o.symbol}
-                </span>
-              </td>
-              <td className={cn(td, "capitalize")}>{side}</td>
-              <td className={cn(td, num)}>
-                {o.price === undefined ? "Market" : isPrediction ? formatCents(o.price) : formatNumber(o.price, market?.decimals ?? 2)}
-              </td>
-              <td className={cn(td, num)}>{sizeText(o.size)}</td>
-              <td className={td}>{STATUS_LABEL[o.status]}</td>
-              <td className={cn(td, "text-right")}>
-                {/* Jupiter Predict pending orders can't be cancelled */}
-                {o.status !== "pending" && <CancelButton order={o} label={market?.name ?? o.symbol} />}
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  );
-}
-
-function CancelButton({ order, label }: { order: OpenOrder; label: string }) {
-  const [pending, setPending] = useState(false);
-  const cancel = async () => {
-    setPending(true);
-    try {
-      await source.cancelOrder(order.venue, order.symbol, order.venueOrderId);
-      toast.success(`Cancelled order · ${label}`);
-    } catch (e) {
-      toast.error(`Cancel failed: ${toErrorDto(e).message}`);
-    } finally {
-      setPending(false);
-    }
-  };
-  return (
-    <Button size="xs" variant="secondary" disabled={pending} aria-label={`Cancel order ${label}`} onClick={cancel}>
-      {pending ? "Cancelling…" : "Cancel"}
-    </Button>
   );
 }
 

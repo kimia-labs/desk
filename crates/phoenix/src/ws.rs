@@ -136,6 +136,9 @@ pub struct StatsRow {
     pub mark_price: f64,
     pub prev_day_mark_price: f64,
     pub day_volume_usd: f64,
+    /// Base units (dayVolumeBase/dayVolumeUsd ratio says so), not USD.
+    #[serde(default)]
+    pub open_interest: f64,
     /// Hourly, in percent.
     pub current_funding_rate: f64,
     /// 8h, in percent.
@@ -153,11 +156,12 @@ impl StatsRow {
             } else {
                 0.0
             },
-            // ponytail: marketStatsV2 has no 24h high/low; None until a source exists (candles_v2 1d).
+            // Filled from cached 1h candles (`Phoenix::fill_hilo`); stats feed has none.
             high24h: None,
             low24h: None,
             volume24h: self.day_volume_usd,
-            open_interest_usd: None,
+            open_interest_usd: (self.open_interest > 0.0)
+                .then_some(self.open_interest * self.mark_price),
             funding_long: Some(f),
             funding_short: Some(-f),
             updated_at: self.timestamp * 1000,
@@ -309,6 +313,8 @@ async fn session(
     let mut meta_fetch: Option<MetaFetch<'_>> = None;
     let mut need_meta = false;
     let mut last_meta: Option<Instant> = None;
+    // Single-flight 24h high/low refresh, one symbol at a time.
+    let mut hilo_fetch: Option<MetaFetch<'_>> = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -357,6 +363,9 @@ async fn session(
                 if last_account.elapsed() >= ACCOUNT_RECONCILE {
                     dirty.extend(want.owners.iter().copied());
                 }
+                if hilo_fetch.is_none() && let Some(sym) = px.stale_hilo(&want.tickers) {
+                    hilo_fetch = Some(Box::pin(px.refresh_hilo(sym)));
+                }
                 if fetching.is_none() && !dirty.is_empty() && last_account.elapsed() >= ACCOUNT_MIN_GAP {
                     last_account = Instant::now();
                     let owners: Vec<Pubkey> = std::mem::take(&mut dirty).into_iter().filter(|o| want.owners.contains(o)).collect();
@@ -372,6 +381,10 @@ async fn session(
             r = async { meta_fetch.as_mut().expect("guarded").await }, if meta_fetch.is_some() => {
                 meta_fetch = None;
                 if let Err(e) = r { tracing::warn!(%e, "phoenix market meta load failed"); }
+            }
+            r = async { hilo_fetch.as_mut().expect("guarded").await }, if hilo_fetch.is_some() => {
+                hilo_fetch = None;
+                if let Err(e) = r { tracing::debug!(%e, "phoenix 24h high/low load failed"); }
             }
             accounts = async { fetching.as_mut().expect("guarded").await }, if fetching.is_some() => {
                 fetching = None;
@@ -454,7 +467,11 @@ fn handle(
         WsMsg::Stats { stats } => stats
             .iter()
             .filter(|s| want.tickers.contains(&s.symbol))
-            .map(|s| Event::Ticker(s.to_ticker()))
+            .map(|s| {
+                let mut t = s.to_ticker();
+                px.fill_hilo(&s.symbol, &mut t);
+                Event::Ticker(t)
+            })
             .collect(),
         WsMsg::Trader { authority } => {
             if let Ok(pk) = Pubkey::from_base58(&authority) {
@@ -490,7 +507,7 @@ pub fn accept_book(
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -808,5 +825,6 @@ mod tests {
         assert_eq!(t.funding_short, t.funding_long.map(|f| -f));
         assert!((t.change24h - (0.6831 / 0.7036 - 1.0)).abs() < 1e-12);
         assert_eq!(t.updated_at, 1796653048000);
+        assert!((t.open_interest_usd.unwrap() - 68230.7 * 0.6831).abs() < 1e-6);
     }
 }

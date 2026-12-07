@@ -259,6 +259,14 @@ impl ApiCandle {
     }
 }
 
+/// (max high, min low); None if no candles.
+pub fn high_low(c: &[Candle]) -> Option<(f64, f64)> {
+    c.iter().fold(None, |acc, c| {
+        let (h, l) = acc.unwrap_or((c.high, c.low));
+        Some((h.max(c.high), l.min(c.low)))
+    })
+}
+
 pub const TIMEFRAMES: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 
 pub fn check_interval(interval: &str) -> Result<()> {
@@ -573,6 +581,10 @@ mod tests {
         assert_eq!(m.time, 1796644800);
         assert_eq!(m.volume, 3943.06);
         assert!(check_interval("4h").is_ok() && check_interval("2h").is_err());
+        let mut two = [m.clone(), m];
+        (two[1].high, two[1].low) = (63.0, 61.5);
+        assert_eq!(high_low(&two), Some((63.0, 61.4)));
+        assert_eq!(high_low(&[]), None);
     }
 
     #[test]
