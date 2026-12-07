@@ -11,10 +11,12 @@ mod api;
 mod http;
 mod poll;
 mod rpc;
+mod track;
 pub mod tx;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +35,7 @@ pub use api::{PendingOrder, PredictPosition, gamma_id};
 use api::{Built, ParsedEvent, s};
 use http::{Http, Prio, now_ms};
 use rpc::{Rpc, TokenState};
+use track::{Track, Tracks};
 use tx::Tx;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.jup.ag/prediction/v1";
@@ -62,24 +65,19 @@ pub struct Config {
     pub rpc_url: String,
     /// Override the request budget. Default: 0.5 rps keyless (documented 30 rpm), 1 rps keyed (Free).
     pub max_rps: Option<f64>,
+    /// App-data dir where order records are persisted before every send (so `order_status`
+    /// survives restarts). `None` = memory only.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Config {
     pub fn new(rpc_url: impl Into<String>) -> Self {
-        Self { base_url: DEFAULT_BASE_URL.into(), api_key: None, rpc_url: rpc_url.into(), max_rps: None }
+        Self { base_url: DEFAULT_BASE_URL.into(), api_key: None, rpc_url: rpc_url.into(), max_rps: None, state_dir: None }
     }
 
     pub fn rps(&self) -> f64 {
         self.max_rps.unwrap_or(if self.api_key.is_some() { 1.0 } else { 0.5 })
     }
-}
-
-/// Persisted per client order id so `order_status` can reconcile after `Error::Unknown`.
-#[derive(Debug, Clone)]
-struct Track {
-    order_pubkey: String,
-    signature: Option<String>,
-    last_valid_block_height: u64,
 }
 
 /// Limits for the pre-sign simulation guard.
@@ -100,7 +98,7 @@ pub struct JupPredict {
     http: Http,
     rpc: Rpc,
     events: tokio::sync::Mutex<EventCache>,
-    tracks: Mutex<HashMap<String, Track>>,
+    tracks: Tracks,
 }
 
 fn rejected(code: &str, message: impl Into<String>) -> Error {
@@ -155,9 +153,9 @@ impl JupPredict {
         Self {
             http: Http::new(&cfg.base_url, cfg.api_key.clone(), cfg.rps()),
             rpc: Rpc::new(&cfg.rpc_url),
+            tracks: Tracks::open(cfg.state_dir.clone()),
             cfg,
             events: tokio::sync::Mutex::new(None),
-            tracks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -307,10 +305,6 @@ impl JupPredict {
             let mut tx = Tx::from_b64(&built.tx_b64)?;
             tx.verify(&owner)?;
             self.guard(&tx, &owner, &guard).await?;
-            if let (Some(cid), Some(op)) = (client_id, &built.order_pubkey) {
-                let t = Track { order_pubkey: op.clone(), signature: None, last_valid_block_height: built.last_valid_block_height };
-                self.tracks.lock().unwrap().insert(cid.to_string(), t);
-            }
             tx.sign_user(signer, SignPurpose::Trade).await?;
             // Touch ID may have taken longer than the co-signed blockhash lives.
             if self.rpc.block_height().await? + EXPIRY_MARGIN >= built.last_valid_block_height {
@@ -320,11 +314,15 @@ impl JupPredict {
                 }
                 return Err(rejected("blockhash_expired", "transaction expired before it could be sent; try again"));
             }
-            let sig = tx.signature_b58();
-            if let Some(c) = client_id
-                && let Some(t) = self.tracks.lock().unwrap().get_mut(c)
-            {
-                t.signature = Some(sig.clone());
+            // Record THIS attempt's order + signature durably before anything leaves the machine.
+            if let Some(cid) = client_id {
+                let t = Track {
+                    order_pubkey: built.order_pubkey.clone(),
+                    signature: tx.signature_b58(),
+                    last_valid_block_height: built.last_valid_block_height,
+                    created_ms: now_ms(),
+                };
+                self.tracks.record(cid, t)?;
             }
             let sig = self.send(&tx, &built).await?;
             return Ok(Some((built, sig)));
@@ -486,29 +484,42 @@ impl Venue for JupPredict {
     }
 
     async fn order_status(&self, _owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
-        let Some(t) = self.tracks.lock().unwrap().get(client_id).cloned() else {
-            return Ok(None);
+        // A record is written before every send, so no record = we can't prove anything
+        // (another install, wiped data): never claim "absent", the caller must not re-place.
+        let Some(t) = self.tracks.get(client_id) else {
+            return Err(Error::Unknown(format!(
+                "no local record of order {client_id}; check pending orders and history before retrying"
+            )));
         };
-        match self.http.get(Prio::Trade, &format!("/orders/status/{}", t.order_pubkey), &[]).await {
-            Ok(v) => Ok(Some(api::parse_order_status(&v, client_id))),
-            // No history yet: either just landed (keeper lag) or never landed.
-            Err(Error::Rejected { .. }) => {
-                let Some(sig) = &t.signature else { return Ok(None) };
-                let landed = self.rpc.signature_status(sig).await?.is_some();
-                if !landed && self.rpc.block_height().await? > t.last_valid_block_height {
-                    return Ok(None);
-                }
-                Ok(Some(OrderResult {
-                    client_id: client_id.into(),
-                    venue_order_id: Some(t.order_pubkey),
-                    status: OrderStatus::Pending,
-                    filled_size: 0.0,
-                    avg_price: None,
-                    tx_signature: Some(sig.clone()),
-                    message: Some(if landed { "landed; waiting for keeper" } else { "not landed yet" }.into()),
-                }))
+        if let Some(op) = &t.order_pubkey {
+            match self.http.get(Prio::Trade, &format!("/orders/status/{op}"), &[]).await {
+                Ok(v) => return Ok(Some(api::parse_order_status(&v, client_id))),
+                Err(Error::Rejected { .. }) => {} // no history yet: decide by the tx itself
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
+        }
+        let result = |status, message: String| {
+            Ok(Some(OrderResult {
+                client_id: client_id.into(),
+                venue_order_id: t.order_pubkey.clone(),
+                status,
+                filled_size: 0.0,
+                avg_price: None,
+                tx_signature: Some(t.signature.clone()),
+                message: Some(message),
+            }))
+        };
+        match self.rpc.signature_status(&t.signature).await? {
+            Some(Ok(())) => result(OrderStatus::Pending, "landed; waiting for keeper".into()),
+            Some(Err(e)) => result(OrderStatus::Rejected, format!("tx failed on-chain: {e}")),
+            None if self.rpc.block_height().await? > t.last_valid_block_height => {
+                // Expired: it can never land. Re-check once to close the race with a late land.
+                match self.rpc.signature_status(&t.signature).await? {
+                    None => Ok(None),
+                    Some(_) => result(OrderStatus::Pending, "landed late; waiting for keeper".into()),
+                }
+            }
+            None => result(OrderStatus::Pending, "not landed yet".into()),
         }
     }
 }

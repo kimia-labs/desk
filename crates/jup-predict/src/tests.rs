@@ -20,7 +20,21 @@ fn fx(name: &str) -> Value {
 }
 
 fn venue(f: &Fake) -> JupPredict {
-    JupPredict::new(Config { base_url: f.url.clone(), api_key: None, rpc_url: format!("{}/rpc", f.url), max_rps: Some(1000.0) })
+    venue_in(f, None)
+}
+
+fn venue_in(f: &Fake, state_dir: Option<std::path::PathBuf>) -> JupPredict {
+    JupPredict::new(Config {
+        base_url: f.url.clone(),
+        api_key: None,
+        rpc_url: format!("{}/rpc", f.url),
+        max_rps: Some(1000.0),
+        state_dir,
+    })
+}
+
+fn tmp_dir(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("jup-{tag}-{}-{:?}", crate::http::now_ms(), std::thread::current().id()))
 }
 
 #[derive(Clone)]
@@ -188,7 +202,7 @@ async fn buy_signs_only_user_slot_and_executes() {
     // reconcile by client id
     let st = v.order_status(&signer.pubkey(), "c1").await.unwrap().unwrap();
     assert_eq!(st.status, OrderStatus::PartiallyFilled);
-    assert!(v.order_status(&signer.pubkey(), "nope").await.unwrap().is_none());
+    assert!(matches!(v.order_status(&signer.pubkey(), "nope").await, Err(Error::Unknown(_))));
 }
 
 #[tokio::test]
@@ -237,6 +251,7 @@ async fn keyed_urls_never_leak_into_errors() {
         api_key: None,
         rpc_url: format!("http://127.0.0.1:{port}/?api-key=SECRETKEY"),
         max_rps: Some(1000.0),
+        state_dir: None,
     });
     let signer = FakeSigner::new(1);
     let errs = [
@@ -466,4 +481,109 @@ async fn run_returns_when_subs_dropped() {
     let (tx, _rx) = mpsc::channel(4);
     drop(stx);
     tokio::time::timeout(Duration::from_secs(2), v.run(srx, tx)).await.unwrap().unwrap();
+}
+
+// ---- order tracking / reconciliation (double-buy protection) ----
+
+#[tokio::test]
+async fn order_record_survives_restart() {
+    let signer = FakeSigner::new(1);
+    let f = serve(handler(Sc::new(signer.pubkey()))).await;
+    let dir = tmp_dir("restart");
+    venue_in(&f, Some(dir.clone())).place_order(&buy("10"), &signer).await.unwrap();
+    // fresh instance = app restart
+    let st = venue_in(&f, Some(dir.clone())).order_status(&signer.pubkey(), "c1").await.unwrap().unwrap();
+    assert_eq!(st.status, OrderStatus::PartiallyFilled);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unknown_client_id_is_never_reported_absent() {
+    let f = serve(handler(Sc::new(Pubkey([0; 32])))).await;
+    let e = venue(&f).order_status(&Pubkey([0; 32]), "never-recorded").await.unwrap_err();
+    assert!(matches!(e, Error::Unknown(_)), "{e:?}");
+}
+
+#[tokio::test]
+async fn persist_failure_blocks_send() {
+    let signer = FakeSigner::new(1);
+    let f = serve(handler(Sc::new(signer.pubkey()))).await;
+    let file = tmp_dir("notadir");
+    std::fs::write(&file, b"x").unwrap();
+    let e = venue_in(&f, Some(file.clone())).place_order(&buy("10"), &signer).await.unwrap_err();
+    assert!(matches!(e, Error::Other(_)), "{e:?}");
+    assert!(f.calls("/execute").is_empty());
+    std::fs::remove_file(file).unwrap();
+}
+
+#[tokio::test]
+async fn rebuild_tracks_second_attempt_only() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let signer = FakeSigner::new(1);
+    let inner = handler(Sc::new(signer.pubkey()));
+    let (builds, heights) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let f = serve(move |m: &str, p: &str, b: &Value| {
+        if p == "/orders" && m == "POST" {
+            let n = builds.fetch_add(1, SeqCst) + 1;
+            let (_, mut v) = inner(m, p, b);
+            v["order"]["orderPubkey"] = json!(format!("OrderPk{n}"));
+            return (200, v);
+        }
+        if p == "/rpc" && b["method"] == "getBlockHeight" {
+            let h = if heights.fetch_add(1, SeqCst) == 0 { 995 } else { 100 }; // 1st attempt expired
+            return (200, json!({"jsonrpc": "2.0", "id": 1, "result": h}));
+        }
+        inner(m, p, b)
+    })
+    .await;
+    let v = venue(&f);
+    let r = v.place_order(&buy("10"), &signer).await.unwrap();
+    assert_eq!(f.calls("/orders").len(), 2);
+    assert_eq!(r.venue_order_id.as_deref(), Some("OrderPk2"));
+    let t = v.tracks.get("c1").unwrap();
+    assert_eq!(t.order_pubkey.as_deref(), Some("OrderPk2"));
+    assert_eq!(Some(t.signature), r.tx_signature, "record pairs attempt-2 pubkey with attempt-2 signature");
+    v.order_status(&signer.pubkey(), "c1").await.unwrap();
+    let paths: Vec<String> = f.log.lock().unwrap().iter().map(|c| c.1.clone()).filter(|p| p.starts_with("/orders/status/")).collect();
+    assert_eq!(paths, vec!["/orders/status/OrderPk2"]);
+}
+
+#[tokio::test]
+async fn missing_order_pubkey_reconciles_by_signature() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let signer = FakeSigner::new(1);
+    let inner = handler(Sc::new(signer.pubkey()));
+    let landed = std::sync::Arc::new(AtomicBool::new(true));
+    let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(100));
+    let (l2, h2) = (landed.clone(), height.clone());
+    let f = serve(move |m: &str, p: &str, b: &Value| {
+        let rpc = |r: Value| (200, json!({"jsonrpc": "2.0", "id": 1, "result": r}));
+        match (m, p) {
+            ("POST", "/orders") => {
+                let (_, mut v) = inner(m, p, b);
+                v.as_object_mut().unwrap().remove("order");
+                (200, v)
+            }
+            (_, "/rpc") if b["method"] == "getSignatureStatuses" => rpc(if l2.load(SeqCst) {
+                json!({"value": [{"confirmationStatus": "confirmed", "err": null}]})
+            } else {
+                json!({"value": [null]})
+            }),
+            (_, "/rpc") if b["method"] == "getBlockHeight" => rpc(json!(h2.load(SeqCst))),
+            _ => inner(m, p, b),
+        }
+    })
+    .await;
+    let v = venue(&f);
+    let r = v.place_order(&buy("10"), &signer).await.unwrap();
+    assert_eq!(r.venue_order_id, None);
+    let st = v.order_status(&signer.pubkey(), "c1").await.unwrap().unwrap();
+    assert_eq!(st.status, OrderStatus::Pending);
+    assert_eq!(st.tx_signature, r.tx_signature);
+    // not landed, blockhash still valid → still Pending (could land)
+    landed.store(false, SeqCst);
+    assert_eq!(v.order_status(&signer.pubkey(), "c1").await.unwrap().unwrap().status, OrderStatus::Pending);
+    // not landed and expired → proven absent
+    height.store(2000, SeqCst);
+    assert_eq!(v.order_status(&signer.pubkey(), "c1").await.unwrap(), None);
 }
