@@ -190,6 +190,7 @@ impl ApiMarket {
             min_size: u.lot().to_f64(),
             max_leverage: self.leverage_tiers.first().map(|t| t.max_leverage as u32),
             event_id: None,
+            isolated_only: self.isolated_only,
         }
     }
 }
@@ -556,6 +557,10 @@ mod tests {
         assert_eq!(mm.lot, Some(0.01));
         assert_eq!(mm.decimals, 2);
         assert_eq!(mm.max_leverage, Some(25));
+        let iso: ApiMarket =
+            serde_json::from_str(&j.replace(r#""isolatedOnly":false"#, r#""isolatedOnly":true"#))
+                .unwrap();
+        assert!(!mm.isolated_only && iso.to_model().isolated_only);
     }
 
     #[test]

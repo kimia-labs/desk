@@ -92,6 +92,7 @@ fn parse_event(e: &Value, now_ms: i64) -> Option<ParsedEvent> {
             min_size: None,
             max_leverage: None,
             event_id: Some(id.clone()),
+            isolated_only: false,
         });
         tickers.extend(parse_ticker(m, now_ms));
         outcomes.push(PredictionOutcome { market_id, label });

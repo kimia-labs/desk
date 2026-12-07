@@ -100,6 +100,7 @@ impl MarketMeta {
             min_size: self.lot.to_f64(),
             max_leverage: Some(self.max_leverage),
             event_id: None,
+            isolated_only: false,
         }
     }
 }

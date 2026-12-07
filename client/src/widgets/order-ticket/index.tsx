@@ -159,6 +159,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   function blockReason(): string | null {
     if (wallet.kind === "none") return "Connect a wallet to trade";
     if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
+    if (market.isolatedOnly) return "Isolated-margin market, not supported yet";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
     // ticket only buys predictions; perps may still reduce
     if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return isPrediction ? "Buying not available in your region" : "Not available in your region";
