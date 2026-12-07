@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderStatus,
-    Pubkey, Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
+    Book, Candle, Decimal, Error, Event, Fill, Market, OrderKind, OrderRequest, OrderResult,
+    OrderStatus, Pubkey, Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount,
+    VenueId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
@@ -402,6 +403,11 @@ impl Venue for Pacifica {
 
     async fn account(&self, owner: &Pubkey) -> Result<VenueAccount> {
         Ok(self.account_state(owner).await?.snapshot())
+    }
+
+    async fn fills(&self, owner: &Pubkey) -> Result<Vec<Fill>> {
+        let q = [("account", owner.to_string()), ("limit", "100".to_string())];
+        parse::fills(&self.rest.get("/trades/history", &q).await?)
     }
 
     async fn run(

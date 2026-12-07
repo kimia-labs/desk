@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use desk_model::{
-    Book, CalendarEvent, Candle, Decimal, Desk, Market, NewsItem, OrderRequest, OrderResult,
+    Book, CalendarEvent, Candle, Decimal, Desk, Fill, Market, NewsItem, OrderRequest, OrderResult,
     PredictionEvent, Ticker, VenueAccount, VenueId,
 };
 use desk_news::News;
@@ -85,6 +85,11 @@ pub async fn calendar(
 #[tauri::command]
 pub async fn account(app: S<'_>, venue: VenueId) -> R<VenueAccount> {
     Ok(app.account(venue).await?)
+}
+
+#[tauri::command]
+pub async fn fills(app: S<'_>, venue: VenueId) -> R<Vec<Fill>> {
+    Ok(app.fills(venue).await?)
 }
 
 #[tauri::command]
