@@ -1,0 +1,29 @@
+import type { JSX } from "react";
+import type { Market, MarketRef } from "@/model";
+import type { WidgetType } from "@/store/boards";
+
+export type WidgetGroup = "Market data" | "Prediction" | "Account" | "Trading" | "News";
+
+/** UI.md §3 contract, plus registry metadata (group, market support). */
+export type WidgetModule<C> = {
+  type: WidgetType;
+  title: string;
+  defaultConfig: C;
+  defaultSize: { w: number; h: number };
+  minSize: { w: number; h: number };
+  Settings: (p: { config: C; onChange: (c: C) => void }) => JSX.Element;
+  /** market resolved from link group or config; undefined for market-less widgets */
+  View: (p: { id: string; config: C; market: MarketRef }) => JSX.Element;
+
+  group: WidgetGroup;
+  /** widget follows a market: header shows market picker + link dot drives it */
+  usesMarket: boolean;
+  /** allow venue "merged" in the picker (Orderbook only) */
+  allowsMerged?: boolean;
+  /** true = supported; string = reason shown greyed in the market picker */
+  supports?: (market: Market) => true | string;
+};
+
+// Widget config is stored untyped on the board; each module owns its shape.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type AnyWidgetModule = WidgetModule<any>;

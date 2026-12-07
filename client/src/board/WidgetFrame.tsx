@@ -1,0 +1,157 @@
+import { IconChevronDown, IconCopy, IconSettings, IconX } from "@tabler/icons-react";
+import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Separator } from "@/components/ui/separator";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { VenueLogo } from "@/components/market";
+import { cn } from "@/lib/utils";
+import { formatTimeAgo } from "@/lib/format";
+import { useNow } from "@/lib/useNow";
+import type { MarketRef, Venue } from "@/model";
+import { MarketPicker } from "@/board/MarketPicker";
+import { WidgetEmpty, useStaleSince } from "@/board/WidgetStates";
+import { LINK_COLORS, useBoards, useWidgetMarket, type LinkColor, type WidgetInstance } from "@/store/boards";
+import { marketLabel, resolveMarkets } from "@/store/market";
+import type { AnyWidgetModule } from "@/widgets/types";
+
+const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+
+export const LINK_DOT: Record<LinkColor, string> = {
+  none: "border border-neutral-500 bg-transparent",
+  red: "bg-link-red",
+  blue: "bg-link-blue",
+  green: "bg-link-green",
+  yellow: "bg-link-yellow",
+};
+
+const LINK_NAME: Record<LinkColor, string> = { none: "No link", red: "Red", blue: "Blue", green: "Green", yellow: "Yellow" };
+
+export function LinkDot({ link, className }: { link: LinkColor; className?: string }) {
+  return <span aria-hidden className={cn("inline-block h-2.5 w-2.5 shrink-0 rounded-full", LINK_DOT[link], className)} />;
+}
+
+type Props = { widget: WidgetInstance; module: AnyWidgetModule };
+
+export function WidgetFrame({ widget, module }: Props) {
+  const editMode = useBoards((s) => s.editMode);
+  const { updateWidget, removeWidget, setLinkMarket, focusWidget } = useBoards.getState();
+  const market = useWidgetMarket(widget);
+  const now = useNow();
+
+  const venues = module.usesMarket && market ? resolveMarkets(market).map((m) => m.venue) : ALL_VENUES;
+  const staleSince = useStaleSince(venues, now);
+
+  const selectMarket = (ref: MarketRef) => {
+    if (widget.link === "none") updateWidget(widget.id, { config: { ...widget.config, market: ref } });
+    else setLinkMarket(widget.link, ref);
+  };
+
+  return (
+    <div
+      onMouseDownCapture={() => focusWidget(widget.id)}
+      className={cn(
+        "flex h-full flex-col overflow-hidden rounded-panel bg-panel",
+        editMode && "outline-1 outline-neutral-500 outline-dashed",
+      )}
+    >
+      <header
+        className={cn(
+          "widget-drag-handle flex h-9 shrink-0 items-center gap-2 border-b border-line px-3",
+          editMode && "cursor-grab active:cursor-grabbing",
+        )}
+      >
+        <LinkMenu link={widget.link} onChange={(link) => updateWidget(widget.id, { link })} />
+
+        {module.usesMarket && (
+          <MarketPicker value={market} onSelect={selectMarket} supports={module.supports} allowsMerged={module.allowsMerged}>
+            <button
+              type="button"
+              className="flex min-w-0 items-center gap-1.5 rounded-md px-1 py-0.5 text-[12px] font-medium hover:bg-panel-2"
+            >
+              {market && market.venue !== "merged" && <VenueLogo venue={market.venue} size={13} />}
+              <span className="truncate">{market ? marketLabel(market) : "Pick market"}</span>
+              <IconChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
+            </button>
+          </MarketPicker>
+        )}
+
+        <span className="truncate text-[12px] text-muted-foreground">{module.title}</span>
+
+        {staleSince !== null && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span role="status" aria-label="Stale data" className="h-2 w-2 shrink-0 rounded-full bg-warn" />
+            </TooltipTrigger>
+            <TooltipContent>Last update {formatTimeAgo(staleSince, now)} ago</TooltipContent>
+          </Tooltip>
+        )}
+
+        <div className="ml-auto flex items-center gap-0.5">
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button variant="ghost" size="icon-xs" aria-label={`${module.title} settings`}>
+                <IconSettings aria-hidden />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="flex w-64 flex-col gap-3">
+              <module.Settings config={widget.config} onChange={(config) => updateWidget(widget.id, { config })} />
+              <Separator />
+              <div className="flex items-center justify-between text-[12px]">
+                <span className="text-muted-foreground">Link group</span>
+                <LinkMenu link={widget.link} onChange={(link) => updateWidget(widget.id, { link })} withLabel />
+              </div>
+              <Button variant="secondary" size="sm" onClick={() => useBoards.getState().duplicateWidget(widget.id)}>
+                <IconCopy aria-hidden /> Duplicate
+              </Button>
+            </PopoverContent>
+          </Popover>
+          {editMode && (
+            <Button variant="ghost" size="icon-xs" aria-label={`Remove ${module.title}`} onClick={() => removeWidget(widget.id)}>
+              <IconX aria-hidden />
+            </Button>
+          )}
+        </div>
+      </header>
+
+      <div className="min-h-0 flex-1">
+        {module.usesMarket && !market ? (
+          <WidgetEmpty message="No market selected." />
+        ) : (
+          <module.View id={widget.id} config={widget.config} market={market as MarketRef} />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function LinkMenu({ link, onChange, withLabel }: { link: LinkColor; onChange: (l: LinkColor) => void; withLabel?: boolean }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={`Link group: ${LINK_NAME[link]}`}
+          className="flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1 text-[12px] hover:bg-panel-2"
+        >
+          <LinkDot link={link} />
+          {withLabel && LINK_NAME[link]}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start">
+        <DropdownMenuLabel>Link group</DropdownMenuLabel>
+        {LINK_COLORS.map((color) => (
+          <DropdownMenuItem key={color} onSelect={() => onChange(color)}>
+            <LinkDot link={color} /> {LINK_NAME[color]}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
