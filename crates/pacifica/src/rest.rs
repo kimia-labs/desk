@@ -86,7 +86,13 @@ impl Rest {
     }
 
     /// `Date` is whole seconds, so skew under ~1.5s is noise and ignored.
+    /// CDN-cached responses (`/info` is max-age=300) carry a frozen `Date`: skip any with
+    /// an `age` header or `x-cache: Hit…`, or the offset would go minutes stale.
     fn observe_date(&self, h: &HeaderMap) {
+        let hit = h.get("x-cache").and_then(|v| v.to_str().ok()).is_some_and(|v| v.to_ascii_lowercase().starts_with("hit"));
+        if hit || h.contains_key("age") {
+            return;
+        }
         let Some(date) = h.get("date").and_then(|v| v.to_str().ok()) else { return };
         let Ok(t) = httpdate::parse_http_date(date) else { return };
         let Ok(d) = t.duration_since(UNIX_EPOCH) else { return };
@@ -289,6 +295,24 @@ mod tests {
         h.insert("date", httpdate::fmt_http_date(SystemTime::now()).parse().unwrap());
         r.observe_date(&h);
         assert_eq!(r.clock_offset_ms.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cached_date_is_ignored() {
+        let r = Rest::new("http://x", None);
+        let stale = SystemTime::now() - Duration::from_secs(168);
+        let mut h = HeaderMap::new();
+        h.insert("date", httpdate::fmt_http_date(stale).parse().unwrap());
+        h.insert("age", "168".parse().unwrap());
+        r.observe_date(&h);
+        assert_eq!(r.clock_offset_ms.load(Ordering::Relaxed), 0);
+        h.remove("age");
+        h.insert("x-cache", "Hit from cloudfront".parse().unwrap());
+        r.observe_date(&h);
+        assert_eq!(r.clock_offset_ms.load(Ordering::Relaxed), 0);
+        h.insert("x-cache", "Miss from cloudfront".parse().unwrap());
+        r.observe_date(&h);
+        assert!(r.clock_offset_ms.load(Ordering::Relaxed) < -150_000);
     }
 
     #[tokio::test(start_paused = true)]
