@@ -87,7 +87,7 @@ function PredictionStats({ market, ticker }: { market: Market; ticker: Ticker })
   return (
     <>
       <Stat label="Volume">
-        <span className="font-mono">{formatCompactUsd(ticker.volume24h)}</span>
+        <span className="font-mono">{ticker.volume24h === undefined ? "—" : formatCompactUsd(ticker.volume24h)}</span>
       </Stat>
       {event && (
         <>

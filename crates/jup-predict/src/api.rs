@@ -117,7 +117,7 @@ fn parse_event(e: &Value, now_ms: i64) -> Option<ParsedEvent> {
 }
 
 /// Market (from `/markets/{id}` or nested in an event) → Ticker. `last` = Yes mid (0–1).
-/// 24h change/high/low/volume are not provided per market: zeros / `last`.
+/// 24h change not provided per market: 0; high/low/volume: None.
 /// (`pricing.volume` is lifetime volume, probed in USD not µUSD, so not used as 24h.)
 pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
     let id = s(&m["marketId"])?;
@@ -133,7 +133,7 @@ pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
         change24h: 0.0,
         high24h: None,
         low24h: None,
-        volume24h: 0.0,
+        volume24h: None,
         open_interest_usd: None,
         funding_long: None,
         funding_short: None,

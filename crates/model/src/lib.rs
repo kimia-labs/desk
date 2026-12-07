@@ -7,12 +7,14 @@
 //! - Venue crates depend on this crate only. They never see a secret key: they ask a `Signer`.
 
 mod error;
+mod hilo;
 mod order;
 mod signer;
 mod types;
 mod venue;
 
 pub use error::{Error, Result};
+pub use hilo::{HILO_EVERY, HiLoCache, high_low};
 pub use order::{OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Size, TimeInForce};
 pub use rust_decimal::Decimal;
 pub use signer::{Pubkey, SignPurpose, Signature, Signer};

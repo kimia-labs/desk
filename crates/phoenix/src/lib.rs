@@ -85,14 +85,9 @@ pub struct Phoenix {
     pub auth: auth::Auth,
     meta: Mutex<Option<Arc<Meta>>>,
     journal: journal::Journal,
-    /// symbol -> (24h (high, low), fetched at); stats feed has no high/low.
-    hilo: std::sync::Mutex<HashMap<String, HiLo>>,
+    /// Stats feed has no 24h high/low; filled from 1h candles.
+    pub(crate) hilo: desk_model::HiLoCache,
 }
-
-type HiLo = (Option<(f64, f64)>, std::time::Instant);
-
-/// How often the WS loop re-reads 24h high/low per wanted ticker.
-const HILO_EVERY: Duration = Duration::from_secs(300);
 
 /// Unsigned register tx: payer = authority, plus Phoenix's onboarder signature slot (left empty).
 pub struct RegisterTx {
@@ -166,37 +161,12 @@ impl Phoenix {
             .map(ApiMarket::units)
     }
 
-    /// A wanted symbol whose 24h high/low is missing or older than `HILO_EVERY`.
-    pub(crate) fn stale_hilo<'a>(
-        &self,
-        symbols: impl IntoIterator<Item = &'a String>,
-    ) -> Option<String> {
-        let c = self.hilo.lock().unwrap_or_else(|e| e.into_inner());
-        symbols
-            .into_iter()
-            .find(|s| c.get(*s).is_none_or(|(_, t)| t.elapsed() >= HILO_EVERY))
-            .cloned()
-    }
-
-    /// 24h high/low from 1h candles. Failures are cached too so a bad symbol isn't hammered.
+    /// 24h high/low from 1h candles into `hilo`.
     pub(crate) async fn refresh_hilo(&self, symbol: String) -> Result<()> {
         let now = ws::now_ms() / 1000;
         let r = self.candles(&symbol, "1h", now - 86_400, now).await;
-        let hl = r.as_ref().ok().and_then(|c| rest::high_low(c));
-        self.hilo
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(symbol, (hl, std::time::Instant::now()));
+        self.hilo.put(symbol, r.as_deref().ok());
         r.map(drop)
-    }
-
-    /// Cached 24h high/low onto a stats ticker, widened by the live price.
-    pub(crate) fn fill_hilo(&self, symbol: &str, t: &mut Ticker) {
-        let c = self.hilo.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((Some((h, l)), _)) = c.get(symbol) {
-            t.high24h = Some(h.max(t.last));
-            t.low24h = Some(l.min(t.last));
-        }
     }
 
     /// Loads market metadata into the cache.
@@ -739,15 +709,21 @@ mod tests {
     async fn hilo_cache_fills_and_goes_stale() {
         let p = offline();
         let want = ["SOL".to_string()];
-        assert_eq!(p.stale_hilo(&want).as_deref(), Some("SOL"));
+        assert_eq!(p.hilo.stale(&want).as_deref(), Some("SOL"));
         // Failed fetch is cached: no hammering until HILO_EVERY.
         assert!(p.refresh_hilo("SOL".into()).await.is_err());
-        assert_eq!(p.stale_hilo(&want), None);
-        let now = std::time::Instant::now();
-        p.hilo
-            .lock()
-            .unwrap()
-            .insert("SOL".into(), (Some((70.0, 60.0)), now));
+        assert_eq!(p.hilo.stale(&want), None);
+        p.hilo.put(
+            "SOL".into(),
+            Some(&[Candle {
+                time: 0,
+                open: 65.0,
+                high: 70.0,
+                low: 60.0,
+                close: 65.0,
+                volume: 0.0,
+            }]),
+        );
         let mut t = ws::StatsRow {
             symbol: "SOL".into(),
             timestamp: 1,
@@ -759,7 +735,7 @@ mod tests {
             eight_hour_funding_rate: 0.0,
         }
         .to_ticker();
-        p.fill_hilo("SOL", &mut t);
+        p.hilo.fill("SOL", &mut t);
         assert_eq!(
             (t.high24h, t.low24h, t.open_interest_usd),
             (Some(75.0), Some(60.0), None)

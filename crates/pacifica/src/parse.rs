@@ -122,7 +122,7 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
         },
         high24h: None,
         low24h: None,
-        volume24h: num(r, "volume_24h").unwrap_or(0.0),
+        volume24h: num(r, "volume_24h"),
         open_interest_usd: open_interest_usd(r),
         funding_long: funding,
         funding_short: funding.map(|f| -f),

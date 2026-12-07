@@ -99,9 +99,13 @@ last: number,
  */
 change24h: number, 
 /**
- * None when the venue doesn't provide it (Pacifica, Phoenix stats feed).
+ * None until known. Pacifica/Phoenix: from cached 1h candles; Jupiter: never.
  */
-high24h?: number, low24h?: number, volume24h: number, 
+high24h?: number, low24h?: number, 
+/**
+ * None when the venue doesn't provide it (Jupiter Predict).
+ */
+volume24h?: number, 
 /**
  * Perps only.
  */

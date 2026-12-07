@@ -23,6 +23,7 @@ const STALE_AFTER: Duration = Duration::from_secs(5);
 const DEAD_AFTER: Duration = Duration::from_secs(40);
 /// Hard server cap is 24h; recycle before it.
 const MAX_LIFETIME: Duration = Duration::from_secs(23 * 3600);
+type HiLoFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_CAP_MS: u64 = 30_000;
 
@@ -302,6 +303,8 @@ async fn session(
     let mut ping = interval(PING_EVERY);
     let mut check = interval(Duration::from_secs(1));
     let mut changed = true; // apply the current set on connect
+    // Single-flight 24h high/low refresh, one symbol at a time.
+    let mut hilo_fetch: Option<HiLoFetch<'_>> = None;
 
     loop {
         if changed {
@@ -349,7 +352,8 @@ async fn session(
                         stale = false;
                         if status(tx, VenueStatus::Ok).await.is_err() { return Exit::Done; }
                     }
-                    for e in st.handle(t.as_str()) {
+                    for mut e in st.handle(t.as_str()) {
+                        if let Event::Ticker(t) = &mut e { p.fill_hilo(t); }
                         if tx.send(e).await.is_err() { return Exit::Done; }
                     }
                 }
@@ -370,6 +374,13 @@ async fn session(
                     stale = true;
                     if status(tx, VenueStatus::Stale).await.is_err() { return Exit::Done; }
                 }
+                if hilo_fetch.is_none() && let Some(sym) = p.hilo.stale(&st.tickers) {
+                    hilo_fetch = Some(Box::pin(p.refresh_hilo(sym)));
+                }
+            }
+            r = async { hilo_fetch.as_mut().expect("guarded").await }, if hilo_fetch.is_some() => {
+                hilo_fetch = None;
+                if let Err(e) = r { tracing::debug!(%e, "pacifica 24h high/low load failed"); }
             }
             r = subs.changed() => {
                 if r.is_err() {
