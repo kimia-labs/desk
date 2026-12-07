@@ -3,12 +3,14 @@
 
 mod canonical;
 mod funds;
+mod intents;
 mod order;
 mod parse;
 mod rest;
 mod ws;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -52,6 +54,9 @@ pub struct Config {
     pub deposit: Option<DepositConfig>,
     /// Solana RPC (Helius) for on-chain checks. Never hardcode; comes from app config.
     pub rpc_url: Option<String>,
+    /// Where per-order send records live (`pacifica-intents.json`). Without it they're in-memory
+    /// only, and after a restart `order_status` can only answer `Unknown` for earlier orders.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -63,6 +68,7 @@ impl Default for Config {
             builder_code: None,
             deposit: None,
             rpc_url: None,
+            state_dir: None,
         }
     }
 }
@@ -73,12 +79,14 @@ pub struct Pacifica {
     markets: tokio::sync::RwLock<(HashMap<String, MarketMeta>, Option<Instant>)>,
     /// Main wallet the agent key trades for. None → the signer is the main wallet.
     main_account: RwLock<Option<Pubkey>>,
+    intents: intents::Intents,
 }
 
 impl Pacifica {
     pub fn new(cfg: Config) -> Self {
         Self {
             rest: Rest::new(&cfg.rest_url, cfg.api_key.as_deref()),
+            intents: intents::Intents::load(cfg.state_dir.clone()),
             cfg,
             markets: Default::default(),
             main_account: RwLock::new(None),
@@ -148,7 +156,12 @@ impl Pacifica {
         prio: Prio,
     ) -> Result<Value> {
         self.rest.acquire(req.path, prio).await?;
-        let (body, _ts) = canonical::signed_body_fresh(&req, account, signer, purpose, EXPIRY_MS, || self.rest.now_ms()).await?;
+        let (body, ts) = canonical::signed_body_fresh(&req, account, signer, purpose, EXPIRY_MS, || self.rest.now_ms()).await?;
+        if req.op.starts_with("create")
+            && let Some(cid) = req.data.get("client_order_id").and_then(Value::as_str)
+        {
+            self.intents.record(cid, ts + EXPIRY_MS, self.rest.now_ms())?;
+        }
         self.rest.post(req.path, &body).await
     }
 
@@ -226,6 +239,11 @@ impl Pacifica {
     }
 }
 
+/// Venue code 36 DUPLICATE_CLIENT_ORDER_ID: the id was already used, i.e. an earlier send landed.
+fn is_duplicate_cloid(e: &Error) -> bool {
+    matches!(e, Error::Rejected { code, message } if code == "36" || code.contains("duplicate") || message.to_lowercase().contains("duplicate"))
+}
+
 /// A failed leverage change means the order was never sent; never let it look like an order `Unknown`.
 fn leverage_error(e: Error, cur: u32, want: u32) -> Error {
     let what = format!("leverage {cur}x → {want}x");
@@ -286,10 +304,18 @@ impl Venue for Pacifica {
         ws::run(self, subs, tx).await
     }
 
+    /// Retries after `Unknown` must reuse the same `client_id`: the venue refuses a duplicate
+    /// (code 36), which is answered here with the existing order's status.
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
         let owner = self.account_for(signer);
         let order_id = match self.send_order(req, signer).await {
             Ok(d) => d.get("order_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())),
+            Err(e) if is_duplicate_cloid(&e) => {
+                return match self.lookup(&owner, &req.client_id).await {
+                    Ok(Some(r)) => Ok(r),
+                    _ => Err(Error::Unknown(format!("client id already used, order not visible yet: {e}"))),
+                };
+            }
             Err(Error::Unknown(why)) => {
                 // Maybe delivered. Look the cloid up; never resubmit.
                 for wait in [500, 1500, 3000] {
@@ -335,8 +361,10 @@ impl Venue for Pacifica {
         Ok(())
     }
 
+    /// `Ok(None)` only after this client id's signature expired (+ history lag) with no trace.
     async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
-        self.lookup(owner, client_id).await
+        let found = self.lookup(owner, client_id).await.map_err(|e| Error::Unknown(format!("cannot check venue: {e}")))?;
+        intents::verdict(found, self.intents.deadline(client_id), self.rest.now_ms())
     }
 }
 
@@ -350,6 +378,31 @@ mod tests {
         assert!(matches!(&e, Error::Other(m) if m.contains("order not sent")));
         let e = leverage_error(Error::Rejected { code: "422".into(), message: "cannot lower".into() }, 20, 5);
         assert!(matches!(&e, Error::Rejected { message, .. } if message.contains("20x → 5x") && message.contains("order not sent")));
+    }
+
+    #[test]
+    fn detects_duplicate_client_id() {
+        assert!(is_duplicate_cloid(&Error::Rejected { code: "36".into(), message: "x".into() }));
+        assert!(is_duplicate_cloid(&Error::Rejected { code: "422".into(), message: "Duplicate client order id".into() }));
+        assert!(!is_duplicate_cloid(&Error::Rejected { code: "7".into(), message: "amount too low".into() }));
+        assert!(!is_duplicate_cloid(&Error::Unknown("duplicate".into())));
+    }
+
+    /// The send record is written before the POST, so even a request that never answers is covered.
+    #[tokio::test]
+    async fn records_intent_before_send() {
+        use canonical::tests::FakeSigner;
+        let p = Pacifica::new(Config { rest_url: "http://127.0.0.1:9".into(), ..Config::default() });
+        let cid = "12345678-1234-1234-1234-123456789abc";
+        let mut d = Map::new();
+        d.insert("client_order_id".into(), cid.into());
+        let op = Built { path: "/orders/create", op: "create_order", data: d };
+        let main = FakeSigner::main();
+        assert!(p.signed_post(op, main.pubkey(), &main, SignPurpose::Trade, Prio::Write).await.is_err());
+        let dl = p.intents.deadline(cid).expect("recorded");
+        assert!((dl - p.rest.now_ms() - EXPIRY_MS).abs() < 5_000);
+        // Still inside the window: never "not found".
+        assert!(matches!(intents::verdict(None, Some(dl), p.rest.now_ms()), Err(Error::Unknown(_))));
     }
 }
 
@@ -400,8 +453,9 @@ mod live {
         assert!(a.positions.iter().all(|p| p.size > 0.0 && p.mark > 0.0));
         let none = v.account(&Pubkey::from_base58("11111111111111111111111111111111").unwrap()).await;
         assert!(matches!(none, Err(Error::NotOnboarded)), "{none:?}");
-        let missing = v.order_status(&Pubkey::from_base58(PUBLIC).unwrap(), "00000000-0000-0000-0000-000000000000").await.unwrap();
-        assert!(missing.is_none());
+        // Never sent by us → no send record → can't prove dead → Unknown, never Ok(None).
+        let missing = v.order_status(&Pubkey::from_base58(PUBLIC).unwrap(), "00000000-0000-0000-0000-000000000000").await;
+        assert!(matches!(missing, Err(Error::Unknown(_))), "{missing:?}");
     }
 
     #[tokio::test]
