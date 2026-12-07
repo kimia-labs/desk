@@ -104,7 +104,7 @@ impl MarketMeta {
 }
 
 /// `/info/prices` or WS `prices` row → Ticker. Funding is per-hour; positive = longs pay.
-/// Pacifica has no 24h high/low; they are 0.
+/// Pacifica has no 24h high/low; they are None.
 pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
     let symbol = str_of(r, "symbol")?;
     let mark = num(r, "mark")?;
@@ -114,9 +114,10 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
         market_id: Market::make_id(V, symbol),
         last: mark,
         change24h: if yesterday > 0.0 { mark / yesterday - 1.0 } else { 0.0 },
-        high24h: 0.0,
-        low24h: 0.0,
+        high24h: None,
+        low24h: None,
         volume24h: num(r, "volume_24h").unwrap_or(0.0),
+        open_interest_usd: open_interest_usd(r),
         funding_long: funding,
         funding_short: funding.map(|f| -f),
         updated_at: r.get("timestamp").and_then(Value::as_i64).unwrap_or(0),
@@ -305,6 +306,7 @@ impl AccountState {
                     // Venue reports nonsense (negative) when liquidation is unreachable.
                     liq_px: p.liq.filter(|l| *l > 0.0),
                     equity_usd: margin + u_pnl,
+                    claimable: None,
                 }
             })
             .collect();
@@ -314,6 +316,8 @@ impl AccountState {
             equity_usd: self.info.equity,
             u_pnl: positions.iter().map(|p| p.u_pnl).sum(),
             positions,
+            // ponytail: open orders not mapped yet; Open orders widget is post-v1.
+            open_orders: vec![],
             collateral_usd: Some(self.info.balance),
             available_usd: Some(self.info.available),
             margin_used_usd: Some(self.info.margin_used),

@@ -54,6 +54,33 @@ pub struct Position {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub liq_px: Option<f64>,
     pub equity_usd: f64,
+    /// Predictions: resolved in the holder's favour and not yet claimed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimable: Option<bool>,
+}
+
+/// A resting (perps) or pending (Jupiter Predict) order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenOrder {
+    pub venue: VenueId,
+    pub symbol: String,
+    pub side: crate::OrderSide,
+    /// Predictions only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Side>,
+    /// None for market/pending orders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<f64>,
+    /// Remaining size (base units / shares).
+    pub size: f64,
+    pub status: crate::OrderStatus,
+    pub venue_order_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Unix ms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +91,8 @@ pub struct VenueAccount {
     pub equity_usd: f64,
     pub u_pnl: f64,
     pub positions: Vec<Position>,
+    #[serde(default)]
+    pub open_orders: Vec<OpenOrder>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collateral_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,9 +158,15 @@ pub struct Ticker {
     pub last: f64,
     /// Fraction: 0.0076 = +0.76%.
     pub change24h: f64,
-    pub high24h: f64,
-    pub low24h: f64,
+    /// None when the venue doesn't provide it (Pacifica, Phoenix stats feed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high24h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low24h: Option<f64>,
     pub volume24h: f64,
+    /// Perps only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_interest_usd: Option<f64>,
     /// Hourly funding as a fraction, perps only. Positive = longs pay shorts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding_long: Option<f64>,
@@ -216,7 +251,9 @@ mod tests {
                 margin: 0.0,
                 liq_px: None,
                 equity_usd: 5.0,
+                claimable: Some(true),
             }],
+            open_orders: vec![],
             collateral_usd: None,
             available_usd: Some(2.0),
             margin_used_usd: None,
@@ -232,6 +269,8 @@ mod tests {
         assert_eq!(p["kind"], "prediction");
         assert_eq!(p["side"], "yes");
         assert!(p.get("liqPx").is_none());
+        assert_eq!(p["claimable"], true);
+        assert_eq!(v["openOrders"], serde_json::json!([]));
         assert_eq!(Market::make_id(VenueId::Phoenix, "SOL"), "phoenix:SOL");
     }
 }

@@ -16,5 +16,5 @@ pub use error::{Error, Result};
 pub use order::{OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Size, TimeInForce};
 pub use rust_decimal::Decimal;
 pub use signer::{Pubkey, SignPurpose, Signature, Signer};
-pub use types::*;
+pub use types::*; // includes OpenOrder
 pub use venue::{Event, Subscription, Venue};

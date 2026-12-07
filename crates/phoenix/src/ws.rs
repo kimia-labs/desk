@@ -120,10 +120,11 @@ impl StatsRow {
             market_id: Market::make_id(VenueId::Phoenix, &self.symbol),
             last: self.mark_price,
             change24h: if self.prev_day_mark_price > 0.0 { self.mark_price / self.prev_day_mark_price - 1.0 } else { 0.0 },
-            // ponytail: marketStatsV2 has no 24h high/low; 0 until a source exists (candles_v2 1d).
-            high24h: 0.0,
-            low24h: 0.0,
+            // ponytail: marketStatsV2 has no 24h high/low; None until a source exists (candles_v2 1d).
+            high24h: None,
+            low24h: None,
             volume24h: self.day_volume_usd,
+            open_interest_usd: None,
             funding_long: Some(f),
             funding_short: Some(-f),
             updated_at: self.timestamp * 1000,

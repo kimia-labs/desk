@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderSide,
+    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OrderKind, OrderRequest, OrderResult, OrderSide,
     OrderStatus, PredictionEvent, Pubkey, Result, Side, SignPurpose, Signer, Size, Subscription,
     Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
@@ -393,12 +393,30 @@ impl Venue for JupPredict {
 
     async fn account(&self, owner: &Pubkey) -> Result<VenueAccount> {
         let positions: Vec<_> = self.positions(owner).await?.into_iter().map(|p| p.position).collect();
+        let open_orders = self
+            .pending_orders(owner)
+            .await?
+            .into_iter()
+            .map(|o| OpenOrder {
+                venue: VenueId::JupiterPredict,
+                symbol: o.market_id,
+                side: if o.is_buy { OrderSide::Buy } else { OrderSide::Sell },
+                outcome: Some(o.side),
+                price: None,
+                size: o.contracts,
+                status: OrderStatus::Pending,
+                venue_order_id: o.order_pubkey,
+                client_id: None,
+                created_at: o.created_at.map(|s| s * 1000),
+            })
+            .collect();
         Ok(VenueAccount {
             venue: VenueId::JupiterPredict,
             status: VenueStatus::Ok,
             equity_usd: positions.iter().map(|p| p.equity_usd).sum(),
             u_pnl: positions.iter().map(|p| p.u_pnl).sum(),
             positions,
+            open_orders,
             collateral_usd: None,
             available_usd: None,
             margin_used_usd: None,

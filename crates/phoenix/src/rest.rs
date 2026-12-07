@@ -394,6 +394,7 @@ pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>
                 margin,
                 liq_px,
                 equity_usd: margin + u_pnl,
+                claimable: None,
             });
         }
     }
@@ -403,6 +404,8 @@ pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>
         equity_usd: equity,
         u_pnl: upnl,
         positions,
+        // ponytail: resting orders available via `open_orders()`, not mapped yet (widget post-v1).
+        open_orders: vec![],
         collateral_usd: Some(collateral),
         available_usd: Some(avail),
         margin_used_usd: Some(used),

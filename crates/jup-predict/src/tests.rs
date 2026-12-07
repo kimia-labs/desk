@@ -89,6 +89,11 @@ fn handler(sc: Sc) -> impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync 
             ("POST", p) if p.ends_with("/claim") => (200, built(sc.user, false)),
             ("GET", p) if p.starts_with("/orders/status/") => (200, fx("order_status.json")),
             ("GET", "/positions") => (200, fx("positions.json")),
+            ("GET", "/orders") => (
+                200,
+                json!({"data": [{"pubkey": "OrdPk1", "marketId": "POLY-1", "isYes": false, "isBuy": true,
+                                  "contractsMicro": "2500000", "createdAt": 1765100000}]}),
+            ),
             ("GET", "/markets/POLY-1") => (200, fx("market.json")),
             ("GET", "/orderbook/POLY-1") => (200, fx("orderbook.json")),
             ("GET", "/events") => (200, fx("events.json")),
@@ -294,6 +299,12 @@ async fn reads_via_fake() {
     let a = v.account(&Pubkey([0; 32])).await.unwrap();
     assert_eq!(a.positions.len(), 3);
     assert_eq!(a.status, VenueStatus::Ok);
+    assert_eq!(a.open_orders.len(), 1);
+    let o = &a.open_orders[0];
+    assert_eq!((o.symbol.as_str(), o.venue_order_id.as_str()), ("POLY-1", "OrdPk1"));
+    assert_eq!((o.side, o.outcome, o.status), (OrderSide::Buy, Some(Side::No), OrderStatus::Pending));
+    assert!((o.size - 2.5).abs() < 1e-9);
+    assert_eq!(o.created_at, Some(1_765_100_000_000));
     assert!((a.equity_usd - (58.12 * 0.08 + 117.254 + 10.0)).abs() < 1e-9);
 }
 
