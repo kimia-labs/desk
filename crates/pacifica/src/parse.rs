@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Level, Market, MarketKind, OpenOrder, OrderResult, OrderSide,
-    OrderStatus, Position, Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OrderResult,
+    OrderSide, OrderStatus, Position, Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -461,6 +461,34 @@ pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult
     })
 }
 
+/// REST `/trades/history` rows. `entry_price` is the fill price; `price` is the current mark.
+pub(crate) fn fills(data: &Value) -> Result<Vec<Fill>> {
+    arr(data)?
+        .iter()
+        .map(|r| {
+            let bad = || Error::Decode(format!("fill: {}", short(r)));
+            Ok(Fill {
+                id: r.get("history_id").map(id_string).ok_or_else(bad)?,
+                venue: V,
+                symbol: str_of(r, "symbol").ok_or_else(bad)?.to_string(),
+                side: match str_of(r, "side") {
+                    Some("open_long" | "close_short") => OrderSide::Buy,
+                    Some("open_short" | "close_long") => OrderSide::Sell,
+                    _ => return Err(bad()),
+                },
+                price: num(r, "entry_price").ok_or_else(bad)?,
+                size: num(r, "amount").ok_or_else(bad)?,
+                fee_usd: num(r, "fee").unwrap_or(0.0),
+                pnl_usd: num(r, "pnl"),
+                at: r
+                    .get("created_at")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(bad)?,
+            })
+        })
+        .collect()
+}
+
 fn id_string(v: &Value) -> String {
     v.as_str()
         .map(str::to_string)
@@ -471,6 +499,21 @@ fn id_string(v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fills_rows() {
+        let d = json!([
+            {"history_id":19329801,"order_id":315293920,"symbol":"BTC","amount":"0.1","price":"90000","entry_price":"89500","fee":"4.47","pnl":"-12.5","event_type":"fulfill_taker","side":"close_long","created_at":1765000000000_i64,"cause":"normal"},
+            {"history_id":2,"symbol":"SOL","amount":"3","price":"140","entry_price":"139.5","fee":"0.2","pnl":"0","side":"open_short","created_at":1,"cause":"normal"}
+        ]);
+        let f = fills(&d).unwrap();
+        assert_eq!(f[0].id, "19329801");
+        assert_eq!(f[0].side, OrderSide::Sell);
+        assert_eq!(f[0].price, 89500.0);
+        assert_eq!(f[0].pnl_usd, Some(-12.5));
+        assert_eq!(f[1].side, OrderSide::Sell);
+        assert!(fills(&json!([{"history_id":3,"symbol":"X","side":"weird"}])).is_err());
+    }
 
     #[test]
     fn parses_markets_perps_only() {

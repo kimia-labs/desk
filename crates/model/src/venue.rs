@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Book, Candle, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey, Result, Signer,
-    Ticker, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Error, Fill, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey, Result,
+    Signer, Ticker, VenueAccount, VenueId, VenueStatus,
 };
 
 /// What the app wants streamed. The full desired set is sent on a `watch` channel;
@@ -70,6 +70,11 @@ pub trait Venue: Send + Sync {
     /// Prediction venues only; perps return Ok(vec![]).
     async fn events(&self) -> Result<Vec<PredictionEvent>> {
         Ok(vec![])
+    }
+
+    /// Own recent fills, newest first. Venues without a history source keep this default.
+    async fn fills(&self, _owner: &Pubkey) -> Result<Vec<Fill>> {
+        Err(Error::Other("fills not supported on this venue".into()))
     }
 
     /// Long-running: connects, follows `subs`, reconnects with backoff, pushes `Event`s.

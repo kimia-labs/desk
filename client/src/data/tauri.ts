@@ -26,6 +26,7 @@ export const tauriSource: DataSource = {
 
   account: (venue) => call("account", { venue }),
   desk: () => call("desk"),
+  fills: (venue) => call("fills", { venue }),
 
   placeOrder: (venue, req) => call("place_order", { venue, req }),
   cancelOrder: (venue, symbol, venueOrderId) => call("cancel_order", { venue, symbol, venueOrderId }),

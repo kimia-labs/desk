@@ -155,6 +155,7 @@ pub fn run() {
             commands::news,
             commands::calendar,
             commands::account,
+            commands::fills,
             commands::desk,
             commands::place_order,
             commands::cancel_order,

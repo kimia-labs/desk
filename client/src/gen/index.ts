@@ -49,6 +49,16 @@ size: number, status: OrderStatus, venueOrderId: string, clientId?: string,
  */
 createdAt?: number, };
 
+export type Fill = { id: string, venue: VenueId, symbol: string, side: OrderSide, price: number, size: number, feeUsd: number, 
+/**
+ * Realized PnL when the venue reports it.
+ */
+pnlUsd?: number, 
+/**
+ * Unix ms.
+ */
+at: number, };
+
 export type VenueAccount = { venue: VenueId, status: VenueStatus, equityUsd: number, uPnl: number, positions: Array<Position>, openOrders: Array<OpenOrder>, collateralUsd?: number, availableUsd?: number, marginUsedUsd?: number, };
 
 export type Desk = { totalEquityUsd: number, uPnl: number, venues: Array<VenueAccount>, };

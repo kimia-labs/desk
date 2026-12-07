@@ -4,6 +4,7 @@ import type {
   Desk,
   ErrorDto,
   ErrorKind,
+  Fill,
   Level,
   Market,
   NewsItem,
@@ -438,6 +439,25 @@ export const mockSource: DataSource = {
   async desk() {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
     return buildDesk();
+  },
+  async fills(venue) {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    // mirrors Rust: only Pacifica has a history source
+    if (venue !== "pacifica") fail("other", "fills not supported on this venue");
+    const now = Date.now();
+    return positions
+      .filter((p) => p.venue === venue)
+      .map((p, i): Fill => ({
+        id: `mock-fill-${i}`,
+        venue,
+        symbol: p.symbol,
+        side: p.side === "long" ? "buy" : "sell",
+        price: p.entry,
+        size: p.size,
+        feeUsd: p.entry * p.size * TAKER_FEE,
+        pnlUsd: 0,
+        at: now - (i + 1) * 3_600_000,
+      }));
   },
 
   async placeOrder(venue, req) {

@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_engine::{Accounts, merge_books};
 use desk_model::{
-    Book, Candle, Decimal, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent,
-    Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Desk, Error, Event, Fill, Market, OrderRequest, OrderResult,
+    PredictionEvent, Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
+    VenueStatus,
 };
 use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
 use tokio::sync::{mpsc, watch};
@@ -418,6 +419,10 @@ impl App {
             self.emit(StreamEvent::Desk(d));
         }
         Ok(a)
+    }
+
+    pub async fn fills(&self, venue: VenueId) -> Result<Vec<Fill>> {
+        self.venue(venue)?.fills(&self.owner()?).await
     }
 
     pub fn desk(&self) -> Desk {
