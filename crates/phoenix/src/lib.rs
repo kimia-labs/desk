@@ -44,6 +44,8 @@ pub struct Config {
     pub priority_fee_cap: u64,
     /// After this, an unconfirmed order returns `Error::Unknown`.
     pub confirm_timeout: Duration,
+    /// Market/IOC orders carry `last_valid_slot = current slot + this` (~60 s at 150).
+    pub order_slot_window: u64,
 }
 
 impl Default for Config {
@@ -55,6 +57,7 @@ impl Default for Config {
             rest_rps: 2.0,
             priority_fee_cap: 200_000,
             confirm_timeout: Duration::from_secs(60),
+            order_slot_window: 150,
         }
     }
 }
@@ -176,17 +179,27 @@ impl Phoenix {
     /// Read-only pre-trade check: build the order for `authority` and simulate it unsigned.
     /// Returns compute units, or the mapped program error. Never signs or sends.
     pub async fn simulate_order(&self, req: &OrderRequest, authority: &Pubkey) -> Result<u64> {
+        let plan = self.build_order(req, authority).await?;
+        self.simulate(&[plan.ix], authority).await.map(|(cu, _)| cu)
+    }
+
+    /// Market orders need a reference price (best opposite level); taking orders get a
+    /// `last_valid_slot` so a late-landing tx can't fill at a stale price.
+    async fn build_order(&self, req: &OrderRequest, authority: &Pubkey) -> Result<tx::OrderPlan> {
         let (m, keys) = self.market(&req.symbol).await?;
-        let ref_ticks = match req.kind {
+        let (ref_ticks, taking) = match req.kind {
             OrderKind::Market { .. } => {
                 let b = self.book(&req.symbol).await?;
                 let side = if req.side == OrderSide::Buy { &b.asks } else { &b.bids };
-                side.first().and_then(|l| m.units().f64_to_ticks(l.price))
+                (side.first().and_then(|l| m.units().f64_to_ticks(l.price)), true)
             }
-            OrderKind::Limit { .. } => None,
+            OrderKind::Limit { tif, .. } => (None, tif == desk_model::TimeInForce::Ioc),
         };
-        let plan = tx::order_ix(req, &m, &keys, tx::spk(authority), ref_ticks)?;
-        self.simulate(&[plan.ix], authority).await.map(|(cu, _)| cu)
+        let last_valid_slot = match taking {
+            true => Some(self.rpc.slot().await? + self.cfg.order_slot_window),
+            false => None,
+        };
+        tx::order_ix(req, &m, &keys, tx::spk(authority), ref_ticks, last_valid_slot)
     }
 
     /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned.
@@ -335,16 +348,7 @@ impl Venue for Phoenix {
         if self.sent.lock().await.contains_key(&req.client_id) {
             return Err(reject("duplicate_client_id", &req.client_id));
         }
-        let (m, keys) = self.market(&req.symbol).await?;
-        let ref_ticks = match req.kind {
-            OrderKind::Market { .. } => {
-                let b = self.book(&req.symbol).await?;
-                let side = if req.side == OrderSide::Buy { &b.asks } else { &b.bids };
-                side.first().and_then(|l| m.units().f64_to_ticks(l.price))
-            }
-            OrderKind::Limit { .. } => None,
-        };
-        let plan = tx::order_ix(req, &m, &keys, tx::spk(&signer.pubkey()), ref_ticks)?;
+        let plan = self.build_order(req, &signer.pubkey()).await?;
         let (sig, _) = self
             .submit(&[plan.ix], signer, SignPurpose::Trade, async |sig: &str, last_valid: u64| {
                 let s = Sent { sig: sig.into(), symbol: req.symbol.clone(), last_valid, lots: plan.lots };

@@ -114,12 +114,16 @@ pub struct OrderPlan {
 }
 
 /// `ref_ticks` = best opposite price in ticks; needed only for market orders.
+/// `last_valid_slot` applies to taking orders (market / IOC) only: on a resting order it is the
+/// order's own expiry, which would silently cancel a GTC. Resting orders are bounded by the
+/// tx blockhash window instead.
 pub fn order_ix(
     req: &OrderRequest,
     m: &ApiMarket,
     keys: &Keys,
     authority: SPubkey,
     ref_ticks: Option<u64>,
+    last_valid_slot: Option<u64>,
 ) -> Result<OrderPlan> {
     if m.market_status != "active" {
         return Err(reject("market_status", format!("{} is {}", m.symbol, m.market_status)));
@@ -142,7 +146,11 @@ pub fn order_ix(
     let spline = parse_pk(&m.spline_pubkey)?;
 
     let market = |cap_ticks: u64| -> Result<Instruction> {
-        let p = MarketOrderParams::builder()
+        let mut b = MarketOrderParams::builder();
+        if let Some(s) = last_valid_slot {
+            b = b.last_valid_slot(s);
+        }
+        let p = b
             .trader(authority)
             .trader_account(trader)
             .perp_asset_map(keys.perp_asset_map)
@@ -521,6 +529,13 @@ impl Rpc {
         Ok((h, lv))
     }
 
+    pub async fn slot(&self) -> Result<u64> {
+        self.call("getSlot", json!([{"commitment": "confirmed"}]))
+            .await?
+            .as_u64()
+            .ok_or_else(|| Error::Decode("slot".into()))
+    }
+
     pub async fn block_height(&self) -> Result<u64> {
         self.call("getBlockHeight", json!([{"commitment": "confirmed"}]))
             .await?
@@ -875,7 +890,7 @@ pub(crate) mod tests {
     fn limit_gtc_ix_has_exact_ticks_lots_and_accounts() {
         let auth = spk(&FakeSigner::new().pubkey());
         let r = req(OrderKind::Limit { price: Decimal::from_str("61.079").unwrap(), tif: TimeInForce::Gtc }, OrderSide::Buy, "1.239", false);
-        let p = order_ix(&r, &sol_market(), &keys(), auth, None).unwrap();
+        let p = order_ix(&r, &sol_market(), &keys(), auth, None, None).unwrap();
         assert_eq!(p.lots, 123);
         assert_eq!(p.ix.program_id, *PHOENIX_PROGRAM_ID);
         // signer = authority (readonly), trader PDA writable, orderbook + spline last.
@@ -906,29 +921,36 @@ pub(crate) mod tests {
     fn variants_differ_and_reduce_only_sets_flag() {
         let auth = spk(&FakeSigner::new().pubkey());
         let lim = |tif| OrderKind::Limit { price: Decimal::from(61), tif };
-        let gtc = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None).unwrap();
-        let po = order_ix(&req(lim(TimeInForce::PostOnly), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None).unwrap();
-        let ioc = order_ix(&req(lim(TimeInForce::Ioc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None).unwrap();
-        let ro = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", true), &sol_market(), &keys(), auth, None).unwrap();
+        let gtc = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None, None).unwrap();
+        let po = order_ix(&req(lim(TimeInForce::PostOnly), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None, None).unwrap();
+        let ioc = order_ix(&req(lim(TimeInForce::Ioc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None, None).unwrap();
+        let ro = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", true), &sol_market(), &keys(), auth, None, None).unwrap();
         assert_ne!(gtc.ix.data, po.ix.data);
         assert_ne!(gtc.ix.data[..8], ioc.ix.data[..8], "IOC uses PlaceMarketOrder");
         assert_ne!(gtc.ix.data, ro.ix.data);
-        let mkt = order_ix(&req(OrderKind::Market { slippage_bps: Some(50) }, OrderSide::Buy, "0.01", false), &sol_market(), &keys(), auth, Some(6107)).unwrap();
+        let mkt = order_ix(&req(OrderKind::Market { slippage_bps: Some(50) }, OrderSide::Buy, "0.01", false), &sol_market(), &keys(), auth, Some(6107), None).unwrap();
         assert_eq!(mkt.ix.data[..8], ioc.ix.data[..8]);
-        assert!(order_ix(&req(OrderKind::Market { slippage_bps: None }, OrderSide::Buy, "1", false), &sol_market(), &keys(), auth, None).is_err());
+        // last_valid_slot lands in taking orders only (on a resting order it would expire the GTC).
+        let slot = 478_617_700u64.to_le_bytes();
+        let mkt_s = order_ix(&req(OrderKind::Market { slippage_bps: Some(50) }, OrderSide::Buy, "0.01", false), &sol_market(), &keys(), auth, Some(6107), Some(478_617_700)).unwrap();
+        assert!(mkt_s.ix.data.windows(8).any(|w| w == slot));
+        assert!(!mkt.ix.data.windows(8).any(|w| w == slot));
+        let gtc_s = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None, Some(478_617_700)).unwrap();
+        assert_eq!(gtc_s.ix.data, gtc.ix.data);
+        assert!(order_ix(&req(OrderKind::Market { slippage_bps: None }, OrderSide::Buy, "1", false), &sol_market(), &keys(), auth, None, None).is_err());
     }
 
     #[test]
     fn local_rejects() {
         let auth = spk(&FakeSigner::new().pubkey());
         let lim = OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc };
-        assert!(matches!(order_ix(&req(lim.clone(), OrderSide::Buy, "0.001", false), &sol_market(), &keys(), auth, None), Err(Error::Rejected { code, .. }) if code == "min_size"));
+        assert!(matches!(order_ix(&req(lim.clone(), OrderSide::Buy, "0.001", false), &sol_market(), &keys(), auth, None, None), Err(Error::Rejected { code, .. }) if code == "min_size"));
         let mut iso = sol_market();
         iso.isolated_only = true;
-        assert!(order_ix(&req(lim.clone(), OrderSide::Buy, "1", false), &iso, &keys(), auth, None).is_err());
+        assert!(order_ix(&req(lim.clone(), OrderSide::Buy, "1", false), &iso, &keys(), auth, None, None).is_err());
         let mut paused = sol_market();
         paused.market_status = "paused".into();
-        assert!(order_ix(&req(lim, OrderSide::Buy, "1", false), &paused, &keys(), auth, None).is_err());
+        assert!(order_ix(&req(lim, OrderSide::Buy, "1", false), &paused, &keys(), auth, None, None).is_err());
     }
 
     /// Build -> sign -> serialize, then decode the wire with the Solana SDK and check it.
@@ -936,7 +958,7 @@ pub(crate) mod tests {
     async fn signed_v0_tx_roundtrips() {
         let s = FakeSigner::new();
         let auth = spk(&s.pubkey());
-        let p = order_ix(&req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::PostOnly }, OrderSide::Buy, "0.5", false), &sol_market(), &keys(), auth, None).unwrap();
+        let p = order_ix(&req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::PostOnly }, OrderSide::Buy, "0.5", false), &sol_market(), &keys(), auth, None, None).unwrap();
         let ixs = with_budget(cu_limit(250_000), 5_000, std::slice::from_ref(&p.ix));
         let m = compile(&auth, &ixs, Hash::new_from_array([9; 32])).unwrap();
         let (wire_bytes, sig) = sign_message(&m, &s, SignPurpose::Trade).await.unwrap();
@@ -984,7 +1006,7 @@ pub(crate) mod tests {
     #[test]
     fn program_error_mapping() {
         let auth = spk(&FakeSigner::new().pubkey());
-        let p = order_ix(&req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc }, OrderSide::Buy, "1", false), &sol_market(), &keys(), auth, None).unwrap();
+        let p = order_ix(&req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc }, OrderSide::Buy, "1", false), &sol_market(), &keys(), auth, None, None).unwrap();
         let ixs = with_budget(200_000, 1_000, &[p.ix]);
         let e = map_tx_error(&json!({"InstructionError": [2, {"Custom": 20481}]}), &ixs);
         match e {
