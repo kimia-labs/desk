@@ -745,6 +745,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk-engine"
+version = "0.1.0"
+dependencies = [
+ "desk-model",
+]
+
+[[package]]
 name = "desk-jup-predict"
 version = "0.1.0"
 dependencies = [

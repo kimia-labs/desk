@@ -1,0 +1,8 @@
+[package]
+name = "desk-engine"
+description = "Cross-venue views for Desk: unified account (Desk) and merged orderbook."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+desk-model.workspace = true
