@@ -545,6 +545,14 @@ export const mockSource: DataSource = {
     await sleep(800);
     if (!code.trim()) fail("rejected", "empty access code");
   },
+  async pacificaWithdraw(amount) {
+    requireSigner();
+    await sleep(800);
+    const usd = Number(amount);
+    if (!(usd >= 1)) fail("rejected", "Minimum withdraw is 1 USDC");
+    if (usd > collateral.pacifica) fail("rejected", "Not enough available");
+    collateral.pacifica -= usd;
+  },
   async jupiterClaim(positionPubkey) {
     requireSigner();
     await sleep(800);

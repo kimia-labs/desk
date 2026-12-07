@@ -73,6 +73,8 @@ export interface DataSource {
   pacificaBindAgent(): Promise<void>;
   /** Rust code `beta_access_required` → redeem here */
   pacificaClaimAccess(code: string): Promise<void>;
+  /** USDC decimal string; main key, always prompts. Never auto-retry on unknown. */
+  pacificaWithdraw(amount: string): Promise<void>;
   jupiterClaim(positionPubkey: string): Promise<void>;
   // streams
   /** Replaces any previous stream; first event is `desk`. Returns close. */

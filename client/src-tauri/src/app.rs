@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_engine::{Accounts, merge_books};
 use desk_model::{
-    Book, Candle, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey,
-    Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent,
+    Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
 use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
 use tokio::sync::{mpsc, watch};
@@ -25,6 +25,7 @@ pub trait Setup: Send + Sync {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String>;
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()>;
     async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()>;
+    async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()>;
     /// Main account Pacifica orders go out for when signed by the agent key. None = sign as main.
     fn pacifica_main(&self, main: Option<Pubkey>);
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>>;
@@ -588,6 +589,12 @@ impl App {
     pub async fn pacifica_claim_access(&self, code: &str) -> Result<()> {
         let s = self.signer(MAIN).await?;
         self.setup.pacifica_claim_access(&s, code).await
+    }
+
+    /// Pacifica USDC withdraw to the main wallet. Main key, always Touch ID; never retried.
+    pub async fn pacifica_withdraw(&self, amount: Decimal) -> Result<()> {
+        let s = self.signer(MAIN).await?;
+        self.setup.pacifica_withdraw(&s, amount).await
     }
 
     /// Claim a resolved winning prediction position. `None` = nothing to claim.

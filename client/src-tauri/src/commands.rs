@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use desk_model::{
-    Book, CalendarEvent, Candle, Desk, Market, NewsItem, OrderRequest, OrderResult,
+    Book, CalendarEvent, Candle, Decimal, Desk, Market, NewsItem, OrderRequest, OrderResult,
     PredictionEvent, Ticker, VenueAccount, VenueId,
 };
 use desk_news::News;
@@ -165,6 +165,12 @@ pub async fn pacifica_bind_agent(app: S<'_>) -> R<WalletStatus> {
 #[tauri::command]
 pub async fn pacifica_claim_access(app: S<'_>, code: String) -> R<()> {
     Ok(app.pacifica_claim_access(&code).await?)
+}
+
+/// `amount`: USDC decimal string.
+#[tauri::command]
+pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
+    Ok(app.pacifica_withdraw(amount).await?)
 }
 
 #[tauri::command]
