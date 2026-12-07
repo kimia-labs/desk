@@ -1,0 +1,264 @@
+//! One-time setup and funds movement (not in the `Venue` trait). All main-key only.
+
+use curve25519_dalek::edwards::CompressedEdwardsY;
+use desk_model::{Decimal, Error, Pubkey, Result, SignPurpose, Signer};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::Pacifica;
+
+pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const ATA_PROGRAM: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
+/// Minimum credited deposit; smaller ones are not auto-credited.
+const MIN_DEPOSIT_USDC: u64 = 10;
+
+/// Program + accounts for the on-chain USDC deposit.
+///
+/// UNRESOLVED CONFLICT: `GET /spot_assets/bridge/info` lists the USDC bridge program as
+/// `pCfAcxHSHgntL64c8DTE4uGKWgKDbJdighG1cFNsH4C`, but every live `Instruction: Deposit`
+/// (2026-12-07) goes through `PCFA5iYgmqK6MqPhWNKg7Yv7auX7VZ4Cx7T1eJyrAMH`. Confirm with
+/// Pacifica before enabling deposits; nothing here picks one silently.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepositConfig {
+    pub program: Pubkey,
+    pub central_state: Pubkey,
+    /// USDC token account owned by `central_state`.
+    pub vault: Pubkey,
+}
+
+impl DepositConfig {
+    /// The `PCFA5…` accounts observed in live deposit txs (research 2026-12-07). Opt-in only.
+    pub fn observed_pcfa5() -> Self {
+        let pk = |s| Pubkey::from_base58(s).expect("const pubkey");
+        Self {
+            program: pk("PCFA5iYgmqK6MqPhWNKg7Yv7auX7VZ4Cx7T1eJyrAMH"),
+            central_state: pk("9Gdmhq4Gv1LnNMp7aiS1HSVd7pNnXNMsbuXALCQRmGjY"),
+            vault: pk("72R843XwZxqWhsJceARQQTTbYtWy6Zw9et2YV4FpRHTa"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountMeta {
+    pub pubkey: Pubkey,
+    pub is_signer: bool,
+    pub is_writable: bool,
+}
+
+/// An unsigned Solana instruction; the wallet crate wraps it in a tx and signs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instruction {
+    pub program_id: Pubkey,
+    pub accounts: Vec<AccountMeta>,
+    pub data: Vec<u8>,
+}
+
+fn pk(s: &str) -> Pubkey {
+    Pubkey::from_base58(s).expect("const pubkey")
+}
+
+pub(crate) fn find_program_address(seeds: &[&[u8]], program: &Pubkey) -> (Pubkey, u8) {
+    for bump in (0..=255u8).rev() {
+        let mut h = Sha256::new();
+        for s in seeds {
+            h.update(s);
+        }
+        h.update([bump]);
+        h.update(program.0);
+        h.update(b"ProgramDerivedAddress");
+        let out: [u8; 32] = h.finalize().into();
+        if CompressedEdwardsY(out).decompress().is_none() {
+            return (Pubkey(out), bump);
+        }
+    }
+    unreachable!("no viable bump")
+}
+
+pub(crate) fn ata(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    find_program_address(&[&owner.0, &pk(TOKEN_PROGRAM).0, &mint.0], &pk(ATA_PROGRAM)).0
+}
+
+fn anchor_discriminator(name: &str) -> [u8; 8] {
+    let h = Sha256::digest(format!("global:{name}"));
+    h[..8].try_into().unwrap()
+}
+
+/// USDC (6 dp) → base units; refuses sub-micro amounts and anything under the minimum.
+pub(crate) fn usdc_units(amount: Decimal, min: u64) -> Result<u64> {
+    let units = amount * Decimal::from(1_000_000u64);
+    if units.fract() != Decimal::ZERO || amount < Decimal::from(min) {
+        return Err(Error::Rejected { code: "local_amount".into(), message: format!("{amount} USDC: need ≥ {min} with ≤ 6 decimals") });
+    }
+    u64::try_from(units).map_err(|_| Error::Rejected { code: "local_amount".into(), message: format!("{amount} USDC too large") })
+}
+
+pub(crate) fn deposit_ix(cfg: &DepositConfig, depositor: &Pubkey, amount: Decimal) -> Result<Instruction> {
+    let units = usdc_units(amount, MIN_DEPOSIT_USDC)?;
+    let mint = pk(USDC_MINT);
+    let mut data = anchor_discriminator("deposit").to_vec();
+    data.extend_from_slice(&units.to_le_bytes());
+    let m = |pubkey, is_signer, is_writable| AccountMeta { pubkey, is_signer, is_writable };
+    let event_authority = find_program_address(&[b"__event_authority"], &cfg.program).0;
+    Ok(Instruction {
+        program_id: cfg.program,
+        accounts: vec![
+            m(*depositor, true, true),
+            m(ata(depositor, &mint), false, true),
+            m(cfg.central_state, false, true),
+            m(cfg.vault, false, true),
+            m(pk(TOKEN_PROGRAM), false, false),
+            m(pk(ATA_PROGRAM), false, false),
+            m(mint, false, false),
+            m(pk(SYSTEM_PROGRAM), false, false),
+            m(event_authority, false, false),
+            m(cfg.program, false, false),
+        ],
+        data,
+    })
+}
+
+impl Pacifica {
+    /// Main and only main: refuse an agent key for setup and funds ops.
+    fn require_main(&self, signer: &dyn Signer) -> Result<Pubkey> {
+        let main = self.main_account.read().unwrap().unwrap_or_else(|| signer.pubkey());
+        if signer.pubkey() != main {
+            return Err(Error::Signer("this action needs the main wallet, not the agent key".into()));
+        }
+        Ok(main)
+    }
+
+    async fn main_post(&self, signer: &dyn Signer, path: &str, op: &str, data: Map<String, Value>, purpose: SignPurpose) -> Result<Value> {
+        let main = self.require_main(signer)?;
+        self.signed_post(path, op, data, main, signer, purpose).await
+    }
+
+    /// Main wallet authorizes `agent` to trade for it (`bind_agent_wallet`).
+    pub async fn bind_agent_wallet(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
+        let d = json!({"agent_wallet": agent.to_string()});
+        self.main_post(main, "/agent/bind", "bind_agent_wallet", obj(d), SignPurpose::Approve).await.map(drop)
+    }
+
+    /// Approve a builder code with a fee ceiling. `max_fee_rate` is a fraction: 0.001 = 0.1%.
+    pub async fn approve_builder_code(&self, main: &dyn Signer, code: &str, max_fee_rate: Decimal) -> Result<()> {
+        if !(3..=16).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(Error::Rejected { code: "local_builder_code".into(), message: format!("bad builder code {code:?}") });
+        }
+        if max_fee_rate <= Decimal::ZERO || max_fee_rate > Decimal::new(1, 2) {
+            return Err(Error::Rejected { code: "local_fee_rate".into(), message: format!("max_fee_rate {max_fee_rate} outside (0, 0.01]") });
+        }
+        let d = json!({"builder_code": code, "max_fee_rate": max_fee_rate.normalize().to_string()});
+        self.main_post(main, "/account/builder_codes/approve", "approve_builder_code", obj(d), SignPurpose::Approve).await.map(drop)
+    }
+
+    /// Off-chain withdraw request; the relayer pays out USDC to the main wallet (fee $1, min $1).
+    pub async fn withdraw(&self, main: &dyn Signer, amount_usdc: Decimal) -> Result<()> {
+        usdc_units(amount_usdc, 1)?;
+        let d = json!({"amount": amount_usdc.normalize().to_string()});
+        self.main_post(main, "/account/withdraw", "withdraw", obj(d), SignPurpose::Withdraw).await.map(drop)
+    }
+
+    /// Unsigned USDC deposit instruction (min 10 USDC). Errors until `Config.deposit` is set.
+    pub fn deposit_instruction(&self, depositor: &Pubkey, amount_usdc: Decimal) -> Result<Instruction> {
+        let cfg = self.cfg.deposit.as_ref().ok_or_else(|| {
+            Error::Other("Pacifica deposit program unconfirmed (PCFA5… live vs pCfAcx… in bridge/info); set Config.deposit".into())
+        })?;
+        deposit_ix(cfg, depositor, amount_usdc)
+    }
+
+    /// Read-only RPC check that `Config.deposit` is coherent: program executable,
+    /// vault is a USDC token account owned by `central_state`.
+    pub async fn verify_deposit_config(&self) -> Result<()> {
+        let cfg = self.cfg.deposit.as_ref().ok_or_else(|| Error::Other("Config.deposit not set".into()))?;
+        let rpc = self.cfg.rpc_url.as_deref().ok_or_else(|| Error::Other("Config.rpc_url not set".into()))?;
+        let http = reqwest::Client::new();
+        let get = |key: Pubkey| {
+            let http = http.clone();
+            async move {
+                let body = json!({"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":[key.to_string(),{"encoding":"jsonParsed"}]});
+                let v: Value = http.post(rpc).json(&body).send().await.map_err(|e| Error::Network(e.to_string()))?
+                    .json().await.map_err(|e| Error::Decode(e.to_string()))?;
+                Ok::<Value, Error>(v["result"]["value"].clone())
+            }
+        };
+        let program = get(cfg.program).await?;
+        if program["executable"] != true {
+            return Err(Error::Other(format!("deposit program {} not executable", cfg.program)));
+        }
+        let vault = get(cfg.vault).await?;
+        let info = &vault["data"]["parsed"]["info"];
+        if info["mint"] != USDC_MINT || info["owner"] != cfg.central_state.to_string().as_str() {
+            return Err(Error::Other(format!("vault {} is not a USDC account of {}", cfg.vault, cfg.central_state)));
+        }
+        Ok(())
+    }
+}
+
+fn obj(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canonical::tests::FakeSigner;
+    use crate::{Config, Pacifica};
+    use std::str::FromStr;
+
+    #[test]
+    fn discriminator_matches_live_tx() {
+        assert_eq!(anchor_discriminator("deposit"), [0xf2, 0x23, 0xc6, 0x89, 0x52, 0xe1, 0xf2, 0xb6]);
+    }
+
+    #[test]
+    fn pdas_match_observed() {
+        let c = DepositConfig::observed_pcfa5();
+        let ea = find_program_address(&[b"__event_authority"], &c.program).0;
+        assert_eq!(ea.to_string(), "2cPFdP7ADcdQE2rG9BqASYAVosZv3PX5yCyTdYCfGq8V");
+        // Vault is the central state's USDC ATA: checks our ATA derivation.
+        assert_eq!(ata(&c.central_state, &pk(USDC_MINT)), c.vault);
+    }
+
+    #[test]
+    fn deposit_ix_layout() {
+        let c = DepositConfig::observed_pcfa5();
+        let me = FakeSigner::main();
+        use desk_model::Signer as _;
+        let ix = deposit_ix(&c, &me.pubkey(), Decimal::from_str("12.5").unwrap()).unwrap();
+        assert_eq!(ix.data.len(), 16);
+        assert_eq!(&ix.data[8..], &12_500_000u64.to_le_bytes());
+        assert_eq!(ix.accounts.len(), 10);
+        assert!(ix.accounts[0].is_signer && ix.accounts[0].is_writable);
+        assert_eq!(ix.accounts[1].pubkey, ata(&me.pubkey(), &pk(USDC_MINT)));
+        assert_eq!(ix.accounts[9].pubkey, c.program);
+        assert!(deposit_ix(&c, &me.pubkey(), Decimal::from(9)).is_err());
+        assert!(deposit_ix(&c, &me.pubkey(), Decimal::from_str("10.0000001").unwrap()).is_err());
+        // Unconfirmed by default.
+        assert!(Pacifica::new(Config::default()).deposit_instruction(&me.pubkey(), Decimal::from(20)).is_err());
+    }
+
+    #[tokio::test]
+    async fn agent_cannot_withdraw_or_bind() {
+        let p = Pacifica::new(Config { rest_url: "http://127.0.0.1:9".into(), ..Config::default() });
+        let main = FakeSigner::main();
+        let agent = FakeSigner::agent();
+        use desk_model::Signer as _;
+        p.set_main_account(Some(main.pubkey()));
+        assert!(matches!(p.withdraw(&agent, Decimal::from(5)).await, Err(Error::Signer(_))));
+        assert!(matches!(p.bind_agent_wallet(&agent, &agent.pubkey()).await, Err(Error::Signer(_))));
+        assert!(matches!(p.approve_builder_code(&main, "x", Decimal::new(1, 3)).await, Err(Error::Rejected { .. })));
+        assert!(matches!(p.withdraw(&main, Decimal::from_str("0.5").unwrap()).await, Err(Error::Rejected { .. })));
+    }
+
+    #[tokio::test]
+    #[ignore = "live mainnet RPC; needs HELIUS_RPC_URL"]
+    async fn observed_deposit_accounts_check_out() {
+        let Ok(rpc) = std::env::var("HELIUS_RPC_URL") else { return };
+        let p = Pacifica::new(Config { deposit: Some(DepositConfig::observed_pcfa5()), rpc_url: Some(rpc), ..Config::default() });
+        p.verify_deposit_config().await.unwrap();
+    }
+}

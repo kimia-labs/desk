@@ -1,0 +1,398 @@
+//! Pacifica perps venue for Desk. REST + WS market data, ed25519-signed JSON orders
+//! via `&dyn Signer` (main key or a bound agent key).
+
+mod canonical;
+mod funds;
+mod order;
+mod parse;
+mod rest;
+mod ws;
+
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use desk_model::{
+    Book, Candle, Decimal, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderStatus,
+    Pubkey, Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount,
+    VenueId,
+};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, watch};
+
+pub use canonical::{canonical, message as signing_message};
+pub use funds::{AccountMeta, DepositConfig, Instruction};
+
+use parse::MarketMeta;
+use rest::Rest;
+
+pub const MAINNET_REST: &str = "https://api.pacifica.fi/api/v1";
+pub const MAINNET_WS: &str = "wss://ws.pacifica.fi/ws";
+pub const TESTNET_REST: &str = "https://test-api.pacifica.fi/api/v1";
+pub const TESTNET_WS: &str = "wss://test-ws.pacifica.fi/ws";
+
+/// Short replay window for trading ops; account ops get more room for Touch ID.
+const ORDER_EXPIRY_MS: i64 = 10_000;
+const ACCOUNT_EXPIRY_MS: i64 = 30_000;
+const MARKETS_TTL: Duration = Duration::from_secs(3600);
+const INTERVALS: [&str; 11] = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d"];
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub rest_url: String,
+    pub ws_url: String,
+    /// Pacifica "API config key": raises rate limits only, not auth. Sent as `PF-API-KEY`.
+    pub api_key: Option<String>,
+    /// Put into every order's signed data once the user approved it.
+    pub builder_code: Option<String>,
+    /// USDC deposit program accounts. None until the program id is confirmed with Pacifica:
+    /// `bridge/info` says `pCfAcx…`, live deposits go through `PCFA5…`. See `DepositConfig`.
+    pub deposit: Option<DepositConfig>,
+    /// Solana RPC (Helius) for on-chain checks. Never hardcode; comes from app config.
+    pub rpc_url: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            rest_url: MAINNET_REST.into(),
+            ws_url: MAINNET_WS.into(),
+            api_key: None,
+            builder_code: None,
+            deposit: None,
+            rpc_url: None,
+        }
+    }
+}
+
+pub struct Pacifica {
+    cfg: Config,
+    rest: Rest,
+    markets: tokio::sync::RwLock<(HashMap<String, MarketMeta>, Option<Instant>)>,
+    /// Main wallet the agent key trades for. None → the signer is the main wallet.
+    main_account: RwLock<Option<Pubkey>>,
+}
+
+impl Pacifica {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            rest: Rest::new(&cfg.rest_url, cfg.api_key.as_deref()),
+            cfg,
+            markets: Default::default(),
+            main_account: RwLock::new(None),
+        }
+    }
+
+    /// Set the main wallet so orders signed by an agent key go out as `account=main, agent_wallet=agent`.
+    pub fn set_main_account(&self, main: Option<Pubkey>) {
+        *self.main_account.write().unwrap() = main;
+    }
+
+    fn account_for(&self, signer: &dyn Signer) -> Pubkey {
+        self.main_account.read().unwrap().unwrap_or_else(|| signer.pubkey())
+    }
+
+    async fn meta(&self, symbol: &str) -> Result<MarketMeta> {
+        {
+            let m = self.markets.read().await;
+            if let (Some(x), Some(at)) = (m.0.get(symbol), m.1)
+                && at.elapsed() < MARKETS_TTL
+            {
+                return Ok(x.clone());
+            }
+        }
+        self.load_markets().await?;
+        // Exact match: symbols are case-sensitive (kBONK) and the venue's spelling is what we sign.
+        self.markets.read().await.0.get(symbol).cloned().ok_or_else(|| Error::Rejected {
+            code: "unknown_symbol".into(),
+            message: format!("Pacifica has no perp {symbol}"),
+        })
+    }
+
+    async fn load_markets(&self) -> Result<Vec<MarketMeta>> {
+        let list = parse::markets(&self.rest.get("/info", &[]).await?)?;
+        *self.markets.write().await = (list.iter().map(|m| (m.symbol.clone(), m.clone())).collect(), Some(Instant::now()));
+        Ok(list)
+    }
+
+    async fn mark(&self, symbol: &str) -> Result<Decimal> {
+        let prices = self.rest.get("/info/prices", &[]).await?;
+        prices
+            .as_array()
+            .and_then(|a| a.iter().find(|r| r.get("symbol").and_then(Value::as_str) == Some(symbol)))
+            .and_then(|r| parse::dec(r, "mark"))
+            .ok_or_else(|| Error::Decode(format!("no mark for {symbol}")))
+    }
+
+    /// USD open interest per symbol (`open_interest` is base units × mark).
+    pub async fn open_interest_usd(&self) -> Result<HashMap<String, f64>> {
+        let prices = self.rest.get("/info/prices", &[]).await?;
+        Ok(prices
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| Some((r.get("symbol")?.as_str()?.to_string(), parse::open_interest_usd(r)?)))
+            .collect())
+    }
+
+    /// Sign + POST. `account` is the main wallet; a different signer is sent as the agent.
+    /// Trades get a short expiry; setup/funds ops more room for Touch ID.
+    pub(crate) async fn signed_post(
+        &self,
+        path: &str,
+        op: &str,
+        data: Map<String, Value>,
+        account: Pubkey,
+        signer: &dyn Signer,
+        purpose: SignPurpose,
+    ) -> Result<Value> {
+        let expiry = if purpose == SignPurpose::Trade { ORDER_EXPIRY_MS } else { ACCOUNT_EXPIRY_MS };
+        let body = canonical::signed_body(op, data, account, signer, purpose, self.rest.now_ms(), expiry).await?;
+        self.rest.post(path, &body).await
+    }
+
+    /// Full REST account state (also seeds the WS account stream).
+    pub(crate) async fn account_state(&self, owner: &Pubkey) -> Result<parse::AccountState> {
+        let q = [("account", owner.to_string())];
+        let (info, positions, prices, settings) = tokio::join!(
+            self.rest.get("/account", &q),
+            self.rest.get("/positions", &q),
+            self.rest.get("/info/prices", &[]),
+            self.rest.get("/account/settings", &q),
+        );
+        let info = parse::info_rest(&info?);
+        let positions = parse::positions_rest(&positions?)?;
+        let mut leverage: HashMap<String, f64> = self.markets.read().await.0.values().map(|m| (m.symbol.clone(), m.max_leverage as f64)).collect();
+        if leverage.is_empty() {
+            leverage = self.load_markets().await?.iter().map(|m| (m.symbol.clone(), m.max_leverage as f64)).collect();
+        }
+        // Settings omit markets at default (max) leverage; a failed read keeps the defaults.
+        leverage.extend(settings.map(|s| parse::leverages(&s)).unwrap_or_default());
+        Ok(parse::AccountState { info, positions, marks: parse::marks(&prices?), leverage })
+    }
+
+    async fn send_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<Value> {
+        let m = self.meta(&req.symbol).await?;
+        let account = self.account_for(signer);
+        let needs_mark = matches!(req.kind, OrderKind::Market { .. });
+        let mark = if needs_mark { self.mark(&m.symbol).await? } else { Decimal::ZERO };
+        let built = order::build(req, &m, mark, self.cfg.builder_code.as_deref())?;
+        if let Some(lev) = req.leverage {
+            if lev == 0 || lev > m.max_leverage {
+                return Err(Error::Rejected { code: "local_leverage".into(), message: format!("leverage {lev} outside 1..={}", m.max_leverage) });
+            }
+            let mut d = Map::new();
+            d.insert("symbol".into(), m.symbol.clone().into());
+            d.insert("leverage".into(), lev.into());
+            self.signed_post("/account/leverage", "update_leverage", d, account, signer, SignPurpose::Trade).await?;
+        }
+        self.signed_post(built.path, built.op, built.data, account, signer, SignPurpose::Trade).await
+    }
+
+    async fn lookup(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+        let acct = owner.to_string();
+        let open = self.rest.get("/orders", &[("account", acct.clone())]).await?;
+        if let Some(r) = parse::open_order(&open, client_id) {
+            return Ok(Some(r));
+        }
+        // Newest first; a just-sent order is on the first page. Two pages bound the credit cost (9 each).
+        let mut cursor: Option<String> = None;
+        for _ in 0..2 {
+            let mut q = vec![("account", acct.clone()), ("limit", "100".to_string())];
+            if let Some(c) = &cursor {
+                q.push(("cursor", c.clone()));
+            }
+            let env = self.rest.get_envelope("/orders/history", &q).await?;
+            let next = env.get("next_cursor").and_then(Value::as_str).map(str::to_string);
+            let more = env.get("has_more").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(r) = parse::history_order(&rest::data(env), client_id) {
+                return Ok(Some(r));
+            }
+            if !more || next.is_none() || next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(None)
+    }
+}
+
+#[async_trait]
+impl Venue for Pacifica {
+    fn id(&self) -> VenueId {
+        VenueId::Pacifica
+    }
+
+    async fn markets(&self) -> Result<Vec<Market>> {
+        Ok(self.load_markets().await?.iter().map(MarketMeta::to_model).collect())
+    }
+
+    async fn tickers(&self) -> Result<Vec<Ticker>> {
+        if self.markets.read().await.1.is_none() {
+            self.load_markets().await?;
+        }
+        let prices = self.rest.get("/info/prices", &[]).await?;
+        let perps = self.markets.read().await;
+        Ok(prices
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r.get("symbol").and_then(Value::as_str).is_some_and(|s| perps.0.contains_key(s)))
+            .filter_map(parse::ticker)
+            .collect())
+    }
+
+    async fn book(&self, symbol: &str) -> Result<Book> {
+        parse::book(&self.rest.get("/book", &[("symbol", symbol.to_string())]).await?)
+    }
+
+    async fn candles(&self, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Candle>> {
+        if !INTERVALS.contains(&interval) {
+            return Err(Error::Rejected { code: "local_interval".into(), message: format!("interval {interval} unsupported") });
+        }
+        let q = [
+            ("symbol", symbol.to_string()),
+            ("interval", interval.to_string()),
+            ("start_time", (from * 1000).to_string()),
+            ("end_time", (to * 1000).to_string()),
+        ];
+        parse::candles(&self.rest.get("/kline", &q).await?)
+    }
+
+    async fn account(&self, owner: &Pubkey) -> Result<VenueAccount> {
+        Ok(self.account_state(owner).await?.snapshot())
+    }
+
+    async fn run(&self, subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) -> Result<()> {
+        ws::run(self, subs, tx).await
+    }
+
+    async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
+        let owner = self.account_for(signer);
+        let order_id = match self.send_order(req, signer).await {
+            Ok(d) => d.get("order_id").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())),
+            Err(Error::Unknown(why)) => {
+                // Maybe delivered. Look the cloid up; never resubmit.
+                for wait in [500, 1500, 3000] {
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    if let Ok(Some(r)) = self.lookup(&owner, &req.client_id).await {
+                        return Ok(r);
+                    }
+                }
+                return Err(Error::Unknown(why));
+            }
+            Err(e) => return Err(e),
+        };
+        // Accepted ≠ filled. Market/GTC/IOC have a ~200ms speed bump before they hit the book.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Ok(Some(r)) = self.lookup(&owner, &req.client_id).await {
+                return Ok(r);
+            }
+        }
+        Ok(OrderResult {
+            client_id: req.client_id.clone(),
+            venue_order_id: order_id,
+            status: OrderStatus::Pending,
+            filled_size: 0.0,
+            avg_price: None,
+            tx_signature: None,
+            message: Some("accepted; not yet visible in order history".into()),
+        })
+    }
+
+    async fn cancel_order(&self, symbol: &str, venue_order_id: &str, signer: &dyn Signer) -> Result<()> {
+        let id = match venue_order_id.parse::<u64>() {
+            Ok(n) => ("order_id", json!(n)),
+            Err(_) if order::valid_cloid(venue_order_id) => ("client_order_id", json!(venue_order_id)),
+            Err(_) => return Err(Error::Rejected { code: "local_order_id".into(), message: format!("bad order id {venue_order_id}") }),
+        };
+        let mut d = Map::new();
+        d.insert("symbol".into(), symbol.into());
+        d.insert(id.0.into(), id.1);
+        let account = self.account_for(signer);
+        self.signed_post("/orders/cancel", "cancel_order", d, account, signer, SignPurpose::Trade).await?;
+        Ok(())
+    }
+
+    async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+        self.lookup(owner, client_id).await
+    }
+}
+
+#[cfg(test)]
+mod live {
+    //! Read-only mainnet probes: `cargo test -p desk-pacifica -- --ignored`.
+    use super::*;
+
+    /// Public leaderboard wallet with an open account and positions (2026-12-07).
+    const PUBLIC: &str = "DbB3TxHkGEA5jLY7DCbxbQWRNVrteUbHBhYwAgwL5TJh";
+
+    fn p() -> Pacifica {
+        Pacifica::new(Config::default())
+    }
+
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn markets_and_tickers() {
+        let v = p();
+        let m = v.markets().await.unwrap();
+        let sol = m.iter().find(|m| m.symbol == "SOL").expect("SOL perp");
+        assert_eq!(sol.tick, 0.01);
+        assert!(!m.iter().any(|m| m.symbol.contains("-USDC")), "spot leaked");
+        let t = v.tickers().await.unwrap();
+        assert!(t.iter().any(|t| t.market_id == "pacifica:SOL" && t.last > 0.0 && t.funding_long.is_some()));
+        assert!(v.open_interest_usd().await.unwrap()["BTC"] > 0.0);
+    }
+
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn book_and_candles() {
+        let v = p();
+        let b = v.book("SOL").await.unwrap();
+        assert!(!b.bids.is_empty() && !b.asks.is_empty());
+        assert!(b.bids[0].price < b.asks[0].price);
+        let to = rest::local_ms() / 1000;
+        let c = v.candles("SOL", "1h", to - 6 * 3600, to).await.unwrap();
+        assert!(c.len() >= 5, "{}", c.len());
+        assert!(c.windows(2).all(|w| w[0].time < w[1].time));
+    }
+
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn account_reads() {
+        let v = p();
+        let a = v.account(&Pubkey::from_base58(PUBLIC).unwrap()).await.unwrap();
+        assert!(a.equity_usd > 0.0);
+        assert!(a.positions.iter().all(|p| p.size > 0.0 && p.mark > 0.0));
+        let none = v.account(&Pubkey::from_base58("11111111111111111111111111111111").unwrap()).await;
+        assert!(matches!(none, Err(Error::NotOnboarded)), "{none:?}");
+        let missing = v.order_status(&Pubkey::from_base58(PUBLIC).unwrap(), "00000000-0000-0000-0000-000000000000").await.unwrap();
+        assert!(missing.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn ws_book_snapshot() {
+        let v = p();
+        let (stx, srx) = watch::channel(vec![Subscription::Book { symbol: "SOL".into() }]);
+        let (tx, mut rx) = mpsc::channel(64);
+        let run = tokio::spawn(async move { v.run(srx, tx).await });
+        let got = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(e) = rx.recv().await {
+                if let Event::Book { market_id, book } = e {
+                    return (market_id, book);
+                }
+            }
+            panic!("closed");
+        })
+        .await
+        .expect("book within 15s");
+        assert_eq!(got.0, "pacifica:SOL");
+        assert_eq!(got.1.bids.len(), 10);
+        drop(stx);
+        drop(rx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), run).await;
+    }
+}

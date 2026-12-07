@@ -1,0 +1,479 @@
+//! Pacifica JSON → desk-model shapes. All Pacifica money fields are decimal strings.
+
+use std::collections::HashMap;
+
+use desk_model::{
+    Book, Candle, Decimal, Error, Level, Market, MarketKind, OrderResult, OrderStatus, Position,
+    Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
+};
+use rust_decimal::prelude::ToPrimitive;
+use serde_json::Value;
+
+const V: VenueId = VenueId::Pacifica;
+
+pub(crate) fn num(v: &Value, k: &str) -> Option<f64> {
+    match v.get(k)? {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+}
+
+pub(crate) fn dec(v: &Value, k: &str) -> Option<Decimal> {
+    match v.get(k)? {
+        Value::String(s) => s.parse().ok(),
+        Value::Number(n) => n.to_string().parse().ok(),
+        _ => None,
+    }
+}
+
+fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)?.as_str()
+}
+
+fn arr(v: &Value) -> Result<&Vec<Value>> {
+    v.as_array().ok_or_else(|| Error::Decode(format!("want array, got {}", short(v))))
+}
+
+fn short(v: &Value) -> String {
+    v.to_string().chars().take(200).collect()
+}
+
+/// Exact market metadata kept for order rounding.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MarketMeta {
+    pub symbol: String,
+    pub tick: Decimal,
+    pub min_tick: Decimal,
+    pub max_tick: Decimal,
+    pub lot: Decimal,
+    pub max_leverage: u32,
+    pub min_order_usd: Decimal,
+    pub max_order_usd: Decimal,
+}
+
+/// `/info` → perps only (`instrument_type == "perpetual"`; spot rows like `SOL-USDC` dropped).
+/// A row with an unreadable field is skipped, not fatal for the whole list.
+pub(crate) fn markets(data: &Value) -> Result<Vec<MarketMeta>> {
+    Ok(arr(data)?
+        .iter()
+        .filter(|r| str_of(r, "instrument_type").is_none_or(|t| t == "perpetual"))
+        .filter_map(|r| {
+            let m = market_row(r);
+            if m.is_none() {
+                tracing::warn!(row = %short(r), "pacifica: skipping unreadable market");
+            }
+            m
+        })
+        .collect())
+}
+
+fn market_row(r: &Value) -> Option<MarketMeta> {
+    let tick = dec(r, "tick_size").filter(|d| *d > Decimal::ZERO)?;
+    let lot = dec(r, "lot_size").filter(|d| *d > Decimal::ZERO)?;
+    Some(MarketMeta {
+        symbol: str_of(r, "symbol")?.to_string(),
+        tick,
+        min_tick: dec(r, "min_tick").unwrap_or(Decimal::ZERO),
+        max_tick: dec(r, "max_tick").unwrap_or(Decimal::MAX),
+        lot,
+        max_leverage: r.get("max_leverage")?.as_u64()? as u32,
+        min_order_usd: dec(r, "min_order_size").unwrap_or(Decimal::TEN),
+        max_order_usd: dec(r, "max_order_size").unwrap_or(Decimal::MAX),
+    })
+}
+
+impl MarketMeta {
+    pub fn to_model(&self) -> Market {
+        Market {
+            id: Market::make_id(V, &self.symbol),
+            venue: V,
+            kind: MarketKind::Perp,
+            symbol: self.symbol.clone(),
+            name: format!("{}-PERP", self.symbol),
+            decimals: self.tick.normalize().scale(),
+            tick: self.tick.to_f64().unwrap_or(0.0),
+            lot: self.lot.to_f64(),
+            // Pacifica's minimum is USD notional (min_order_size, enforced at order time);
+            // the smallest base size is one lot.
+            min_size: self.lot.to_f64(),
+            max_leverage: Some(self.max_leverage),
+            event_id: None,
+        }
+    }
+}
+
+/// `/info/prices` or WS `prices` row → Ticker. Funding is per-hour; positive = longs pay.
+/// Pacifica has no 24h high/low; they are 0.
+pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
+    let symbol = str_of(r, "symbol")?;
+    let mark = num(r, "mark")?;
+    let yesterday = num(r, "yesterday_price").unwrap_or(-1.0);
+    let funding = num(r, "funding");
+    Some(Ticker {
+        market_id: Market::make_id(V, symbol),
+        last: mark,
+        change24h: if yesterday > 0.0 { mark / yesterday - 1.0 } else { 0.0 },
+        high24h: 0.0,
+        low24h: 0.0,
+        volume24h: num(r, "volume_24h").unwrap_or(0.0),
+        funding_long: funding,
+        funding_short: funding.map(|f| -f),
+        updated_at: r.get("timestamp").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+/// `open_interest` is base units despite the docs saying USD (live + Kimia) → × mark.
+pub(crate) fn open_interest_usd(r: &Value) -> Option<f64> {
+    Some(num(r, "open_interest")? * num(r, "mark")?)
+}
+
+pub(crate) fn marks(prices: &Value) -> HashMap<String, f64> {
+    prices
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((str_of(r, "symbol")?.to_string(), num(r, "mark")?)))
+        .collect()
+}
+
+/// REST `/book` data or WS `book` data: `{s, l:[[bids],[asks]], t, li?}`.
+pub(crate) fn book(d: &Value) -> Result<Book> {
+    let sides = d.get("l").and_then(Value::as_array).filter(|l| l.len() == 2).ok_or_else(|| Error::Decode(format!("book: {}", short(d))))?;
+    let levels = |side: &Value| -> Result<Vec<Level>> {
+        arr(side)?
+            .iter()
+            .map(|l| {
+                Ok(Level {
+                    price: num(l, "p").ok_or_else(|| Error::Decode("book level p".into()))?,
+                    size: num(l, "a").ok_or_else(|| Error::Decode("book level a".into()))?,
+                    venue: V,
+                })
+            })
+            .collect()
+    };
+    Ok(Book { bids: levels(&sides[0])?, asks: levels(&sides[1])?, updated_at: d.get("t").and_then(Value::as_i64).unwrap_or(0) })
+}
+
+/// `/kline` row or WS `candle` data: `{t (ms), o, h, l, c, v}`.
+pub(crate) fn candle(r: &Value) -> Result<Candle> {
+    let g = |k| num(r, k).ok_or_else(|| Error::Decode(format!("candle {k}: {}", short(r))));
+    Ok(Candle {
+        time: r.get("t").and_then(Value::as_i64).ok_or_else(|| Error::Decode("candle t".into()))? / 1000,
+        open: g("o")?,
+        high: g("h")?,
+        low: g("l")?,
+        close: g("c")?,
+        volume: g("v")?,
+    })
+}
+
+pub(crate) fn candles(data: &Value) -> Result<Vec<Candle>> {
+    arr(data)?.iter().map(candle).collect()
+}
+
+/// Account summary in one shape for REST `/account` and WS `account_info`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Info {
+    pub equity: f64,
+    pub balance: f64,
+    pub available: f64,
+    pub margin_used: f64,
+}
+
+pub(crate) fn info_rest(d: &Value) -> Info {
+    Info {
+        equity: num(d, "account_equity").unwrap_or(0.0),
+        balance: num(d, "balance").unwrap_or(0.0),
+        available: num(d, "available_to_spend").unwrap_or(0.0),
+        margin_used: num(d, "total_margin_used").unwrap_or(0.0),
+    }
+}
+
+pub(crate) fn info_ws(d: &Value) -> Info {
+    Info {
+        equity: num(d, "ae").unwrap_or(0.0),
+        balance: num(d, "b").unwrap_or(0.0),
+        available: num(d, "as").unwrap_or(0.0),
+        margin_used: num(d, "mu").unwrap_or(0.0),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pos {
+    pub symbol: String,
+    pub long: bool,
+    pub amount: f64,
+    pub entry: f64,
+    pub margin: f64,
+    pub isolated: bool,
+    pub liq: Option<f64>,
+}
+
+fn side_long(s: Option<&str>, row: &Value) -> Result<bool> {
+    match s {
+        Some("bid") => Ok(true),
+        Some("ask") => Ok(false),
+        _ => Err(Error::Decode(format!("position side: {}", short(row)))),
+    }
+}
+
+/// REST `/positions` rows.
+pub(crate) fn positions_rest(data: &Value) -> Result<Vec<Pos>> {
+    arr(data)?
+        .iter()
+        .map(|r| {
+            Ok(Pos {
+                symbol: str_of(r, "symbol").ok_or_else(|| Error::Decode("position symbol".into()))?.to_string(),
+                long: side_long(str_of(r, "side"), r)?,
+                amount: num(r, "amount").unwrap_or(0.0),
+                entry: num(r, "entry_price").unwrap_or(0.0),
+                margin: num(r, "margin").unwrap_or(0.0),
+                isolated: r.get("isolated").and_then(Value::as_bool).unwrap_or(false),
+                liq: num(r, "liquidation_price"),
+            })
+        })
+        .collect()
+}
+
+/// WS `account_positions` rows: `{s,d,a,p,m,i,l}`.
+pub(crate) fn positions_ws(data: &Value) -> Result<Vec<Pos>> {
+    arr(data)?
+        .iter()
+        .map(|r| {
+            Ok(Pos {
+                symbol: str_of(r, "s").ok_or_else(|| Error::Decode("position s".into()))?.to_string(),
+                long: side_long(str_of(r, "d"), r)?,
+                amount: num(r, "a").unwrap_or(0.0),
+                entry: num(r, "p").unwrap_or(0.0),
+                margin: num(r, "m").unwrap_or(0.0),
+                isolated: r.get("i").and_then(Value::as_bool).unwrap_or(false),
+                liq: num(r, "l"),
+            })
+        })
+        .collect()
+}
+
+/// `/account/settings` → per-symbol leverage. Markets left at default (max) are omitted
+/// by the venue. `data` is an object; leverage may be a number or a string.
+pub(crate) fn leverages(settings: &Value) -> HashMap<String, f64> {
+    settings
+        .get("margin_settings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some((str_of(r, "symbol")?.to_string(), num(r, "leverage")?)))
+        .collect()
+}
+
+/// Everything needed to build a full account snapshot.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccountState {
+    pub info: Info,
+    pub positions: Vec<Pos>,
+    pub marks: HashMap<String, f64>,
+    /// Effective leverage per symbol (settings, else market max).
+    pub leverage: HashMap<String, f64>,
+}
+
+impl AccountState {
+    pub fn snapshot(&self) -> VenueAccount {
+        let positions: Vec<Position> = self
+            .positions
+            .iter()
+            .filter(|p| p.amount > 0.0)
+            .map(|p| {
+                let mark = self.marks.get(&p.symbol).copied().unwrap_or(p.entry);
+                let sign = if p.long { 1.0 } else { -1.0 };
+                let u_pnl = (mark - p.entry) * p.amount * sign;
+                let margin = if p.isolated {
+                    p.margin
+                } else {
+                    // Cross: initial margin at the symbol's leverage.
+                    self.leverage.get(&p.symbol).filter(|l| **l > 0.0).map_or(0.0, |l| p.amount * mark / l)
+                };
+                Position {
+                    venue: V,
+                    kind: MarketKind::Perp,
+                    symbol: p.symbol.clone(),
+                    side: if p.long { Side::Long } else { Side::Short },
+                    size: p.amount,
+                    entry: p.entry,
+                    mark,
+                    u_pnl,
+                    margin,
+                    // Venue reports nonsense (negative) when liquidation is unreachable.
+                    liq_px: p.liq.filter(|l| *l > 0.0),
+                    equity_usd: margin + u_pnl,
+                }
+            })
+            .collect();
+        VenueAccount {
+            venue: V,
+            status: VenueStatus::Ok,
+            equity_usd: self.info.equity,
+            u_pnl: positions.iter().map(|p| p.u_pnl).sum(),
+            positions,
+            collateral_usd: Some(self.info.balance),
+            available_usd: Some(self.info.available),
+            margin_used_usd: Some(self.info.margin_used),
+        }
+    }
+}
+
+/// Finds `client_id` in `/orders` (open) rows.
+pub(crate) fn open_order(data: &Value, client_id: &str) -> Option<OrderResult> {
+    let r = data.as_array()?.iter().find(|r| str_of(r, "client_order_id") == Some(client_id))?;
+    let filled = num(r, "filled_amount").unwrap_or(0.0);
+    Some(OrderResult {
+        client_id: client_id.to_string(),
+        venue_order_id: r.get("order_id").map(id_string),
+        status: if filled > 0.0 { OrderStatus::PartiallyFilled } else { OrderStatus::Open },
+        filled_size: filled,
+        avg_price: None,
+        tx_signature: None,
+        message: None,
+    })
+}
+
+/// Finds `client_id` in `/orders/history` rows.
+pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult> {
+    let r = data.as_array()?.iter().find(|r| str_of(r, "client_order_id") == Some(client_id))?;
+    let status = match str_of(r, "order_status") {
+        Some("filled") => OrderStatus::Filled,
+        Some("partially_filled") => OrderStatus::PartiallyFilled,
+        Some("cancelled") => OrderStatus::Cancelled,
+        Some("rejected") => OrderStatus::Rejected,
+        _ => OrderStatus::Open,
+    };
+    Some(OrderResult {
+        client_id: client_id.to_string(),
+        venue_order_id: r.get("order_id").map(id_string),
+        status,
+        filled_size: num(r, "filled_amount").unwrap_or(0.0),
+        avg_price: num(r, "average_filled_price").filter(|p| *p > 0.0),
+        tx_signature: None,
+        message: str_of(r, "reason").map(str::to_string),
+    })
+}
+
+fn id_string(v: &Value) -> String {
+    v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_markets_perps_only() {
+        let d = json!([
+            {"symbol":"SOL","tick_size":"0.01","min_tick":"0","max_tick":"1000000","lot_size":"0.01","max_leverage":20,"isolated_only":false,"min_order_size":"10","max_order_size":"1000000","instrument_type":"perpetual"},
+            {"symbol":"kBONK","tick_size":"0.000001","lot_size":"1","max_leverage":10,"min_order_size":"10","max_order_size":"1000000","instrument_type":"perpetual"},
+            {"symbol":"SOL-USDC","tick_size":"0.01","lot_size":"0.01","max_leverage":1,"instrument_type":"spot"},
+            {"symbol":"BAD","tick_size":"","lot_size":"1","max_leverage":5}
+        ]);
+        let m = markets(&d).unwrap();
+        assert_eq!(m.len(), 2);
+        let sol = m[0].to_model();
+        assert_eq!(sol.id, "pacifica:SOL");
+        assert_eq!(sol.name, "SOL-PERP");
+        assert_eq!(sol.decimals, 2);
+        assert_eq!(sol.tick, 0.01);
+        assert_eq!(sol.max_leverage, Some(20));
+        assert_eq!(m[1].to_model().decimals, 6);
+        assert_eq!(m[1].symbol, "kBONK");
+    }
+
+    #[test]
+    fn parses_ticker_and_oi() {
+        let r = json!({"funding":"0.0000125","mark":"110","mid":"110","next_funding":"0.0000125","open_interest":"2","oracle":"110","symbol":"SOL","timestamp":1796652765234i64,"volume_24h":"5705.5","yesterday_price":"100"});
+        let t = ticker(&r).unwrap();
+        assert_eq!(t.market_id, "pacifica:SOL");
+        assert!((t.change24h - 0.1).abs() < 1e-12);
+        assert_eq!(t.funding_long, Some(0.0000125));
+        assert_eq!(t.funding_short, Some(-0.0000125));
+        assert_eq!(t.updated_at, 1796652765234);
+        assert_eq!(open_interest_usd(&r), Some(220.0));
+        // Testnet sends yesterday_price "-1".
+        let r = json!({"symbol":"X","mark":"1","yesterday_price":"-1"});
+        assert_eq!(ticker(&r).unwrap().change24h, 0.0);
+    }
+
+    #[test]
+    fn parses_book_and_candles() {
+        let d = json!({"s":"SOL","l":[[{"p":"61.03","a":"791.05","n":16},{"p":"61.02","a":"1","n":1}],[{"p":"61.04","a":"70.66","n":2}]],"t":1796652792419i64,"li":18051941224i64});
+        let b = book(&d).unwrap();
+        assert_eq!(b.bids[0].price, 61.03);
+        assert_eq!(b.bids[1].size, 1.0);
+        assert_eq!(b.asks[0].price, 61.04);
+        assert_eq!(b.updated_at, 1796652792419);
+        assert!(book(&json!({"l":[[]]})).is_err());
+        let c = candles(&json!([{"t":1796601600000i64,"T":1796605200000i64,"s":"SOL","i":"1h","o":"61.13","c":"60.75","h":"61.36","l":"60.75","v":"836.36","n":345}])).unwrap();
+        assert_eq!(c[0].time, 1796601600);
+        assert_eq!(c[0].close, 60.75);
+    }
+
+    #[test]
+    fn builds_account_snapshot() {
+        let info = info_rest(&json!({"balance":"1000","account_equity":"1050","available_to_spend":"900","total_margin_used":"150"}));
+        let rest = positions_rest(&json!([
+            {"symbol":"BTC","side":"bid","amount":"0.5","entry_price":"100","margin":"0","isolated":false,"liquidation_price":"-1696364.1"},
+            {"symbol":"SOL","side":"ask","amount":"10","entry_price":"60","margin":"40","isolated":true,"liquidation_price":"70"}
+        ])).unwrap();
+        let ws = positions_ws(&json!([
+            {"s":"BTC","d":"bid","a":"0.5","p":"100","m":"0","f":"-1","i":false,"l":"-1696364.1","t":1,"li":2},
+            {"s":"SOL","d":"ask","a":"10","p":"60","m":"40","i":true,"l":"70"}
+        ])).unwrap();
+        assert_eq!(rest, ws);
+        assert_eq!(info_ws(&json!({"b":"1000","ae":"1050","as":"900","mu":"150"})), info);
+        let st = AccountState {
+            info,
+            positions: rest,
+            marks: HashMap::from([("BTC".into(), 110.0), ("SOL".into(), 58.0)]),
+            leverage: HashMap::from([("BTC".into(), 5.0)]),
+        };
+        let a = st.snapshot();
+        assert_eq!(a.equity_usd, 1050.0);
+        assert_eq!(a.available_usd, Some(900.0));
+        let btc = &a.positions[0];
+        assert_eq!(btc.side, Side::Long);
+        assert_eq!(btc.u_pnl, 5.0);
+        assert_eq!(btc.margin, 11.0); // 0.5 * 110 / 5
+        assert_eq!(btc.liq_px, None);
+        let sol = &a.positions[1];
+        assert_eq!(sol.side, Side::Short);
+        assert_eq!(sol.u_pnl, 20.0);
+        assert_eq!(sol.margin, 40.0);
+        assert_eq!(sol.liq_px, Some(70.0));
+        assert_eq!(a.u_pnl, 25.0);
+        assert!(positions_rest(&json!([{"symbol":"X","side":"long"}])).is_err());
+    }
+
+    #[test]
+    fn reads_leverage_settings_object() {
+        let l = leverages(&json!({"can_rfq":false,"margin_settings":[{"symbol":"BTC","isolated":false,"leverage":10},{"symbol":"ETH","leverage":"3"}],"spot_settings":[]}));
+        assert_eq!(l["BTC"], 10.0);
+        assert_eq!(l["ETH"], 3.0);
+    }
+
+    #[test]
+    fn finds_orders_by_client_id() {
+        let open = json!([{"order_id":15448263965i64,"client_order_id":"a","symbol":"BTC","initial_amount":"1","filled_amount":"0.2"}]);
+        let o = open_order(&open, "a").unwrap();
+        assert_eq!(o.status, OrderStatus::PartiallyFilled);
+        assert_eq!(o.venue_order_id.as_deref(), Some("15448263965"));
+        assert!(open_order(&open, "b").is_none());
+        let hist = json!([
+            {"order_id":8,"client_order_id":"b","order_status":"rejected","filled_amount":"0","average_filled_price":"0","reason":"self_trade_prevented"},
+            {"order_id":7,"client_order_id":"a","order_status":"filled","filled_amount":"0.5","average_filled_price":"101.5"}
+        ]);
+        let a = history_order(&hist, "a").unwrap();
+        assert_eq!((a.status, a.filled_size, a.avg_price), (OrderStatus::Filled, 0.5, Some(101.5)));
+        let b = history_order(&hist, "b").unwrap();
+        assert_eq!(b.status, OrderStatus::Rejected);
+        assert_eq!(b.avg_price, None);
+        assert_eq!(b.message.as_deref(), Some("self_trade_prevented"));
+    }
+}
