@@ -205,12 +205,13 @@ async fn guard_blocks_tx_taking_more_than_deposit() {
 #[tokio::test]
 async fn guard_blocks_authority_and_other_mint_drains() {
     let signer = FakeSigner::new(1);
-    let cases: Vec<(&str, Box<dyn Fn(&mut Sc)>)> = vec![
-        ("other mint drained", Box::new(|s| s.take_other = 1)),
-        ("wallet reassigned", Box::new(|s| s.wallet_owner_after = "AssignedProgram1111111111111111111111111111")),
-        ("token owner changed", Box::new(|s| s.token_owner_after = Some(ATTACKER))),
-        ("delegate approved", Box::new(|s| s.delegate_after = Some(ATTACKER))),
-        ("close authority set", Box::new(|s| s.close_authority_after = Some(ATTACKER))),
+    type Tamper = fn(&mut Sc);
+    let cases: [(&str, Tamper); 5] = [
+        ("other mint drained", |s| s.take_other = 1),
+        ("wallet reassigned", |s| s.wallet_owner_after = "AssignedProgram1111111111111111111111111111"),
+        ("token owner changed", |s| s.token_owner_after = Some(ATTACKER)),
+        ("delegate approved", |s| s.delegate_after = Some(ATTACKER)),
+        ("close authority set", |s| s.close_authority_after = Some(ATTACKER)),
     ];
     for (name, tamper) in cases {
         let mut sc = Sc::new(signer.pubkey());
