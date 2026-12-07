@@ -10,10 +10,11 @@ import orderTicket from "@/widgets/order-ticket";
 import news from "@/widgets/news";
 import eventCard from "@/widgets/event-card";
 import openOrders from "@/widgets/open-orders";
+import eventExplorer from "@/widgets/event-explorer";
 
 /** type → module. Built in v1. */
 export const REGISTRY: Partial<Record<WidgetType, AnyWidgetModule>> = Object.fromEntries(
-  [marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, news, eventCard, openOrders].map((m) => [m.type, m]),
+  [marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, news, eventCard, openOrders, eventExplorer].map((m) => [m.type, m]),
 );
 
 /** All 18 agreed types (vault Widgets.md); unbuilt ones show "Coming soon" in the palette. */
