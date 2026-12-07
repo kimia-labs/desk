@@ -57,13 +57,8 @@ export async function activatePhoenix() {
 
 export async function approvePacificaKey() {
   if (!(await run("Approve Pacifica trading key", () => source.pacificaBindAgent()))) return;
+  useUi.getState().setVenueGate("pacifica", null);
   // key is bound either way; a failed refresh just leaves the old status
   await source.walletStatus().then(setWallet, () => {});
   toast.success("Pacifica trading key approved");
-}
-
-// ponytail: mock deposit is a toast; the real flow (amount + transfer) lands with the Pacifica deposit command
-export function depositPacifica() {
-  useUi.getState().setVenueGate("pacifica", null);
-  toast.info("Deposit: send USDC to your Pacifica account from your wallet (mock)");
 }

@@ -14,7 +14,7 @@ import { formatCents, formatNumber, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, depositPacifica } from "@/lib/venueSetup";
+import { BETA_CODE, PACIFICA_DEPOSIT_BLOCKED, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
@@ -537,6 +537,7 @@ function CheckingStatus({ stale, refreshing, onRefresh }: { stale: boolean; refr
 /** Venue said not_onboarded: the one-time setup replaces the submit button. */
 function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean }) {
   const [running, setRunning] = useState(false);
+  const agent = useAccount((s) => s.wallet.pacificaAgent);
   const go = async (action: () => unknown) => {
     setRunning(true);
     await action();
@@ -561,13 +562,24 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
       </div>
     );
   }
+  if (venue === "pacifica" && !agent) {
+    return (
+      <div className="flex flex-col gap-1.5">
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled={running} onClick={() => go(approvePacificaKey)}>
+          {running && <IconLoader2 className="animate-spin" aria-hidden />}
+          Approve trading key
+        </Button>
+        <p className="text-center text-[11px] text-muted-foreground">One-time. Lets Desk sign Pacifica orders without your main key.</p>
+      </div>
+    );
+  }
   if (venue === "pacifica") {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" onClick={depositPacifica}>
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled title={PACIFICA_DEPOSIT_BLOCKED}>
           Deposit to Pacifica
         </Button>
-        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral before your first trade.</p>
+        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first. {PACIFICA_DEPOSIT_BLOCKED}.</p>
       </div>
     );
   }
