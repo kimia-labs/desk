@@ -214,7 +214,8 @@ impl Phoenix {
                     if let Some(err) = v["meta"]["err"].as_object() {
                         return Ok(rejected(client_id, &s.sig, &serde_json::Value::Object(err.clone()).to_string()));
                     }
-                    let f = tx::parse_fills(&v, tx::client_order_id(client_id))?;
+                    let f = tx::parse_fills(&v, tx::client_order_id(client_id))
+                        .map_err(|e| Error::Unknown(format!("{} landed, events unreadable: {e}", s.sig)))?;
                     return Ok(tx::fills_to_result(&f, &u, s.lots, client_id, &s.sig));
                 }
                 _ => tokio::time::sleep(Duration::from_secs(1)).await,
