@@ -1,0 +1,447 @@
+//! Command-layer tests: fake venues, fake setup, real `Keystore` over an in-memory vault. No network.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use desk_model::*;
+use desk_signer::{Keystore, Secret, SystemClock, Vault};
+use serde_json::json;
+use tokio::sync::{mpsc, watch};
+
+use crate::app::{App, Setup};
+use crate::dto::*;
+
+#[derive(Default)]
+struct FakeVault(Mutex<HashMap<String, Vec<u8>>>);
+
+impl Vault for FakeVault {
+    fn get(&self, account: &str) -> Result<Option<Secret<Vec<u8>>>> {
+        Ok(self.0.lock().unwrap().get(account).cloned().map(Secret::new))
+    }
+    fn set(&self, account: &str, data: &[u8]) -> Result<()> {
+        self.0.lock().unwrap().insert(account.into(), data.to_vec());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<()> {
+        self.0.lock().unwrap().remove(account);
+        Ok(())
+    }
+    fn seal(&self, plain: &[u8]) -> Result<Secret<Vec<u8>>> {
+        Ok(Secret::new(plain.to_vec()))
+    }
+    fn open(&self, blob: &[u8], _reason: &str) -> Result<Secret<Vec<u8>>> {
+        Ok(Secret::new(blob.to_vec()))
+    }
+}
+
+struct FakeVenue {
+    id: VenueId,
+    /// First N `run` calls fail.
+    fail_runs: usize,
+    runs: AtomicUsize,
+    subs: Mutex<Vec<Subscription>>,
+    signed_by: Mutex<Vec<Pubkey>>,
+}
+
+fn venue(id: VenueId, fail_runs: usize) -> Arc<FakeVenue> {
+    Arc::new(FakeVenue { id, fail_runs, runs: AtomicUsize::new(0), subs: Mutex::default(), signed_by: Mutex::default() })
+}
+
+fn acct(venue: VenueId, equity: f64) -> VenueAccount {
+    VenueAccount {
+        venue,
+        status: VenueStatus::Ok,
+        equity_usd: equity,
+        u_pnl: 1.0,
+        positions: vec![],
+        open_orders: vec![],
+        collateral_usd: None,
+        available_usd: None,
+        margin_used_usd: None,
+    }
+}
+
+#[async_trait]
+impl Venue for FakeVenue {
+    fn id(&self) -> VenueId {
+        self.id
+    }
+    async fn markets(&self) -> Result<Vec<Market>> {
+        Ok(vec![])
+    }
+    async fn tickers(&self) -> Result<Vec<Ticker>> {
+        Ok(vec![])
+    }
+    async fn book(&self, _: &str) -> Result<Book> {
+        Err(Error::RateLimited { retry_after_ms: 1500 })
+    }
+    async fn candles(&self, _: &str, _: &str, _: i64, _: i64) -> Result<Vec<Candle>> {
+        Ok(vec![])
+    }
+    async fn account(&self, _: &Pubkey) -> Result<VenueAccount> {
+        Ok(acct(self.id, 10.0))
+    }
+    async fn run(&self, mut subs: watch::Receiver<Vec<Subscription>>, _tx: mpsc::Sender<Event>) -> Result<()> {
+        if self.runs.fetch_add(1, Ordering::SeqCst) < self.fail_runs {
+            return Err(Error::Network("down".into()));
+        }
+        loop {
+            *self.subs.lock().unwrap() = subs.borrow_and_update().clone();
+            if subs.changed().await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+    async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
+        signer.sign(b"order", SignPurpose::Trade).await?;
+        self.signed_by.lock().unwrap().push(signer.pubkey());
+        Ok(OrderResult {
+            client_id: req.client_id.clone(),
+            venue_order_id: Some("1".into()),
+            status: OrderStatus::Filled,
+            filled_size: 1.0,
+            avg_price: Some(100.0),
+            tx_signature: None,
+            message: None,
+        })
+    }
+    async fn cancel_order(&self, _: &str, _: &str, signer: &dyn Signer) -> Result<()> {
+        self.signed_by.lock().unwrap().push(signer.pubkey());
+        Ok(())
+    }
+    async fn order_status(&self, _: &Pubkey, _: &str) -> Result<Option<OrderResult>> {
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct FakeSetup {
+    bind_fails: AtomicBool,
+    binds: Mutex<Vec<(Pubkey, Pubkey)>>,
+    main: Mutex<Option<Pubkey>>,
+}
+
+#[async_trait]
+impl Setup for Arc<FakeSetup> {
+    async fn phoenix_register(&self, main: &dyn Signer) -> Result<String> {
+        Ok(format!("reg:{}", main.pubkey()))
+    }
+    async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
+        main.sign(b"bind", SignPurpose::Approve).await?;
+        if self.bind_fails.load(Ordering::SeqCst) {
+            return Err(Error::Rejected { code: "x".into(), message: "no".into() });
+        }
+        self.binds.lock().unwrap().push((main.pubkey(), *agent));
+        Ok(())
+    }
+    fn pacifica_main(&self, main: Option<Pubkey>) {
+        *self.main.lock().unwrap() = main;
+    }
+    async fn jupiter_claim(&self, _: &str, _: &dyn Signer) -> Result<Option<String>> {
+        Ok(None)
+    }
+}
+
+type Events = Arc<Mutex<Vec<StreamEvent>>>;
+
+struct Rig {
+    app: Arc<App>,
+    venues: Vec<Arc<FakeVenue>>,
+    setup: Arc<FakeSetup>,
+    events: Events,
+    dir: std::path::PathBuf,
+}
+
+fn temp_dir() -> std::path::PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!("desk-app-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn rig_with(fail_runs: usize, keys: Keystore, dir: std::path::PathBuf) -> Rig {
+    let venues = vec![
+        venue(VenueId::Pacifica, fail_runs),
+        venue(VenueId::Phoenix, 0),
+        venue(VenueId::JupiterPredict, 0),
+    ];
+    let setup = Arc::new(FakeSetup::default());
+    let dyn_venues: Vec<Arc<dyn Venue>> = venues.iter().map(|v| v.clone() as Arc<dyn Venue>).collect();
+    let app = App::new(dyn_venues, Box::new(setup.clone()), keys, dir.clone());
+    let events: Events = Arc::default();
+    let sink = events.clone();
+    app.stream_open(Box::new(move |e| sink.lock().unwrap().push(e)));
+    Rig { app, venues, setup, events, dir }
+}
+
+fn keys() -> Keystore {
+    Keystore::new(Box::new(FakeVault::default()), Box::new(SystemClock))
+}
+
+fn rig() -> Rig {
+    rig_with(0, keys(), temp_dir())
+}
+
+fn req() -> OrderRequest {
+    OrderRequest {
+        client_id: "c1".into(),
+        symbol: "SOL".into(),
+        side: OrderSide::Buy,
+        outcome: None,
+        kind: OrderKind::Market { slippage_bps: Some(50) },
+        size: Size::Base(Decimal::ONE),
+        reduce_only: false,
+        leverage: None,
+    }
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+#[test]
+fn error_dto_maps_every_variant() {
+    let cases = [
+        (Error::Network("x".into()), "network"),
+        (Error::Timeout, "timeout"),
+        (Error::Http { status: 502, body: "bad".into() }, "http"),
+        (Error::RateLimited { retry_after_ms: 1500 }, "rate_limited"),
+        (Error::Rejected { code: "42".into(), message: "margin".into() }, "rejected"),
+        (Error::GeoBlocked, "geo_blocked"),
+        (Error::NotOnboarded, "not_onboarded"),
+        (Error::Auth("k".into()), "auth"),
+        (Error::Signer("cancelled".into()), "signer"),
+        (Error::Decode("d".into()), "decode"),
+        (Error::Unknown("u".into()), "unknown"),
+        (Error::Other("o".into()), "other"),
+    ];
+    for (e, kind) in cases {
+        let msg = e.to_string();
+        let v = serde_json::to_value(ErrorDto::from(e)).unwrap();
+        assert_eq!(v["kind"], kind);
+        assert_eq!(v["message"], msg);
+    }
+    let v = serde_json::to_value(ErrorDto::from(Error::Rejected { code: "42".into(), message: "m".into() })).unwrap();
+    assert_eq!(v, json!({"kind": "rejected", "message": "rejected (42): m", "code": "42"}));
+    let v = serde_json::to_value(ErrorDto::from(Error::RateLimited { retry_after_ms: 1500 })).unwrap();
+    assert_eq!(v["retryAfterMs"], 1500);
+    assert!(v.get("code").is_none());
+    let v = serde_json::to_value(ErrorDto::from(Error::Http { status: 502, body: "b".into() })).unwrap();
+    assert_eq!(v["code"], "502");
+}
+
+#[test]
+fn ipc_json_shapes() {
+    let ev = StreamEvent::from(Event::Book { market_id: "phoenix:SOL".into(), book: Book { bids: vec![], asks: vec![], updated_at: 5 } });
+    assert_eq!(
+        serde_json::to_value(ev).unwrap(),
+        json!({"type": "book", "data": {"marketId": "phoenix:SOL", "book": {"bids": [], "asks": [], "updatedAt": 5}}})
+    );
+    let ev = StreamEvent::from(Event::Status { venue: VenueId::JupiterPredict, status: VenueStatus::NeedsKey });
+    assert_eq!(serde_json::to_value(ev).unwrap(), json!({"type": "status", "data": {"venue": "jupiter_predict", "status": "needs_key"}}));
+    let subs: Vec<Sub> = serde_json::from_value(json!([
+        {"type": "ticker", "venue": "phoenix", "symbol": "SOL"},
+        {"type": "book", "venue": "merged", "symbol": "SOL", "depth": 10, "venues": ["pacifica"]},
+        {"type": "book", "venue": "pacifica", "symbol": "BTC"},
+        {"type": "candles", "venue": "pacifica", "symbol": "SOL", "interval": "1m"},
+    ]))
+    .unwrap();
+    assert_eq!(subs[1], Sub::Book { venue: BookVenue::Merged(Merged::Merged), symbol: "SOL".into(), depth: Some(10), venues: Some(vec![VenueId::Pacifica]) });
+    assert_eq!(subs[2], Sub::Book { venue: BookVenue::Venue(VenueId::Pacifica), symbol: "BTC".into(), depth: None, venues: None });
+    assert_eq!(serde_json::to_value(SecurityMode::Window { minutes: 15 }).unwrap(), json!({"mode": "window", "minutes": 15}));
+    let w = WalletStatus { kind: WalletKind::WatchOnly, pubkey: Some("x".into()), pacifica_agent: None };
+    assert_eq!(serde_json::to_value(w).unwrap(), json!({"kind": "watch_only", "pubkey": "x"}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn routes_subscriptions_and_wallet_accounts() {
+    let r = rig();
+    r.app.start();
+    r.app.stream_set(vec![
+        Sub::Ticker { venue: VenueId::Phoenix, symbol: "SOL".into() },
+        Sub::Ticker { venue: VenueId::Phoenix, symbol: "SOL".into() },
+        Sub::Book { venue: BookVenue::Merged(Merged::Merged), symbol: "ETH".into(), depth: None, venues: None },
+        Sub::Candles { venue: VenueId::JupiterPredict, symbol: "m1".into(), interval: "1h".into() },
+    ]);
+    settle().await;
+    let subs = |i: usize| r.venues[i].subs.lock().unwrap().clone();
+    let book = |s: &str| Subscription::Book { symbol: s.into() };
+    assert_eq!(subs(0), vec![book("ETH")]);
+    assert_eq!(subs(1), vec![Subscription::Ticker { symbol: "SOL".into() }, book("ETH")]);
+    assert_eq!(subs(2), vec![Subscription::Candles { symbol: "m1".into(), interval: "1h".into() }], "merged books are perps only");
+
+    let pk = "11111111111111111111111111111111";
+    let st = r.app.wallet_watch(pk.into()).await.unwrap();
+    assert_eq!(st.kind, WalletKind::WatchOnly);
+    settle().await;
+    let owner = Subscription::Account { owner: Pubkey::from_base58(pk).unwrap() };
+    for i in 0..3 {
+        assert_eq!(subs(i)[0], owner, "account streams for every venue");
+    }
+    r.app.stream_set(vec![Sub::Book { venue: BookVenue::Merged(Merged::Merged), symbol: "SOL".into(), depth: Some(5), venues: Some(vec![VenueId::Phoenix]) }]);
+    settle().await;
+    assert_eq!(subs(0), vec![owner.clone()]);
+    assert_eq!(subs(1), vec![owner, book("SOL")]);
+}
+
+#[test]
+fn merged_book_and_desk_events() {
+    let r = rig();
+    r.app.stream_set(vec![Sub::Book { venue: BookVenue::Merged(Merged::Merged), symbol: "SOL".into(), depth: Some(2), venues: None }]);
+    let lv = |price, venue| Level { price, size: 1.0, venue };
+    r.app.on_event(Event::Book { market_id: "phoenix:SOL".into(), book: Book { bids: vec![lv(99.0, VenueId::Phoenix)], asks: vec![lv(101.0, VenueId::Phoenix)], updated_at: 2 } });
+    r.app.on_event(Event::Book {
+        market_id: "pacifica:SOL".into(),
+        book: Book { bids: vec![lv(99.0, VenueId::Pacifica), lv(98.0, VenueId::Pacifica)], asks: vec![lv(100.5, VenueId::Pacifica)], updated_at: 3 },
+    });
+    r.app.on_event(Event::Book { market_id: "pacifica:BTC".into(), book: Book { bids: vec![], asks: vec![], updated_at: 4 } });
+    let merged: Vec<Book> = r
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Book(b) if b.market_id == "merged:SOL" => Some(b.book.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(merged.len(), 2);
+    let last = &merged[1];
+    assert_eq!(last.bids, vec![lv(99.0, VenueId::Pacifica), lv(99.0, VenueId::Phoenix)], "venue order, depth 2");
+    assert_eq!(last.asks, vec![lv(100.5, VenueId::Pacifica), lv(101.0, VenueId::Phoenix)]);
+    assert_eq!(last.updated_at, 3);
+
+    // Disconnected venue drops out of the merge.
+    r.app.on_event(Event::Status { venue: VenueId::Phoenix, status: VenueStatus::Disconnected });
+    r.app.on_event(Event::Book { market_id: "pacifica:SOL".into(), book: Book { bids: vec![], asks: vec![], updated_at: 6 } });
+    let ev = r.events.lock().unwrap().last().cloned().unwrap();
+    assert!(matches!(ev, StreamEvent::Book(b) if b.market_id == "merged:SOL" && b.book.asks.is_empty()));
+
+    // Accounts feed the desk; unchanged snapshots don't re-emit.
+    let desks = || r.events.lock().unwrap().iter().filter(|e| matches!(e, StreamEvent::Desk(_))).count();
+    let before = desks();
+    r.app.on_event(Event::Account(acct(VenueId::Pacifica, 50.0)));
+    r.app.on_event(Event::Account(acct(VenueId::Pacifica, 50.0)));
+    r.app.on_event(Event::Account(acct(VenueId::Phoenix, 25.0)));
+    assert_eq!(desks(), before + 2);
+    let d = r.app.desk();
+    assert_eq!(d.total_equity_usd, 75.0);
+    assert_eq!(d.u_pnl, 2.0);
+    assert_eq!(d.venues.len(), 3);
+}
+
+#[tokio::test]
+async fn trading_needs_a_signing_wallet() {
+    let r = rig();
+    let e = r.app.place_order(VenueId::Phoenix, &req()).await.unwrap_err();
+    assert!(matches!(e, Error::Signer(_)));
+    assert!(matches!(r.app.account(VenueId::Phoenix).await, Err(Error::Auth(_))));
+    assert_eq!(r.app.desk().venues[0].status, VenueStatus::NeedsKey);
+
+    r.app.wallet_watch("11111111111111111111111111111111".into()).await.unwrap();
+    for e in [
+        r.app.place_order(VenueId::Phoenix, &req()).await.unwrap_err(),
+        r.app.cancel_order(VenueId::Pacifica, "SOL", "1").await.unwrap_err(),
+        r.app.phoenix_register().await.unwrap_err(),
+        r.app.pacifica_bind_agent().await.unwrap_err(),
+        r.app.jupiter_claim("p").await.unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("watch-only"), "{e}");
+        assert_eq!(ErrorDto::from(e).kind, ErrorKind::Signer);
+    }
+    // Reads work for watch-only and feed the desk.
+    assert_eq!(r.app.account(VenueId::Phoenix).await.unwrap().equity_usd, 10.0);
+    assert_eq!(r.app.desk().total_equity_usd, 10.0);
+    assert_eq!(r.app.order_status(VenueId::Phoenix, "c1").await.unwrap(), None);
+    assert!(r.venues.iter().all(|v| v.signed_by.lock().unwrap().is_empty()));
+    assert!(matches!(ErrorDto::from(r.app.book(VenueId::Phoenix, "SOL").await.unwrap_err()), ErrorDto { kind: ErrorKind::RateLimited, retry_after_ms: Some(1500), .. }));
+}
+
+#[tokio::test]
+async fn orders_sign_with_main_or_pacifica_agent() {
+    let r = rig();
+    let st = r.app.wallet_create().await.unwrap();
+    assert_eq!(st.kind, WalletKind::Key);
+    let main = Pubkey::from_base58(st.pubkey.as_deref().unwrap()).unwrap();
+    assert_eq!(r.app.desk().venues[0].status, VenueStatus::Disconnected, "wallet set: waiting for data");
+
+    r.app.place_order(VenueId::Pacifica, &req()).await.unwrap();
+    assert_eq!(*r.venues[0].signed_by.lock().unwrap(), vec![main]);
+
+    // Failed bind: the new agent key is removed again.
+    r.setup.bind_fails.store(true, Ordering::SeqCst);
+    assert!(matches!(r.app.pacifica_bind_agent().await, Err(Error::Rejected { .. })));
+    assert_eq!(r.app.wallet_status().pacifica_agent, None);
+
+    r.setup.bind_fails.store(false, Ordering::SeqCst);
+    let st = r.app.pacifica_bind_agent().await.unwrap();
+    let agent = Pubkey::from_base58(st.pacifica_agent.as_deref().unwrap()).unwrap();
+    assert_eq!(*r.setup.binds.lock().unwrap(), vec![(main, agent)]);
+    assert_eq!(*r.setup.main.lock().unwrap(), Some(main));
+
+    r.app.place_order(VenueId::Pacifica, &req()).await.unwrap();
+    r.app.cancel_order(VenueId::Pacifica, "SOL", "1").await.unwrap();
+    r.app.place_order(VenueId::Phoenix, &req()).await.unwrap();
+    assert_eq!(*r.venues[0].signed_by.lock().unwrap(), vec![main, agent, agent]);
+    assert_eq!(*r.venues[1].signed_by.lock().unwrap(), vec![main]);
+    assert_eq!(r.app.phoenix_register().await.unwrap(), format!("reg:{main}"));
+
+    // Delete removes both keys and resets the desk.
+    r.app.on_event(Event::Account(acct(VenueId::Phoenix, 25.0)));
+    let st = r.app.wallet_delete().await.unwrap();
+    assert_eq!(st, WalletStatus { kind: WalletKind::None, pubkey: None, pacifica_agent: None });
+    assert_eq!(*r.setup.main.lock().unwrap(), None);
+    let d = r.app.desk();
+    assert_eq!(d.total_equity_usd, 0.0);
+    assert!(d.venues.iter().all(|v| v.status == VenueStatus::NeedsKey));
+    assert!(matches!(r.events.lock().unwrap().last(), Some(StreamEvent::Desk(_))));
+}
+
+#[tokio::test]
+async fn wallet_import_export_and_security_persist() {
+    let ks = keys();
+    let dir = temp_dir();
+    let r = rig_with(0, ks.clone(), dir.clone());
+    let made = r.app.wallet_create().await.unwrap();
+    let secret = r.app.wallet_export().await.unwrap();
+    assert!(r.app.wallet_import(secret.clone()).await.is_err(), "existing key is never overwritten");
+    r.app.wallet_delete().await.unwrap();
+    assert_eq!(r.app.wallet_import(secret).await.unwrap().pubkey, made.pubkey);
+
+    assert_eq!(r.app.security_get(), SecurityMode::EveryTrade);
+    assert!(r.app.security_set(SecurityMode::Window { minutes: 0 }).is_err());
+    r.app.security_set(SecurityMode::Window { minutes: 15 }).unwrap();
+    // Restart: mode and wallet come back.
+    let r2 = rig_with(0, Keystore::new(Box::new(FakeVault::default()), Box::new(SystemClock)), r.dir.clone());
+    assert_eq!(r2.app.security_get(), SecurityMode::Window { minutes: 15 });
+    let r3 = rig_with(0, ks, dir);
+    assert_eq!(r3.app.wallet_status().kind, WalletKind::Key);
+}
+
+#[tokio::test(start_paused = true)]
+async fn venue_run_restarts_with_backoff() {
+    let r = rig_with(3, keys(), temp_dir());
+    r.app.start();
+    let runs = || r.venues[0].runs.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(runs(), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await; // t=1.5: retried after 1s
+    assert_eq!(runs(), 2);
+    tokio::time::sleep(Duration::from_secs(1)).await; // t=2.5: next retry at t=3 (2s backoff)
+    assert_eq!(runs(), 2);
+    tokio::time::sleep(Duration::from_secs(5)).await; // t=7.5: retries at 3 and 7
+    assert_eq!(runs(), 4, "fourth run succeeds and stays up");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(runs(), 4);
+    let disconnects = r
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, StreamEvent::Status(s) if s.venue == VenueId::Pacifica && s.status == VenueStatus::Disconnected))
+        .count();
+    assert_eq!(disconnects, 3);
+}
