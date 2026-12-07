@@ -70,6 +70,8 @@ export interface DataSource {
   securitySet(mode: SecurityMode): Promise<void>;
   // venue setup
   phoenixRegister(): Promise<void>;
+  /** amount: decimal string. Resolves to the tx signature. */
+  phoenixFunds(direction: "deposit" | "withdraw", asset: "USDC" | "SOL", amount: string): Promise<string>;
   pacificaBindAgent(): Promise<void>;
   /** Rust code `beta_access_required` → redeem here */
   pacificaClaimAccess(code: string): Promise<void>;

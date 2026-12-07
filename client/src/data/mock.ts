@@ -535,6 +535,15 @@ export const mockSource: DataSource = {
     requireSigner();
     await sleep(800);
   },
+  async phoenixFunds(direction, asset, amount) {
+    requireSigner();
+    await sleep(800);
+    // shortcut: mock values SOL at $1; only the balance moving matters here
+    const delta = (direction === "deposit" ? 1 : -1) * Number(amount) - (asset === "USDC" && direction === "withdraw" ? 0.5 : 0);
+    if (collateral.phoenix + delta < 0) fail("rejected", "Insufficient collateral");
+    collateral.phoenix += delta;
+    return randomBase58(88);
+  },
   async pacificaBindAgent() {
     requireSigner();
     await sleep(800);

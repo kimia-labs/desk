@@ -42,6 +42,7 @@ export const tauriSource: DataSource = {
   securitySet: (mode) => call("security_set", { mode }),
 
   phoenixRegister: () => call("phoenix_register"),
+  phoenixFunds: (direction, asset, amount) => call(`phoenix_${direction}`, { asset, amount }),
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),

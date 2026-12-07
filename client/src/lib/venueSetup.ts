@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { source, toErrorDto } from "@/data/source";
+import { openExternal } from "@/lib/persist";
 import { authorize } from "@/lib/touchId";
 import { setWallet } from "@/store/account";
 import { useUi } from "@/store/ui";
@@ -19,6 +20,11 @@ async function run(what: string, command: () => Promise<void>): Promise<boolean>
     return true;
   } catch (e) {
     const err = toErrorDto(e);
+    // may still land: a blind retry could double-spend
+    if (err.kind === "unknown") {
+      toast.warning(`${what}: not confirmed yet. Check balances before retrying.`, { duration: Infinity });
+      return false;
+    }
     if (err.code === BETA_CODE) useUi.getState().setVenueGate("pacifica", "beta_required");
     toast.error(`${what} failed: ${err.message}`);
     return false;
@@ -39,6 +45,17 @@ export async function activatePhoenix() {
   if (!(await run("Activate Phoenix", () => source.phoenixRegister()))) return;
   useUi.getState().setVenueGate("phoenix", null);
   toast.success("Phoenix activated");
+}
+
+export type FundsAsset = "USDC" | "SOL";
+export const PHOENIX_FUNDS_NOTE = "USDC withdrawals pay a 0.50 USDC venue fee. Network fee is under 0.001 SOL.";
+
+export async function movePhoenixFunds(direction: "deposit" | "withdraw", asset: FundsAsset, amount: string): Promise<boolean> {
+  const what = `${direction === "deposit" ? "Deposit" : "Withdraw"} ${amount} ${asset}`;
+  let sig = "";
+  if (!(await run(what, async () => void (sig = await source.phoenixFunds(direction, asset, amount))))) return false;
+  toast.success(`${what}: confirmed`, { action: { label: "View tx", onClick: () => void openExternal(`https://solscan.io/tx/${sig}`) } });
+  return true;
 }
 
 export async function approvePacificaKey() {

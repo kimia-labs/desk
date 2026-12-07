@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_engine::{Accounts, merge_books};
 use desk_model::{
-    Book, Candle, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey,
-    Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent,
+    Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
 use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
 use tokio::sync::{mpsc, watch};
@@ -23,6 +23,14 @@ pub type Sink = Box<dyn Fn(StreamEvent) + Send + Sync>;
 #[async_trait]
 pub trait Setup: Send + Sync {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String>;
+    /// Phoenix collateral in (`deposit`) or out; returns the tx signature.
+    async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+        main: &dyn Signer,
+    ) -> Result<String>;
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()>;
     async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()>;
     /// Main account Pacifica orders go out for when signed by the agent key. None = sign as main.
@@ -561,6 +569,17 @@ impl App {
     pub async fn phoenix_register(&self) -> Result<String> {
         let s = self.signer(MAIN).await?;
         self.setup.phoenix_register(&s).await
+    }
+
+    /// Phoenix deposit/withdraw of "USDC" | "SOL". Returns the tx signature.
+    pub async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+    ) -> Result<String> {
+        let s = self.signer(MAIN).await?;
+        self.setup.phoenix_funds(deposit, asset, amount, &s).await
     }
 
     /// Create (or reuse) the `pacifica_agent` key and bind it to the main wallet.
