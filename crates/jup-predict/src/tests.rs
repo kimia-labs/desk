@@ -381,6 +381,7 @@ async fn sell_rounds_shares_down_and_targets_position() {
     assert_eq!(body["isBuy"], false);
     assert_eq!(body["positionPubkey"], "5yXyKEnUZzMkdS4DwG6zdmKMmtaYsK2v3wqEZy6R5FMP");
 
+    r.client_id = "c2".into();
     r.size = Size::Base(Decimal::from(300));
     let e = v.place_order(&r, &signer).await.unwrap_err();
     assert!(matches!(&e, Error::Rejected { code, .. } if code == "exceeds_position"), "{e:?}");
@@ -581,12 +582,12 @@ async fn rebuild_tracks_second_attempt_only() {
 
 #[tokio::test]
 async fn missing_order_pubkey_reconciles_by_signature() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::Ordering::SeqCst;
     let signer = FakeSigner::new(1);
     let inner = handler(Sc::new(signer.pubkey()));
-    let landed = std::sync::Arc::new(AtomicBool::new(true));
+    let status = std::sync::Arc::new(std::sync::Mutex::new(json!({"confirmationStatus": "confirmed", "err": null})));
     let height = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(100));
-    let (l2, h2) = (landed.clone(), height.clone());
+    let (s2, h2) = (status.clone(), height.clone());
     let f = serve(move |m: &str, p: &str, b: &Value| {
         let rpc = |r: Value| (200, json!({"jsonrpc": "2.0", "id": 1, "result": r}));
         match (m, p) {
@@ -595,11 +596,7 @@ async fn missing_order_pubkey_reconciles_by_signature() {
                 v.as_object_mut().unwrap().remove("order");
                 (200, v)
             }
-            (_, "/rpc") if b["method"] == "getSignatureStatuses" => rpc(if l2.load(SeqCst) {
-                json!({"value": [{"confirmationStatus": "confirmed", "err": null}]})
-            } else {
-                json!({"value": [null]})
-            }),
+            (_, "/rpc") if b["method"] == "getSignatureStatuses" => rpc(json!({"value": [*s2.lock().unwrap()]})),
             (_, "/rpc") if b["method"] == "getBlockHeight" => rpc(json!(h2.load(SeqCst))),
             _ => inner(m, p, b),
         }
@@ -612,9 +609,18 @@ async fn missing_order_pubkey_reconciles_by_signature() {
     assert_eq!(st.status, OrderStatus::Pending);
     assert_eq!(st.tx_signature, r.tx_signature);
     // not landed, blockhash still valid → still Pending (could land)
-    landed.store(false, SeqCst);
+    *status.lock().unwrap() = Value::Null;
     assert_eq!(v.order_status(&signer.pubkey(), "c1").await.unwrap().unwrap().status, OrderStatus::Pending);
-    // not landed and expired → proven absent
+    // expired but seen at processed → may still confirm, never absent
     height.store(2000, SeqCst);
+    *status.lock().unwrap() = json!({"confirmationStatus": "processed", "err": null});
+    assert!(matches!(v.order_status(&signer.pubkey(), "c1").await, Err(Error::Unknown(_))));
+    // not landed and expired → proven absent
+    *status.lock().unwrap() = Value::Null;
     assert_eq!(v.order_status(&signer.pubkey(), "c1").await.unwrap(), None);
+    // same client id again → rejected before anything is built
+    let n = f.calls("/orders").len();
+    let e = v.place_order(&buy("10"), &signer).await.unwrap_err();
+    assert!(matches!(e, Error::Rejected { ref code, .. } if code == "duplicate_client_id"), "{e:?}");
+    assert_eq!(f.calls("/orders").len(), n);
 }

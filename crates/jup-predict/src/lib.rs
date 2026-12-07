@@ -497,11 +497,14 @@ impl Venue for JupPredict {
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
-        let (body, guard) = self.plan_order(req, &signer.pubkey()).await?;
-        let (built, sig) = self
-            .submit(&Build::Order(body), signer, guard, Some(&req.client_id))
-            .await?
-            .ok_or_else(|| Error::Decode("order build returned no transaction".into()))?;
+        self.tracks.claim(&req.client_id)?;
+        let r = async {
+            let (body, guard) = self.plan_order(req, &signer.pubkey()).await?;
+            self.submit(&Build::Order(body), signer, guard, Some(&req.client_id)).await
+        }
+        .await;
+        self.tracks.release(&req.client_id);
+        let (built, sig) = r?.ok_or_else(|| Error::Decode("order build returned no transaction".into()))?;
         Ok(OrderResult {
             client_id: req.client_id.clone(),
             venue_order_id: built.order_pubkey,

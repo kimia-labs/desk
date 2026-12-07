@@ -96,6 +96,7 @@ impl Rpc {
     }
 
     /// `Some(Ok)` landed, `Some(Err)` landed with an error, `None` not seen yet.
+    /// Seen at "processed" only is `Error::Unknown`: may still confirm, never treat as absent.
     pub async fn signature_status(&self, sig: &str) -> Result<Option<std::result::Result<(), String>>> {
         let r = self.call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}])).await?;
         let s = &r["value"][0];
@@ -104,7 +105,7 @@ impl Rpc {
         }
         let conf = s["confirmationStatus"].as_str().unwrap_or_default();
         if conf != "confirmed" && conf != "finalized" {
-            return Ok(None);
+            return Err(Error::Unknown(format!("{sig}: seen at {conf:?} only")));
         }
         Ok(Some(if s["err"].is_null() { Ok(()) } else { Err(s["err"].to_string()) }))
     }
