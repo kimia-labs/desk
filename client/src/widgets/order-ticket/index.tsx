@@ -5,7 +5,6 @@ import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
@@ -92,7 +91,6 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const [unit, setUnit] = useState<"base" | "usd">("base");
   const [leverage, setLeverage] = useState(5);
   const [reduceOnly, setReduceOnly] = useState(false);
-  const [tpsl, setTpsl] = useState(false);
   const [amountInput, setAmountInput] = useState("");
   const [reviewOpen, setReviewOpen] = useState(false);
   // One order at a time. "checking" = venue never confirmed (ErrorDto unknown): it may have
@@ -424,17 +422,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 </SelectContent>
               </Select>
             </div>
-            <div className="flex items-center gap-3">
-              <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
-              <CheckField id={`${id}-tpsl`} label="TP/SL" checked={tpsl} onChange={setTpsl} />
-            </div>
+            <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
           </div>
-          {tpsl && (
-            <div className="grid grid-cols-2 gap-2">
-              <Input aria-label="Take profit price" placeholder="TP price" inputMode="decimal" className="h-8 font-mono" />
-              <Input aria-label="Stop loss price" placeholder="SL price" inputMode="decimal" className="h-8 font-mono" />
-            </div>
-          )}
         </>
       )}
 
@@ -572,7 +561,7 @@ function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
   return <p className="text-center text-[12px] text-muted-foreground">{VENUE_LABEL[venue]} account isn't set up yet.</p>;
 }
 
-/** Applies orderbook / event-card prefill sent on this ticket's link group (or to every ticket). */
+/** Applies orderbook / event-card prefill sent on this ticket's link group ("none" = unlinked tickets). */
 function useTicketIntent(p: {
   id: string;
   config: Config;
@@ -589,7 +578,8 @@ function useTicketIntent(p: {
   useEffect(() => {
     if (!intent || intent.nonce === seen.current) return;
     seen.current = intent.nonce;
-    if (intent.link !== link && intent.link !== "none") return;
+    // unlinked sender reaches only unlinked tickets; colour groups stay untouched
+    if (intent.link !== link) return;
     if (intent.market) {
       if (link === "none") useBoards.getState().updateWidget(id, { config: { ...config, market: intent.market } });
       else useBoards.getState().setLinkMarket(link, intent.market);

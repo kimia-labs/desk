@@ -12,7 +12,7 @@ import { useUi } from "@/store/ui";
 import { tickerSub, useSubs } from "@/data/connect";
 import type { WidgetModule } from "@/widgets/types";
 
-export type EventCardConfig = { market: MarketRef };
+export type EventCardConfig = { market?: MarketRef };
 
 const UNSUPPORTED = "Event card shows prediction markets";
 
@@ -114,7 +114,8 @@ function Settings() {
 const eventCard: WidgetModule<EventCardConfig> = {
   type: "event-card",
   title: "Event card",
-  defaultConfig: { market: { symbol: "sol-300-mar", venue: "jupiter_predict" } },
+  // no seed market: prediction ids differ per source; frame prompts to pick one
+  defaultConfig: {},
   defaultSize: { w: 4, h: 8 },
   minSize: { w: 3, h: 6 },
   Settings,

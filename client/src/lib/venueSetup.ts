@@ -31,7 +31,8 @@ export async function activatePhoenix() {
 
 export async function approvePacificaKey() {
   if (!(await run("Approve Pacifica trading key", () => source.pacificaBindAgent()))) return;
-  setWallet(await source.walletStatus());
+  // key is bound either way; a failed refresh just leaves the old status
+  await source.walletStatus().then(setWallet, () => {});
   toast.success("Pacifica trading key approved");
 }
 

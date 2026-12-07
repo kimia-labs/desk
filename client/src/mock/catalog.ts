@@ -104,16 +104,12 @@ export const MARKETS: Market[] = [
   ),
 ];
 
-export const MARKET_BY_ID = new Map(MARKETS.map((m) => [m.id, m]));
-
 /** Seed price per market id; perps share a base price across venues. */
 export function seedPrice(market: Market) {
   if (market.kind === "prediction") return PREDICTION_PRICES[market.symbol];
   const base = PERPS.find((p) => p.coin === market.symbol)!.price;
   return market.venue === "phoenix" ? base * 1.0004 : base;
 }
-
-export const WALLET_PUBKEY = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJ9fPq";
 
 /** Collateral (perps) or cash (predictions) per venue; positions add uPnL / value on top. */
 export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412 };
