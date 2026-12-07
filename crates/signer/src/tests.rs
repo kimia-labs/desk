@@ -4,11 +4,14 @@ use super::*;
 use ed25519_dalek::{Verifier, VerifyingKey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// Fake sealing: tag 1 = "strong" (xor), tag 2 = "weak/plain" (stale, like the dev fallback).
 #[derive(Default)]
 struct FakeVault {
     items: Mutex<HashMap<String, Vec<u8>>>,
     prompts: AtomicUsize,
     cancel: AtomicBool,
+    /// Runs inside `open`, i.e. while the "Touch ID sheet" is up.
+    during_open: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Vault for Arc<FakeVault> {
@@ -23,26 +26,31 @@ impl Vault for Arc<FakeVault> {
         guard(&self.items).remove(account);
         Ok(())
     }
-    fn seal(&self, seed: &Seed) -> Result<Secret<Vec<u8>>> {
-        Ok(Secret::new(seed.expose().iter().map(|b| b ^ 0x5a).collect()))
+    fn seal(&self, plain: &[u8]) -> Result<Secret<Vec<u8>>> {
+        Ok(Secret::new([1].into_iter().chain(plain.iter().map(|b| b ^ 0x5a)).collect()))
     }
-    fn open(&self, blob: &[u8], _reason: &str) -> Result<Seed> {
+    fn open(&self, blob: &[u8], _reason: &str) -> Result<Secret<Vec<u8>>> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
+        if let Some(f) = guard(&self.during_open).take() {
+            f();
+        }
         if self.cancel.load(Ordering::SeqCst) {
             return Err(Error::Signer("cancelled".into()));
         }
-        let mut s = [0u8; 32];
-        for (o, b) in s.iter_mut().zip(blob) {
-            *o = b ^ 0x5a;
-        }
-        Ok(Seed::new(s))
+        Ok(Secret::new(match blob[0] {
+            1 => blob[1..].iter().map(|b| b ^ 0x5a).collect(),
+            _ => blob[1..].to_vec(),
+        }))
+    }
+    fn stale(&self, blob: &[u8]) -> bool {
+        blob[0] == 2
     }
 }
 
-struct FakeClock(Arc<Mutex<Instant>>);
+struct FakeClock(Arc<Mutex<(Instant, SystemTime)>>);
 
 impl Clock for FakeClock {
-    fn now(&self) -> Instant {
+    fn now(&self) -> (Instant, SystemTime) {
         *guard(&self.0)
     }
 }
@@ -50,21 +58,34 @@ impl Clock for FakeClock {
 struct Rig {
     ks: Keystore,
     vault: Arc<FakeVault>,
-    time: Arc<Mutex<Instant>>,
+    time: Arc<Mutex<(Instant, SystemTime)>>,
 }
 
 impl Rig {
     fn new() -> Self {
         let vault = Arc::new(FakeVault::default());
-        let time = Arc::new(Mutex::new(Instant::now()));
+        let time = Arc::new(Mutex::new((Instant::now(), SystemTime::now())));
         let ks = Keystore::new(Box::new(vault.clone()), Box::new(FakeClock(time.clone())));
         Self { ks, vault, time }
     }
     fn prompts(&self) -> usize {
         self.vault.prompts.load(Ordering::SeqCst)
     }
+    /// Awake time passing: both clocks move.
     fn advance(&self, mins: u64) {
-        *guard(&self.time) += Duration::from_secs(mins * 60);
+        let mut t = guard(&self.time);
+        t.0 += Duration::from_secs(mins * 60);
+        t.1 += Duration::from_secs(mins * 60);
+    }
+    /// Mac asleep: monotonic clock frozen, wall clock moves.
+    fn sleep(&self, mins: u64) {
+        guard(&self.time).1 += Duration::from_secs(mins * 60);
+    }
+    fn during_open(&self, f: impl Fn() + Send + 'static) {
+        *guard(&self.vault.during_open) = Some(Box::new(f));
+    }
+    fn cached(&self) -> usize {
+        guard(&self.ks.0.state).keys.len()
     }
     fn sign(&self, p: SignPurpose) -> Result<Signature> {
         self.ks.sign_blocking(MAIN, b"msg", p)
@@ -123,14 +144,14 @@ fn lock_wipes_unlocked_keys() {
     r.ks.set_mode(TouchIdMode::Window { minutes: 5 }).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
     r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade).unwrap();
-    assert_eq!(guard(&r.ks.0.unlocked).keys.len(), 2);
+    assert_eq!(r.cached(), 2);
     r.ks.lock();
-    assert!(guard(&r.ks.0.unlocked).keys.is_empty());
+    assert_eq!(r.cached(), 0);
     r.sign(SignPurpose::Trade).unwrap();
     assert_eq!(r.prompts(), 3);
     // Mode change also wipes.
     r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
-    assert!(guard(&r.ks.0.unlocked).keys.is_empty());
+    assert_eq!(r.cached(), 0);
 }
 
 #[test]
@@ -140,7 +161,7 @@ fn cancel_is_signer_error_and_caches_nothing() {
     r.ks.set_mode(TouchIdMode::Window { minutes: 5 }).unwrap();
     r.vault.cancel.store(true, Ordering::SeqCst);
     assert!(matches!(r.sign(SignPurpose::Trade), Err(Error::Signer(_))));
-    assert!(guard(&r.ks.0.unlocked).keys.is_empty());
+    assert_eq!(r.cached(), 0);
 }
 
 #[test]
@@ -170,7 +191,7 @@ fn import_export_delete_and_no_overwrite() {
 
     r.ks.delete(MAIN).unwrap();
     assert_eq!(r.ks.pubkey(MAIN).unwrap(), None);
-    assert!(guard(&r.ks.0.unlocked).keys.is_empty());
+    assert_eq!(r.cached(), 0);
     assert_eq!(r.ks.import(MAIN, exported.expose()).unwrap(), pk);
 }
 
@@ -221,4 +242,100 @@ async fn signer_trait_signs_verifiable_ed25519() {
     let vk = VerifyingKey::from_bytes(&pk.0).unwrap();
     vk.verify(b"{\"a\":1}", &ed25519_dalek::Signature::from_bytes(&sig.0)).unwrap();
     assert!(r.ks.signer("nope").is_err());
+}
+
+// --- review regressions ---
+
+/// #2: Instant stops during system sleep; the wall-clock deadline must still end the window.
+#[test]
+fn window_ends_after_system_sleep() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::Window { minutes: 15 }).unwrap();
+    r.sign(SignPurpose::Trade).unwrap();
+    r.sleep(8 * 60);
+    r.sign(SignPurpose::Trade).unwrap();
+    assert_eq!(r.prompts(), 2);
+}
+
+/// #3: set_mode while the prompt is up must not cache under the old window.
+#[test]
+fn set_mode_during_prompt_does_not_cache() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    let ks = r.ks.clone();
+    r.during_open(move || ks.set_mode(TouchIdMode::EveryTrade).unwrap());
+    r.sign(SignPurpose::Trade).unwrap();
+    assert_eq!(r.cached(), 0);
+    r.sign(SignPurpose::Trade).unwrap();
+    assert_eq!(r.prompts(), 2);
+}
+
+/// #4: delete while the prompt is up must not re-cache the deleted key.
+#[test]
+fn delete_during_prompt_does_not_cache() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    let ks = r.ks.clone();
+    r.during_open(move || ks.delete(MAIN).unwrap());
+    let _ = r.sign(SignPurpose::Trade);
+    assert_eq!(r.cached(), 0);
+}
+
+/// #4: a signer made for the old key refuses once the name holds a different key.
+#[tokio::test]
+async fn old_signer_refuses_recreated_key() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    let old = r.ks.signer(MAIN).unwrap();
+    old.sign(b"m", SignPurpose::Trade).await.unwrap();
+    r.ks.delete(MAIN).unwrap();
+    r.ks.create(MAIN).unwrap();
+    assert!(old.sign(b"m", SignPurpose::Trade).await.is_err(), "fresh open path");
+    r.ks.sign_blocking(MAIN, b"m", SignPurpose::Trade).unwrap(); // caches new key
+    assert!(old.sign(b"m", SignPurpose::Trade).await.is_err(), "cached path");
+}
+
+/// #1: weaker (dev fallback) blobs are re-sealed with the current protection on first open.
+#[test]
+fn stale_blob_is_resealed_on_open() {
+    let r = Rig::new();
+    let seed = Seed::new([7; 32]);
+    let pk = pubkey_of(&seed);
+    let mut plain = vec![2u8];
+    plain.extend_from_slice(seed.expose());
+    plain.extend_from_slice(&pk.0);
+    r.vault.set("key:main", &plain).unwrap();
+    r.vault.set("pub:main", pk.to_string().as_bytes()).unwrap();
+    r.sign(SignPurpose::Trade).unwrap();
+    let blob = r.vault.get("key:main").unwrap().unwrap();
+    assert_eq!(blob.expose()[0], 1, "re-sealed");
+    assert_ne!(&blob.expose()[1..33], seed.expose(), "no plaintext seed left");
+    r.sign(SignPurpose::Trade).unwrap();
+}
+
+/// #1: `key:` and `pub:` are bound; swapping either alone (or both under an old signer) fails.
+#[tokio::test]
+async fn swapped_items_are_rejected() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.create("other").unwrap();
+    let signer = r.ks.signer(MAIN).unwrap();
+    let other_key = r.vault.get("key:other").unwrap().unwrap();
+    let other_pub = r.vault.get("pub:other").unwrap().unwrap();
+
+    r.vault.set("key:main", other_key.expose()).unwrap();
+    assert!(r.sign(SignPurpose::Trade).is_err(), "key swapped, pub not");
+
+    r.vault.set("pub:main", other_pub.expose()).unwrap();
+    assert!(signer.sign(b"m", SignPurpose::Trade).await.is_err(), "both swapped, old signer");
+
+    // Blob whose embedded pubkey disagrees with its seed.
+    let mut bad = r.vault.get("key:main").unwrap().unwrap().expose().clone();
+    bad[40] ^= 1;
+    r.vault.set("key:main", &bad).unwrap();
+    assert!(r.sign(SignPurpose::Trade).is_err());
 }

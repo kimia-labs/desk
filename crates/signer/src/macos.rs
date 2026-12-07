@@ -1,30 +1,55 @@
 //! Real `Vault`: macOS Keychain items under service "Desk", seeds wrapped by a Secure Enclave
 //! P-256 key (userPresence) or, when the build can't use the Secure Enclave, stored in the
 //! login keychain and gated by a LocalAuthentication prompt. See README.md.
+//!
+//! Secret bytes never go through `CFData::from_buffer` / `to_vec`: inputs are wrapped NoCopy,
+//! outputs are copied once into a `Secret` and the CF buffer is wiped before release.
 
+use std::ptr;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use block2::RcBlock;
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::data::CFData;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::error::CFError;
+use core_foundation::string::CFString;
+use core_foundation_sys::base::{CFIndex, CFRelease, CFTypeRef, kCFAllocatorDefault, kCFAllocatorNull};
+use core_foundation_sys::data::{CFDataCreateWithBytesNoCopy, CFDataGetBytePtr, CFDataGetLength, CFDataRef};
 use desk_model::{Error, Result};
+use objc2::rc::Retained;
 use objc2::runtime::Bool;
 use objc2_foundation::{NSError, NSString};
-use objc2_local_authentication::{LAContext, LAPolicy};
+use objc2_local_authentication::{LAAccessControlOperation, LAContext, LAPolicy};
 use security_framework::access_control::{ProtectionMode, SecAccessControl};
 use security_framework::item::{ItemClass, ItemSearchOptions, KeyClass, Location, Reference, SearchResult};
 use security_framework::key::{Algorithm, GenerateKeyOptions, KeyType, SecKey, Token};
 use security_framework::passwords;
 use security_framework_sys::access_control::{kSecAccessControlPrivateKeyUsage, kSecAccessControlUserPresence};
+use security_framework_sys::base::SecKeyRef;
+use security_framework_sys::item::{
+    kSecAttrAccount, kSecAttrKeyClass, kSecAttrKeyClassPrivate, kSecAttrLabel, kSecAttrService,
+    kSecClass, kSecClassGenericPassword, kSecClassKey, kSecReturnData, kSecReturnRef,
+    kSecUseAuthenticationContext, kSecUseDataProtectionKeychain, kSecValueData,
+};
+use security_framework_sys::key::{SecKeyCreateDecryptedData, SecKeyCreateEncryptedData};
+use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemUpdate};
 
-use crate::{SERVICE, Secret, Seed, Vault};
+use crate::{SERVICE, Secret, Vault};
 
 const SE_LABEL: &str = "Desk wrap key";
 const ALG: Algorithm = Algorithm::ECIESEncryptionCofactorVariableIVX963SHA256AESGCM;
 /// First byte of every stored seed blob.
 const TAG_SE: u8 = 1;
 const TAG_PLAIN: u8 = 2;
+/// A prompt nobody answers must not hold the signing mutex forever.
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
 const ERR_NOT_FOUND: i32 = -25300; // errSecItemNotFound
-const ERR_USER_CANCELED: i32 = -128; // errSecUserCanceled
+const ERR_DUPLICATE: i32 = -25299; // errSecDuplicateItem
+const ERR_USER_CANCELED: isize = -128; // errSecUserCanceled
 // LAError: userCancel, systemCancel, appCancel.
 const LA_CANCEL: [isize; 3] = [-2, -4, -9];
 
@@ -45,9 +70,12 @@ pub struct KeychainVault {
 impl KeychainVault {
     /// Uses (or creates) the Secure Enclave wrap key; falls back with a warning if unavailable.
     pub fn new() -> Self {
-        match find_se_key().and_then(|k| k.map_or_else(create_se_key, Ok)) {
+        match find_se_key(None).and_then(|k| k.map_or_else(create_se_key, Ok)) {
             Ok(k) => {
-                tracing::info!("desk-signer: protection = Secure Enclave key wrap");
+                tracing::info!(
+                    "desk-signer: protection = Secure Enclave key wrap (older login-keychain keys \
+                     are re-sealed on first use)"
+                );
                 Self { se: Some(k) }
             }
             Err(e) => {
@@ -67,7 +95,9 @@ impl KeychainVault {
 
     /// Deletes the Secure Enclave wrap key. Every SE-sealed seed becomes unrecoverable.
     pub fn delete_wrap_key() -> Result<()> {
-        match se_search().delete() {
+        let mut o = ItemSearchOptions::new();
+        o.class(ItemClass::key()).key_class(KeyClass::private()).label(SE_LABEL).ignore_legacy_keychains();
+        match o.delete() {
             Ok(()) => Ok(()),
             Err(e) if e.code() == ERR_NOT_FOUND => Ok(()),
             Err(e) => Err(Error::Signer(format!("delete wrap key: {e}"))),
@@ -81,53 +111,151 @@ impl Default for KeychainVault {
     }
 }
 
-fn se_search() -> ItemSearchOptions {
-    let mut o = ItemSearchOptions::new();
-    o.class(ItemClass::key()).key_class(KeyClass::private()).label(SE_LABEL).ignore_legacy_keychains();
-    o
+fn cfstr(s: CFStringRefStatic) -> CFType {
+    // SAFETY: Security framework constants are valid for the process lifetime.
+    unsafe { CFString::wrap_under_get_rule(s) }.as_CFType()
 }
 
-fn find_se_key() -> std::result::Result<Option<SecKey>, String> {
-    match se_search().load_refs(true).search() {
-        Ok(v) => Ok(v.into_iter().find_map(|r| match r {
-            SearchResult::Ref(Reference::Key(k)) => Some(k),
-            _ => None,
-        })),
-        Err(e) if e.code() == ERR_NOT_FOUND => Ok(None),
-        Err(e) => Err(format!("find: {e}")),
+type CFStringRefStatic = core_foundation_sys::string::CFStringRef;
+
+fn dict(pairs: &[(CFStringRefStatic, CFType)]) -> CFDictionary<CFType, CFType> {
+    let pairs: Vec<(CFType, CFType)> = pairs.iter().map(|(k, v)| (cfstr(*k), v.clone())).collect();
+    CFDictionary::from_CFType_pairs(&pairs)
+}
+
+/// CFData over `bytes` without copying. `bytes` must outlive the returned value.
+fn cf_nocopy(bytes: &[u8]) -> CFData {
+    // SAFETY: kCFAllocatorNull = CF never frees `bytes`; caller keeps them alive.
+    unsafe {
+        CFData::wrap_under_create_rule(CFDataCreateWithBytesNoCopy(
+            kCFAllocatorDefault,
+            bytes.as_ptr(),
+            bytes.len() as CFIndex,
+            kCFAllocatorNull,
+        ))
+    }
+}
+
+/// Copy a CF-owned secret into a `Secret`, wipe the CF buffer, release it.
+///
+/// # Safety
+/// `d` must be a +1 CFDataRef.
+unsafe fn take_secret(d: CFDataRef) -> Secret<Vec<u8>> {
+    unsafe {
+        let len = CFDataGetLength(d) as usize;
+        let p = CFDataGetBytePtr(d) as *mut u8;
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(std::slice::from_raw_parts(p, len));
+        // ponytail: writes through CFData's immutable pointer; it is our own heap copy.
+        for i in 0..len {
+            ptr::write_volatile(p.add(i), 0);
+        }
+        CFRelease(d as CFTypeRef);
+        Secret::new(out)
+    }
+}
+
+fn wrap_key_access() -> std::result::Result<SecAccessControl, String> {
+    // userPresence (not biometryCurrentSet): password fallback works and enrolling a new
+    // finger does not brick the key.
+    SecAccessControl::create_with_protection(
+        Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+        kSecAccessControlPrivateKeyUsage | kSecAccessControlUserPresence,
+    )
+    .map_err(|e| format!("access control: {e}"))
+}
+
+/// Private SE key ref. With `ctx`, key operations reuse that already-evaluated LAContext.
+fn find_se_key(ctx: Option<&LAContext>) -> std::result::Result<Option<SecKey>, String> {
+    let Some(ctx) = ctx else {
+        let mut o = ItemSearchOptions::new();
+        o.class(ItemClass::key()).key_class(KeyClass::private()).label(SE_LABEL).ignore_legacy_keychains();
+        return match o.load_refs(true).search() {
+            Ok(v) => Ok(v.into_iter().find_map(|r| match r {
+                SearchResult::Ref(Reference::Key(k)) => Some(k),
+                _ => None,
+            })),
+            Err(e) if e.code() == ERR_NOT_FOUND => Ok(None),
+            Err(e) => Err(format!("find: {e}")),
+        };
+    };
+    // SAFETY: an LAContext is a valid CFTypeRef (toll-free id); dict retains it.
+    let ctx_cf = unsafe { CFType::wrap_under_get_rule(ctx as *const LAContext as CFTypeRef) };
+    let q = unsafe {
+        dict(&[
+            (kSecClass, cfstr(kSecClassKey)),
+            (kSecAttrKeyClass, cfstr(kSecAttrKeyClassPrivate)),
+            (kSecAttrLabel, CFString::new(SE_LABEL).as_CFType()),
+            (kSecReturnRef, CFBoolean::true_value().as_CFType()),
+            (kSecUseDataProtectionKeychain, CFBoolean::true_value().as_CFType()),
+            (kSecUseAuthenticationContext, ctx_cf),
+        ])
+    };
+    let mut ret: CFTypeRef = ptr::null();
+    match unsafe { SecItemCopyMatching(q.as_concrete_TypeRef(), &mut ret) } {
+        0 => Ok(Some(unsafe { SecKey::wrap_under_create_rule(ret as SecKeyRef) })),
+        ERR_NOT_FOUND => Ok(None),
+        s => Err(format!("find: OSStatus {s}")),
     }
 }
 
 fn create_se_key() -> std::result::Result<SecKey, String> {
-    // userPresence (not biometryCurrentSet): password fallback works and enrolling a new
-    // finger does not brick the key.
-    let ac = SecAccessControl::create_with_protection(
-        Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
-        kSecAccessControlPrivateKeyUsage | kSecAccessControlUserPresence,
-    )
-    .map_err(|e| format!("access control: {e}"))?;
     let mut o = GenerateKeyOptions::default();
     o.set_key_type(KeyType::ec_sec_prime_random())
         .set_size_in_bits(256)
         .set_label(SE_LABEL)
         .set_token(Token::SecureEnclave)
         .set_location(Location::DataProtectionKeychain)
-        .set_access_control(ac);
+        .set_access_control(wrap_key_access()?);
     SecKey::new(&o).map_err(|e| format!("create: {} ({})", e.description(), e.code()))
+}
+
+fn password_query(account: &str) -> Vec<(CFStringRefStatic, CFType)> {
+    unsafe {
+        vec![
+            (kSecClass, cfstr(kSecClassGenericPassword)),
+            (kSecAttrService, CFString::new(SERVICE).as_CFType()),
+            (kSecAttrAccount, CFString::new(account).as_CFType()),
+        ]
+    }
+}
+
+fn cancel_or(code: isize, what: &str) -> Error {
+    if code == ERR_USER_CANCELED || LA_CANCEL.contains(&code) {
+        Error::Signer("cancelled".into())
+    } else {
+        Error::Signer(format!("{what}: {code}"))
+    }
 }
 
 impl Vault for KeychainVault {
     fn get(&self, account: &str) -> Result<Option<Secret<Vec<u8>>>> {
-        match passwords::get_generic_password(SERVICE, account) {
-            Ok(v) => Ok(Some(Secret::new(v))),
-            Err(e) if e.code() == ERR_NOT_FOUND => Ok(None),
-            Err(e) => Err(Error::Signer(format!("keychain read {account}: {e}"))),
+        let mut q = password_query(account);
+        q.push((unsafe { kSecReturnData }, CFBoolean::true_value().as_CFType()));
+        let q = dict(&q);
+        let mut ret: CFTypeRef = ptr::null();
+        match unsafe { SecItemCopyMatching(q.as_concrete_TypeRef(), &mut ret) } {
+            // SAFETY: kSecReturnData alone returns a +1 CFData.
+            0 => Ok(Some(unsafe { take_secret(ret as CFDataRef) })),
+            ERR_NOT_FOUND => Ok(None),
+            s => Err(Error::Signer(format!("keychain read {account}: OSStatus {s}"))),
         }
     }
 
     fn set(&self, account: &str, data: &[u8]) -> Result<()> {
-        passwords::set_generic_password(SERVICE, account, data)
-            .map_err(|e| Error::Signer(format!("keychain write {account}: {e}")))
+        let value = cf_nocopy(data);
+        let mut add = password_query(account);
+        add.push((unsafe { kSecValueData }, value.as_CFType()));
+        let add = dict(&add);
+        let status = match unsafe { SecItemAdd(add.as_concrete_TypeRef(), ptr::null_mut()) } {
+            ERR_DUPLICATE => {
+                let q = dict(&password_query(account));
+                let upd = dict(&[(unsafe { kSecValueData }, value.as_CFType())]);
+                unsafe { SecItemUpdate(q.as_concrete_TypeRef(), upd.as_concrete_TypeRef()) }
+            }
+            s => s,
+        };
+        if status == 0 { Ok(()) } else { Err(Error::Signer(format!("keychain write {account}: OSStatus {status}"))) }
     }
 
     fn delete(&self, account: &str) -> Result<()> {
@@ -138,81 +266,116 @@ impl Vault for KeychainVault {
         }
     }
 
-    fn seal(&self, seed: &Seed) -> Result<Secret<Vec<u8>>> {
-        let mut out = vec![];
-        match &self.se {
-            Some(k) => {
-                let public = k.public_key().ok_or_else(|| Error::Signer("SE public key".into()))?;
-                let ct = public
-                    .encrypt_data(ALG, seed.expose())
-                    .map_err(|e| Error::Signer(format!("SE encrypt: {}", e.code())))?;
-                out.push(TAG_SE);
-                out.extend(ct);
-            }
-            None => {
-                out.reserve_exact(33);
-                out.push(TAG_PLAIN);
-                out.extend_from_slice(seed.expose());
-            }
+    fn seal(&self, plain: &[u8]) -> Result<Secret<Vec<u8>>> {
+        let Some(k) = &self.se else {
+            let mut out = Vec::with_capacity(plain.len() + 1);
+            out.push(TAG_PLAIN);
+            out.extend_from_slice(plain);
+            return Ok(Secret::new(out));
+        };
+        let public = k.public_key().ok_or_else(|| Error::Signer("SE public key".into()))?;
+        let input = cf_nocopy(plain);
+        let mut err = ptr::null_mut();
+        // SAFETY: valid key, algorithm constant, data; result is +1 or null with +1 error.
+        let ct = unsafe {
+            SecKeyCreateEncryptedData(public.as_concrete_TypeRef(), ALG.into(), input.as_concrete_TypeRef(), &mut err)
+        };
+        if ct.is_null() {
+            let e = unsafe { CFError::wrap_under_create_rule(err) };
+            return Err(Error::Signer(format!("SE encrypt: {}", e.code())));
         }
+        let ct = unsafe { CFData::wrap_under_create_rule(ct) };
+        let mut out = Vec::with_capacity(ct.len() as usize + 1);
+        out.push(TAG_SE);
+        out.extend_from_slice(ct.bytes());
         Ok(Secret::new(out))
     }
 
-    fn open(&self, blob: &[u8], reason: &str) -> Result<Seed> {
-        let plain = match (blob.first(), &self.se) {
-            (Some(&TAG_SE), Some(k)) => {
-                // System Touch ID / password sheet comes from the SE access control.
-                let pt = k.decrypt_data(ALG, &blob[1..]).map_err(|e| {
-                    if e.code() == ERR_USER_CANCELED as isize || LA_CANCEL.contains(&e.code()) {
-                        Error::Signer("cancelled".into())
-                    } else {
-                        Error::Signer(format!("SE decrypt: {}", e.code()))
-                    }
-                })?;
-                Secret::new(pt)
+    fn open(&self, blob: &[u8], reason: &str) -> Result<Secret<Vec<u8>>> {
+        match (blob.first(), &self.se) {
+            (Some(&TAG_SE), Some(_)) => {
+                // Evaluate the key's access control with OUR reason, then hand that context to
+                // the key lookup so the decrypt does not prompt a second time.
+                let ac = wrap_key_access().map_err(Error::Signer)?;
+                let ctx = authenticate(reason, Some(&ac))?;
+                let key = find_se_key(Some(&ctx))
+                    .map_err(Error::Signer)?
+                    .ok_or_else(|| Error::Signer("Secure Enclave wrap key missing".into()))?;
+                let input = CFData::from_buffer(&blob[1..]); // ciphertext, not secret
+                let mut err = ptr::null_mut();
+                let pt = unsafe {
+                    SecKeyCreateDecryptedData(key.as_concrete_TypeRef(), ALG.into(), input.as_concrete_TypeRef(), &mut err)
+                };
+                if pt.is_null() {
+                    let e = unsafe { CFError::wrap_under_create_rule(err) };
+                    return Err(cancel_or(e.code(), "SE decrypt"));
+                }
+                // SAFETY: +1 CFData from SecKeyCreateDecryptedData.
+                Ok(unsafe { take_secret(pt) })
             }
-            (Some(&TAG_SE), None) => {
-                return Err(Error::Signer(
-                    "key is sealed by the Secure Enclave; this build cannot use it (unsigned dev build?)".into(),
-                ));
-            }
+            (Some(&TAG_SE), None) => Err(Error::Signer(
+                "key is sealed by the Secure Enclave; this build cannot use it (unsigned dev build?)".into(),
+            )),
             (Some(&TAG_PLAIN), _) => {
-                prompt(reason)?;
-                Secret::new(blob[1..].to_vec())
+                authenticate(reason, None)?;
+                Ok(Secret::new(blob[1..].to_vec()))
             }
-            _ => return Err(Error::Signer("unknown key blob format".into())),
-        };
-        let bytes: [u8; 32] = plain
-            .expose()
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::Signer("bad seed length".into()))?;
-        Ok(Seed::new(bytes))
+            _ => Err(Error::Signer("unknown key blob format".into())),
+        }
+    }
+
+    fn stale(&self, blob: &[u8]) -> bool {
+        self.se.is_some() && blob.first() == Some(&TAG_PLAIN)
+    }
+
+    fn kind(&self) -> &'static str {
+        match self.protection() {
+            Protection::SecureEnclave => "secure_enclave",
+            Protection::LoginKeychain => "login_keychain",
+        }
     }
 }
 
-/// Blocking LocalAuthentication prompt: Touch ID, Apple Watch, or login password.
-fn prompt(reason: &str) -> Result<()> {
+/// Blocking LocalAuthentication prompt (Touch ID, Apple Watch, or login password) showing
+/// `reason`. With `ac`, evaluates that access control for key decryption. Returns the
+/// evaluated context. Times out after `PROMPT_TIMEOUT` and invalidates the context.
+fn authenticate(reason: &str, ac: Option<&SecAccessControl>) -> Result<Retained<LAContext>> {
     let (tx, rx) = mpsc::channel::<(bool, isize)>();
     let reply = RcBlock::new(move |ok: Bool, err: *mut NSError| {
         // SAFETY: LA passes a valid NSError or null.
         let code = unsafe { err.as_ref() }.map_or(0, |e| e.code());
         let _ = tx.send((ok.as_bool(), code));
     });
-    // SAFETY: plain ObjC calls; the reply block is Send-safe (only an mpsc Sender).
+    let reason = NSString::from_str(reason);
+    // SAFETY: plain ObjC calls; the reply block only holds an mpsc Sender. `ctx` stays alive
+    // (owned here) until the reply arrives or we invalidate it.
+    let ctx = unsafe { LAContext::new() };
     unsafe {
-        let ctx = LAContext::new();
-        ctx.evaluatePolicy_localizedReason_reply(
-            LAPolicy::DeviceOwnerAuthentication,
-            &NSString::from_str(reason),
-            &reply,
-        );
+        match ac {
+            Some(ac) => {
+                // security-framework's SecAccessControl and objc2-security's are the same CF object.
+                let ac = &*(ac.as_concrete_TypeRef() as *const objc2_security::SecAccessControl);
+                ctx.evaluateAccessControl_operation_localizedReason_reply(
+                    ac,
+                    LAAccessControlOperation::UseKeyDecrypt,
+                    &reason,
+                    &reply,
+                );
+            }
+            None => ctx.evaluatePolicy_localizedReason_reply(
+                LAPolicy::DeviceOwnerAuthentication,
+                &reason,
+                &reply,
+            ),
+        }
     }
-    match rx.recv() {
-        Ok((true, _)) => Ok(()),
-        Ok((false, c)) if LA_CANCEL.contains(&c) => Err(Error::Signer("cancelled".into())),
-        Ok((false, c)) => Err(Error::Signer(format!("authentication failed (LAError {c})"))),
-        Err(_) => Err(Error::Signer("authentication reply dropped".into())),
+    match rx.recv_timeout(PROMPT_TIMEOUT) {
+        Ok((true, _)) => Ok(ctx),
+        Ok((false, c)) => Err(cancel_or(c, "authentication failed (LAError)")),
+        Err(_) => {
+            unsafe { ctx.invalidate() };
+            Err(Error::Signer("authentication timed out".into()))
+        }
     }
 }
 
@@ -240,7 +403,7 @@ mod tests {
     #[test]
     #[ignore = "manual: touch id"]
     fn probe_protection() {
-        println!("SE: {:?}", find_se_key().and_then(|k| k.map_or_else(create_se_key, Ok)).map(|_| "ok"));
+        println!("SE: {:?}", find_se_key(None).and_then(|k| k.map_or_else(create_se_key, Ok)).map(|_| "ok"));
         println!("protection = {:?}", KeychainVault::new().protection());
     }
 
