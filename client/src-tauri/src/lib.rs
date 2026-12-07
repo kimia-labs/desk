@@ -46,6 +46,15 @@ impl Setup for Live {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String> {
         self.phoenix.register(main).await
     }
+    async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+        main: &dyn Signer,
+    ) -> Result<String> {
+        self.phoenix.move_funds(deposit, asset, amount, main).await
+    }
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
         self.pacifica.bind_agent_wallet(main, agent).await
     }
@@ -160,6 +169,8 @@ pub fn run() {
             commands::security_get,
             commands::security_set,
             commands::phoenix_register,
+            commands::phoenix_deposit,
+            commands::phoenix_withdraw,
             commands::pacifica_bind_agent,
             commands::pacifica_claim_access,
             commands::pacifica_withdraw,

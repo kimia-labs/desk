@@ -72,6 +72,9 @@ struct Meta {
     keys: Keys,
 }
 
+/// Most a deposit/withdraw may take in SOL beyond a SOL amount (fees + ATA rent).
+const MAX_FUNDS_LAMPORTS: u64 = 10_000_000;
+
 /// How many recent trader-PDA txs `order_status` scans for an id missing from the journal.
 const RECONCILE_SCAN: usize = 50;
 
@@ -461,11 +464,13 @@ impl Phoenix {
         })
     }
 
-    /// Simulate the register tx and bound what it takes from `authority` (fee + rent).
-    async fn check_register_cost(
+    /// Simulate `m` unsigned and bound the lamports it takes from `authority`.
+    async fn check_cost(
         &self,
         m: &solana_message::v0::Message,
         authority: &solana_pubkey::Pubkey,
+        max_lamports: u64,
+        code: &str,
     ) -> Result<()> {
         let before = self.rpc.balance(authority).await?;
         let unsigned = tx::wire(
@@ -480,13 +485,34 @@ impl Phoenix {
             return Err(tx::map_tx_error(&e, &[]));
         }
         let spent = before.saturating_sub(after.unwrap_or(0));
-        if spent > tx::MAX_REGISTER_LAMPORTS {
-            return Err(reject(
-                "register_unsafe",
-                format!("register would cost {spent} lamports"),
-            ));
+        if spent > max_lamports {
+            return Err(reject(code, format!("tx would cost {spent} lamports")));
         }
         Ok(())
+    }
+
+    /// STATE-CHANGING: move USDC/SOL collateral in (`deposit`) or out. Simulated with a SOL
+    /// cost bound before Touch ID; sent once, an unconfirmed tx is `Unknown`, never retried.
+    pub async fn move_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: desk_model::Decimal,
+        signer: &dyn Signer,
+    ) -> Result<String> {
+        let auth = tx::spk(&signer.pubkey());
+        let (ixs, sol_out) = tx::funds_ixs(&self.keys().await?, auth, deposit, asset, amount)?;
+        let probe = tx::with_budget(tx::MAX_CU, 0, &ixs);
+        let m = tx::compile(&auth, &probe, solana_hash::Hash::default())?;
+        self.check_cost(&m, &auth, sol_out + MAX_FUNDS_LAMPORTS, "funds_unsafe")
+            .await?;
+        let purpose = match deposit {
+            true => SignPurpose::Deposit,
+            false => SignPurpose::Withdraw,
+        };
+        self.submit(&ixs, signer, purpose, async |_: &str, _: u64| Ok(()))
+            .await
+            .map(|(sig, _)| sig)
     }
 
     /// STATE-CHANGING (user pays ~0.04 SOL rent): sign (Approve), hand to Phoenix which adds the
@@ -494,7 +520,13 @@ impl Phoenix {
     pub async fn register(&self, signer: &dyn Signer) -> Result<String> {
         let pk = signer.pubkey();
         let r = self.build_register_tx(&pk).await?;
-        self.check_register_cost(&r.message, &tx::spk(&pk)).await?;
+        self.check_cost(
+            &r.message,
+            &tx::spk(&pk),
+            tx::MAX_REGISTER_LAMPORTS,
+            "register_unsafe",
+        )
+        .await?;
         let (wire, _) = tx::sign_message(&r.message, signer, SignPurpose::Approve).await?;
         #[derive(serde::Deserialize)]
         struct Resp {
@@ -732,6 +764,104 @@ mod tests {
             (t.high24h, t.low24h, t.open_interest_usd),
             (Some(75.0), Some(60.0), None)
         );
+    }
+
+    /// JSON-RPC stub: getBalance = 1 SOL; simulateTransaction = `sim` result value.
+    async fn fake_rpc(sim: serde_json::Value) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let n = c.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let t = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = t.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|h| {
+                                h.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len || n == 0 {
+                            break body.to_string();
+                        }
+                    }
+                };
+                let value = if body.contains("getBalance") {
+                    json!(1_000_000_000u64)
+                } else {
+                    sim.clone()
+                };
+                let out =
+                    json!({"jsonrpc": "2.0", "id": 1, "result": {"value": value}}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
+                    out.len()
+                );
+                let _ = c.write_all(resp.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    struct CountingSigner(FakeSigner, std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl Signer for CountingSigner {
+        fn pubkey(&self) -> Pubkey {
+            self.0.pubkey()
+        }
+        async fn sign(&self, m: &[u8], p: SignPurpose) -> Result<desk_model::Signature> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.sign(m, p).await
+        }
+    }
+
+    async fn funds_rig(sim: serde_json::Value) -> Phoenix {
+        let p = Phoenix::new(Config {
+            api_url: "http://127.0.0.1:9".into(),
+            rpc_url: fake_rpc(sim).await,
+            ..Default::default()
+        });
+        *p.meta.lock().await = Some(Arc::new(Meta {
+            markets: HashMap::new(),
+            keys: tx::tests::keys(),
+        }));
+        p
+    }
+
+    #[tokio::test]
+    async fn funds_guards_fail_before_touch_id() {
+        let s = CountingSigner(FakeSigner::new(), Default::default());
+        let code = |r: Result<String>| match r {
+            Err(Error::Rejected { code, .. }) => code,
+            r => panic!("{r:?}"),
+        };
+        // Simulation drains 0.05 SOL from a USDC deposit: over the bound.
+        let p = funds_rig(json!({"err": null, "accounts": [{"lamports": 950_000_000u64}]})).await;
+        let one = Decimal::ONE;
+        assert_eq!(
+            code(p.move_funds(true, "USDC", one, &s).await),
+            "funds_unsafe"
+        );
+        // Program error in simulation, bad asset, bad amount: all before signing.
+        let p = funds_rig(json!({"err": {"InstructionError": [0, "InvalidArgument"]}})).await;
+        assert!(p.move_funds(false, "USDC", one, &s).await.is_err());
+        assert_eq!(
+            code(p.move_funds(true, "BTC", one, &s).await),
+            "unsupported_asset"
+        );
+        assert_eq!(
+            code(p.move_funds(true, "USDC", Decimal::ZERO, &s).await),
+            "bad_amount"
+        );
+        assert_eq!(s.1.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

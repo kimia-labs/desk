@@ -3,7 +3,7 @@
 //! Hand-written so it never depends on `serde_json::Map` order (`preserve_order`
 //! feature unification) and escapes non-ASCII as `\uXXXX` (serde_jcs does not).
 
-use desk_model::{Error, Pubkey, Result, SignPurpose, Signer};
+use desk_model::{Error, Pubkey, Result, SignPurpose, Signature, Signer};
 use serde_json::{Map, Value, json};
 
 /// Writes `v` canonically. Floats are refused: signed data carries decimal strings.
@@ -93,7 +93,8 @@ pub fn message(
 /// Signs `op` + `data` and returns the flattened request body:
 /// `{account, agent_wallet, signature, timestamp, expiry_window, ...data}`.
 /// `account` is the main wallet; when the signer is a different key it is sent as the agent.
-pub async fn signed_body(
+#[cfg(test)]
+async fn signed_body(
     op: &str,
     data: Map<String, Value>,
     account: Pubkey,
@@ -104,7 +105,24 @@ pub async fn signed_body(
 ) -> Result<Value> {
     let msg = message(op, &data, timestamp, expiry_window)?;
     let sig = signer.sign(msg.as_bytes(), purpose).await?;
-    let signer_pk = signer.pubkey();
+    Ok(body(
+        data,
+        account,
+        signer.pubkey(),
+        sig,
+        timestamp,
+        expiry_window,
+    ))
+}
+
+fn body(
+    data: Map<String, Value>,
+    account: Pubkey,
+    signer_pk: Pubkey,
+    sig: Signature,
+    timestamp: i64,
+    expiry_window: i64,
+) -> Value {
     let mut body = Map::new();
     body.insert("account".into(), account.to_string().into());
     body.insert(
@@ -120,7 +138,7 @@ pub async fn signed_body(
     body.insert("expiry_window".into(), expiry_window.into());
     // Payload last so bind_agent_wallet's own `agent_wallet` (the key being bound) wins.
     body.extend(data);
-    Ok(Value::Object(body))
+    Value::Object(body)
 }
 
 /// A signed op ready to send: endpoint, op type, payload.
@@ -130,42 +148,37 @@ pub(crate) struct Built {
     pub data: Map<String, Value>,
 }
 
-/// Signs with a timestamp taken right before signing. If signing itself (Touch ID) ate more
-/// than a third of the expiry, signs once more with a fresh timestamp (Trade signs are silent
-/// inside the unlock window). Returns the body and the timestamp that was signed.
-pub(crate) async fn signed_body_fresh(
-    req: &Built,
+/// Least signature life left at send time; a slower Touch ID fails instead of prompting again.
+pub(crate) const SEND_MARGIN_MS: i64 = 15_000;
+
+/// Signs every op under one authorization (one Touch ID), same timestamp taken right before
+/// the prompt. Returns the bodies (in order) and the signed timestamp.
+pub(crate) async fn signed_bodies(
+    reqs: &[&Built],
     account: Pubkey,
     signer: &dyn Signer,
     purpose: SignPurpose,
     expiry_window: i64,
     now: impl Fn() -> i64,
-) -> Result<(Value, i64)> {
-    let mut ts = now();
-    let mut body = signed_body(
-        req.op,
-        req.data.clone(),
-        account,
-        signer,
-        purpose,
-        ts,
-        expiry_window,
-    )
-    .await?;
-    if now() - ts > expiry_window / 3 {
-        ts = now();
-        body = signed_body(
-            req.op,
-            req.data.clone(),
-            account,
-            signer,
-            purpose,
-            ts,
-            expiry_window,
-        )
-        .await?;
+) -> Result<(Vec<Value>, i64)> {
+    let ts = now();
+    let msgs = reqs
+        .iter()
+        .map(|r| message(r.op, &r.data, ts, expiry_window).map(String::into_bytes))
+        .collect::<Result<Vec<_>>>()?;
+    let sigs = signer.sign_many(&msgs, purpose).await?;
+    if now() - ts > expiry_window - SEND_MARGIN_MS {
+        return Err(Error::Other(
+            "Touch ID took too long; nothing was sent. Try again.".into(),
+        ));
     }
-    Ok((body, ts))
+    let pk = signer.pubkey();
+    let bodies = reqs
+        .iter()
+        .zip(sigs)
+        .map(|(r, s)| body(r.data.clone(), account, pk, s, ts, expiry_window))
+        .collect();
+    Ok((bodies, ts))
 }
 
 #[cfg(test)]
@@ -277,7 +290,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn slow_prompt_re_signs_with_fresh_timestamp() {
+    async fn one_signature_batch_or_fail_no_resign() {
         use std::sync::atomic::{AtomicI64, Ordering};
         let main = FakeSigner::main();
         let req = Built {
@@ -285,39 +298,58 @@ pub(crate) mod tests {
             op: "cancel_order",
             data: obj(json!({"symbol":"BTC","order_id":1})),
         };
-        // Clock jumps 20s across the first sign (a long Touch ID prompt).
-        let calls = AtomicI64::new(0);
-        let now = || match calls.fetch_add(1, Ordering::SeqCst) {
-            0 => 1_000,
-            1 => 21_000,
-            _ => 21_001,
+        let lev = Built {
+            path: "/account/leverage",
+            op: "update_leverage",
+            data: obj(json!({"symbol":"BTC","leverage":5})),
         };
-        let (body, ts) =
-            signed_body_fresh(&req, main.pubkey(), &main, SignPurpose::Trade, 30_000, now)
-                .await
-                .unwrap();
-        assert_eq!(ts, 21_001);
-        assert_eq!(body["timestamp"], 21_001);
+        let calls = AtomicI64::new(0);
+        let now = || 5_000 + calls.fetch_add(1, Ordering::SeqCst);
+        let (bodies, ts) = signed_bodies(
+            &[&lev, &req],
+            main.pubkey(),
+            &main,
+            SignPurpose::Trade,
+            60_000,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ts, 5_000);
         let want = signed_body(
             "cancel_order",
             req.data.clone(),
             main.pubkey(),
             &main,
             SignPurpose::Trade,
-            21_001,
-            30_000,
+            5_000,
+            60_000,
         )
         .await
         .unwrap();
-        assert_eq!(body, want);
-        // Fast sign: one signature, original timestamp.
+        assert_eq!(bodies[1], want);
+        assert_eq!(bodies[0]["leverage"], 5);
+        // Prompt ate the window: error, never a second prompt.
         let calls = AtomicI64::new(0);
-        let now = || 5_000 + calls.fetch_add(1, Ordering::SeqCst);
-        let (_, ts) =
-            signed_body_fresh(&req, main.pubkey(), &main, SignPurpose::Trade, 30_000, now)
-                .await
-                .unwrap();
-        assert_eq!(ts, 5_000);
+        let now = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                1_000
+            } else {
+                50_000
+            }
+        };
+        assert!(
+            signed_bodies(
+                &[&req],
+                main.pubkey(),
+                &main,
+                SignPurpose::Trade,
+                60_000,
+                now
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

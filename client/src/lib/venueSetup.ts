@@ -1,5 +1,6 @@
 import { toast } from "sonner";
 import { source, toErrorDto } from "@/data/source";
+import { openExternal } from "@/lib/persist";
 import { authorize } from "@/lib/touchId";
 import { setWallet } from "@/store/account";
 import { useUi } from "@/store/ui";
@@ -55,15 +56,21 @@ export async function activatePhoenix() {
   toast.success("Phoenix activated");
 }
 
+export type FundsAsset = "USDC" | "SOL";
+export const PHOENIX_FUNDS_NOTE = "USDC withdrawals pay a 0.50 USDC venue fee. Network fee is under 0.001 SOL.";
+
+export async function movePhoenixFunds(direction: "deposit" | "withdraw", asset: FundsAsset, amount: string): Promise<boolean> {
+  const what = `${direction === "deposit" ? "Deposit" : "Withdraw"} ${amount} ${asset}`;
+  let sig = "";
+  if (!(await run(what, async () => void (sig = await source.phoenixFunds(direction, asset, amount))))) return false;
+  toast.success(`${what}: confirmed`, { action: { label: "View tx", onClick: () => void openExternal(`https://solscan.io/tx/${sig}`) } });
+  return true;
+}
+
 export async function approvePacificaKey() {
   if (!(await run("Approve Pacifica trading key", () => source.pacificaBindAgent()))) return;
+  useUi.getState().setVenueGate("pacifica", null);
   // key is bound either way; a failed refresh just leaves the old status
   await source.walletStatus().then(setWallet, () => {});
   toast.success("Pacifica trading key approved");
-}
-
-// ponytail: mock deposit is a toast; the real flow (amount + transfer) lands with the Pacifica deposit command
-export function depositPacifica() {
-  useUi.getState().setVenueGate("pacifica", null);
-  toast.info("Deposit: send USDC to your Pacifica account from your wallet (mock)");
 }

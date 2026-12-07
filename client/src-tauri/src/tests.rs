@@ -148,6 +148,15 @@ impl Setup for Arc<FakeSetup> {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String> {
         Ok(format!("reg:{}", main.pubkey()))
     }
+    async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+        main: &dyn Signer,
+    ) -> Result<String> {
+        Ok(format!("{deposit}:{asset}:{amount}:{}", main.pubkey()))
+    }
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
         main.sign(b"bind", SignPurpose::Approve).await?;
         if self.bind_fails.load(Ordering::SeqCst) {
@@ -572,6 +581,10 @@ async fn trading_needs_a_signing_wallet() {
             .await
             .unwrap_err(),
         r.app.phoenix_register().await.unwrap_err(),
+        r.app
+            .phoenix_funds(false, "USDC", Decimal::ONE)
+            .await
+            .unwrap_err(),
         r.app.pacifica_bind_agent().await.unwrap_err(),
         r.app.jupiter_claim("p").await.unwrap_err(),
     ] {
@@ -652,6 +665,13 @@ async fn orders_sign_with_main_or_pacifica_agent() {
     assert_eq!(
         r.app.phoenix_register().await.unwrap(),
         format!("reg:{main}")
+    );
+    assert_eq!(
+        r.app
+            .phoenix_funds(true, "USDC", Decimal::ONE)
+            .await
+            .unwrap(),
+        format!("true:USDC:1:{main}")
     );
 
     // Delete removes both keys and resets the desk.
