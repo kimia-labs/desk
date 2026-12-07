@@ -144,6 +144,9 @@ pub struct Market {
     pub max_leverage: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
+    /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+    #[serde(default)]
+    pub isolated_only: bool,
 }
 
 impl Market {

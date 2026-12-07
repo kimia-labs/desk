@@ -84,6 +84,7 @@ export const MARKETS: Market[] = [
         name: `${p.coin}-PERP`,
         decimals: p.decimals,
         tick: p.tick,
+        isolatedOnly: false,
       }),
     ),
   ),
@@ -98,6 +99,7 @@ export const MARKETS: Market[] = [
         name: PREDICTION_NAMES[symbol],
         decimals: 2,
         tick: 0.01,
+        isolatedOnly: false,
         eventId: e.id,
       };
     }),

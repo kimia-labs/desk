@@ -73,7 +73,11 @@ decimals: number, tick: number,
 /**
  * Size step (base units). Absent for predictions.
  */
-lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, };
+lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, 
+/**
+ * Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+ */
+isolatedOnly: boolean, };
 
 export type Ticker = { marketId: string, 
 /**
