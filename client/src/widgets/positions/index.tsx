@@ -448,7 +448,7 @@ const positions: WidgetModule<Config> = {
   Settings,
   View: ({ config }) => (
     <WalletGate action="see positions">
-      <FeedGate venues={ALL_VENUES}>
+      <FeedGate venues={ALL_VENUES} partial>
         <Positions groupByVenue={config.groupByVenue} />
       </FeedGate>
     </WalletGate>
