@@ -92,6 +92,7 @@ impl WsState {
             let a = owner.to_string();
             wire.insert(json!({"source":"account_info","account":a}).to_string());
             wire.insert(json!({"source":"account_positions","account":a}).to_string());
+            wire.insert(json!({"source":"account_order_updates","account":a}).to_string());
         }
         if account != self.account {
             self.account = account;
@@ -99,6 +100,7 @@ impl WsState {
             self.have_positions = false;
             self.acct.info = Default::default();
             self.acct.positions.clear();
+            self.acct.orders.clear();
         }
         // Prices drive tickers and account marks (uPnL).
         if !self.tickers.is_empty() || account.is_some() {
@@ -204,6 +206,15 @@ impl WsState {
                     vec![]
                 }
             },
+            Some("account_order_updates") if self.account.is_some() => {
+                match parse::apply_order_updates(&mut self.acct.orders, d) {
+                    Ok(()) => self.account_event().into_iter().collect(),
+                    Err(e) => {
+                        tracing::warn!(%e, "pacifica ws: bad orders");
+                        vec![]
+                    }
+                }
+            }
             Some(_) => vec![], // subscribe acks, pong
             None => {
                 if v.get("code").is_some() {
@@ -431,7 +442,7 @@ mod tests {
             removed,
             vec![&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
         );
-        assert_eq!(added.len(), 3); // candle + account_info + account_positions; prices kept
+        assert_eq!(added.len(), 4); // candle + account_info/positions/orders; prices kept
         assert!(w2.contains(&json!({"source":"prices"}).to_string()));
         assert!(st.set_desired(&[]).is_empty());
     }
@@ -489,6 +500,8 @@ mod tests {
             }
             x => panic!("{x:?}"),
         }
+        let ev = st.handle(r#"{"channel":"account_order_updates","data":[{"i":9,"I":"c","s":"SOL","d":"ask","ip":"130","a":"1","f":"0","os":"open","ct":1}]}"#);
+        assert!(matches!(&ev[..], [Event::Account(a)] if a.open_orders[0].venue_order_id == "9"));
         // Price tick re-emits the account with the new mark.
         let ev = st.handle(&prices.replace("\"110\"", "\"120\""));
         assert!(matches!(&ev[1], Event::Account(a) if a.positions[0].u_pnl == 20.0));
