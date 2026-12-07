@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { MotionConfig } from "motion/react";
+import { toast } from "sonner";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Board } from "@/board/Board";
 import { createDefaultBoard } from "@/board/defaultBoard";
 import { startData } from "@/data/connect";
+import { toErrorDto, type DataSourceKind } from "@/data/source";
 import { useBoards } from "@/store/boards";
 import { useSettings } from "@/store/settings";
 import { DeskSidebar } from "@/shell/Sidebar";
@@ -38,7 +40,15 @@ export default function App() {
     const start = () => {
       if (started) return;
       started = true;
-      void startData(useSettings.getState().dataSource).then((s) => (alive ? (stop = s) : s()));
+      const boot = (kind: DataSourceKind): Promise<void> =>
+        startData(kind).then((s) => void (alive ? (stop = s) : s()));
+      void boot(useSettings.getState().dataSource).catch((e) => {
+        toast.error(`Data source failed: ${toErrorDto(e).message}`);
+        // Rust needs the desktop app; in a plain browser fall back to mock
+        if (useSettings.getState().dataSource !== "rust") return;
+        useSettings.getState().set({ dataSource: "mock" });
+        return boot("mock");
+      });
     };
     // dataSource is persisted (async in Tauri): read it only after hydration
     if (useSettings.persist.hasHydrated()) start();
