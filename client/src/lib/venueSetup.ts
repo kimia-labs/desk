@@ -1,0 +1,42 @@
+import { toast } from "sonner";
+import { source, toErrorDto } from "@/data/source";
+import { authorize } from "@/lib/touchId";
+import { setWallet } from "@/store/account";
+import { useUi } from "@/store/ui";
+
+// One-time venue setup, shared by the order ticket's CTA and Settings → Venues.
+// Approvals always ask for Touch ID, whatever the unlock window.
+
+export const PHOENIX_RENT_NOTE = "One-time setup. Pays about 0.04 SOL in account rent.";
+
+async function run(what: string, command: () => Promise<void>): Promise<boolean> {
+  if (!(await authorize(what, { always: true }))) {
+    toast.info("Touch ID cancelled");
+    return false;
+  }
+  try {
+    await command();
+    return true;
+  } catch (e) {
+    toast.error(`${what} failed: ${toErrorDto(e).message}`);
+    return false;
+  }
+}
+
+export async function activatePhoenix() {
+  if (!(await run("Activate Phoenix", () => source.phoenixRegister()))) return;
+  useUi.getState().setVenueGate("phoenix", null);
+  toast.success("Phoenix activated");
+}
+
+export async function approvePacificaKey() {
+  if (!(await run("Approve Pacifica trading key", () => source.pacificaBindAgent()))) return;
+  setWallet(await source.walletStatus());
+  toast.success("Pacifica trading key approved");
+}
+
+// ponytail: mock deposit is a toast; the real flow (amount + transfer) lands with the Pacifica deposit command
+export function depositPacifica() {
+  useUi.getState().setVenueGate("pacifica", null);
+  toast.info("Deposit: send USDC to your Pacifica account from your wallet (mock)");
+}

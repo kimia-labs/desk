@@ -23,6 +23,18 @@ import type {
 export type Interval = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
 export type DataSourceKind = "mock" | "rust";
 export type DevVenueState = "live" | "frozen" | "error";
+export const DEV_ORDER_STATES = [
+  "none",
+  "unknown",
+  "pending",
+  "partially_filled",
+  "rejected",
+  "geo_blocked",
+  "not_onboarded",
+  "rate_limited",
+  "signer",
+] as const;
+export type DevOrderState = (typeof DEV_ORDER_STATES)[number];
 
 export interface DataSource {
   kind: DataSourceKind;
@@ -62,8 +74,12 @@ export interface DataSource {
   openStream(onEvent: (e: StreamEvent) => void): () => void;
   /** Full desired set every time; the source diffs. */
   setSubs(subs: Sub[]): void;
-  /** Mock only: force venue feed states for the Dev tab. */
-  dev?: { setVenue(venue: Venue, state: DevVenueState): void };
+  /** Mock only: force venue feed states and order outcomes for the Dev tab. */
+  dev?: {
+    setVenue(venue: Venue, state: DevVenueState): void;
+    forceOrder(state: DevOrderState): void;
+    forcedOrder(): DevOrderState;
+  };
 }
 
 /** Active source. Live binding: set once by `initSource` before the app renders data. */

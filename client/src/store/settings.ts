@@ -2,7 +2,8 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { persistStorage } from "@/lib/persist";
 
-/** "every" = Touch ID per trade; otherwise unlock window in minutes. Wallet & Signing.md */
+/** "every" = Touch ID per trade; otherwise unlock window in minutes. Wallet & Signing.md.
+ *  Cache of the source's SecurityMode (Rust persists it); Settings → Security syncs both. */
 export type TouchIdFrequency = "every" | "5" | "15" | "60";
 
 type SettingsStore = {
@@ -12,8 +13,6 @@ type SettingsStore = {
   onboarded: boolean;
   sidebarOpen: boolean;
   hiddenVenues: string[];
-  /** Jupiter Predict blocks buys from US/KR/AU; mock toggle to see the disabled state */
-  geoBlocked: boolean;
   /** Dev: which DataSource drives the app (read at startup; switching reloads) */
   dataSource: "mock" | "rust";
   set: (patch: Partial<Omit<SettingsStore, "set">>) => void;
@@ -29,7 +28,6 @@ export const useSettings = create<SettingsStore>()(
       onboarded: false,
       sidebarOpen: false,
       hiddenVenues: [],
-      geoBlocked: false,
       dataSource: "mock",
       set: (patch) => set(patch),
     }),

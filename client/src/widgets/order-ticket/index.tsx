@@ -13,8 +13,10 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { WidgetEmpty } from "@/board/WidgetStates";
 import { formatCents, formatNumber, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
+import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Market, type MarketRef, type OrderRequest, type Side } from "@/model";
+import { PHOENIX_RENT_NOTE, activatePhoenix, depositPacifica } from "@/lib/venueSetup";
+import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
   DEFAULT_SLIPPAGE_BPS,
   LEVERAGES,
@@ -50,6 +52,17 @@ type Quote = {
   rows: [string, string][];
 };
 
+type Flight = {
+  clientId: string;
+  venue: Market["venue"];
+  phase: "sending" | "checking";
+  since: number;
+  /** captured at click: the toast describes what was sent, not the current inputs */
+  describe: string;
+  requested: number;
+};
+
+const STILL_CHECKING_MS = 10_000;
 const trim = (n: number, decimals = 4) => String(Number(n.toFixed(decimals)));
 const isTyping = (el: EventTarget) =>
   el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
@@ -64,8 +77,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const feed = useMarket((s) => s.feeds[market.venue]);
   const ticker = useMarket((s) => s.tickers[market.id]);
   const book = useMarket((s) => s.books[market.id]);
-  const geoBlocked = useSettings((s) => s.geoBlocked);
+  const gate = useUi((s) => s.venueGates[market.venue]);
   const confirmOrders = useSettings((s) => s.confirmOrders);
+  const now = useNow();
 
   const [isLong, setIsLong] = useState(true);
   const [orderType, setOrderType] = useState<"market" | "limit">("market");
@@ -78,7 +92,11 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const [tpsl, setTpsl] = useState(false);
   const [amountInput, setAmountInput] = useState("");
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [pending, setPending] = useState(false);
+  // One order at a time. "checking" = venue never confirmed (ErrorDto unknown): it may have
+  // landed, so the ticket stays locked until orderStatus settles it. Never auto-retried.
+  const [flight, setFlight] = useState<Flight | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busyUntil, setBusyUntil] = useState(0);
   const busy = useRef(false);
 
   useTicketIntent({ id, config, link, market, setIsLong, setOrderType, setLimit });
@@ -140,7 +158,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (wallet.kind === "none") return "Connect a wallet to trade";
     if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
-    if (isPrediction && geoBlocked) return "Jupiter Predict blocks buys from US/KR/AU";
+    // ticket only buys predictions; perps may still reduce
+    if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return "Not available in your region";
+    if (busyUntil > now) return `Busy, retrying in ${Math.ceil((busyUntil - now) / 1000)}s`;
     if (isLimit && limitPrice <= 0) return "Enter a limit price";
     if (quote.size <= 0) return isPrediction ? "Enter an amount" : "Enter a size";
     if (isPrediction && Number(amountInput) < PREDICT_MIN_USD) return `Minimum ${formatUsd(PREDICT_MIN_USD, 0)}`;
@@ -152,6 +172,11 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
 
   const describe = `${quote.label}${isPrediction ? "" : ` ${market.name}`} on ${VENUE_LABEL[market.venue]}`;
 
+  const settle = () => {
+    setFlight(null);
+    busy.current = false;
+  };
+
   async function execute() {
     if (busy.current || reason) return;
     busy.current = true;
@@ -159,33 +184,91 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     const approved = await authorize(isPrediction ? `${describe} · ${market.name}` : describe);
     if (!approved) {
       busy.current = false;
-      toast.info("Order cancelled");
+      toast.info("Touch ID cancelled");
       return;
     }
-    setPending(true);
+    // one clientId per click: the venue (and orderStatus) dedupe on it
+    const order = buildOrder(crypto.randomUUID());
+    const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, requested: quote.size };
+    setFlight(sent);
     try {
-      const result = await source.placeOrder(market.venue, buildOrder());
-      const price = result.avgPrice ?? quote.price;
-      const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
-      if (result.status === "rejected") toast.error(`Order rejected: ${result.message ?? "venue rejected"}`, { duration: Infinity });
-      else if (result.status === "open" || result.status === "pending") toast.info(`Resting ${describe} @ ${at}`);
-      else toast.success(`Filled ${describe} @ ${at}`);
+      report(await source.placeOrder(market.venue, order), sent);
+      settle();
     } catch (e) {
-      toast.error(`Order failed: ${toErrorDto(e).message}`, { duration: Infinity });
-    } finally {
-      busy.current = false;
-      setPending(false);
+      const err = toErrorDto(e);
+      if (err.kind === "unknown") return setFlight({ ...sent, phase: "checking", since: Date.now() });
+      settle();
+      onError(err);
     }
   }
 
-  /** Wire order (crates/model OrderRequest): decimal strings, one clientId per submit. */
-  function buildOrder(): OrderRequest {
+  /** Manual only: ask the venue what became of the unconfirmed order. */
+  async function refresh() {
+    if (!flight || refreshing) return;
+    setRefreshing(true);
+    try {
+      const result = await source.orderStatus(flight.venue, flight.clientId);
+      if (result === null) toast.error(`Order didn't go through: ${flight.describe}. Nothing was filled.`);
+      else report(result, flight);
+      settle();
+    } catch (e) {
+      const err = toErrorDto(e);
+      if (err.kind !== "unknown") toast.error(`Couldn't check the order: ${err.message}`);
+      setFlight({ ...flight, since: Date.now() });
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  function report(result: OrderResult, f: Flight) {
+    const price = result.avgPrice ?? quote.price;
+    const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
+    const sticky = { duration: Infinity };
+    switch (result.status) {
+      case "filled":
+        return toast.success(`Filled ${f.describe} @ ${at}`);
+      case "partially_filled":
+        return toast.info(`Filled ${trim(result.filledSize)} / ${trim(f.requested)} · ${f.describe} @ ${at}. The rest is open.`);
+      case "pending":
+        return toast.info(`Pending: ${f.describe}. Waiting for the venue to match it; it can't be cancelled.`);
+      case "open":
+        return toast.info(`Resting ${f.describe}`);
+      default:
+        return toast.error(`Order ${result.status}: ${result.message ?? f.describe}`, sticky);
+    }
+  }
+
+  function onError(err: ErrorDto) {
+    const venue = VENUE_LABEL[market.venue];
+    switch (err.kind) {
+      case "rejected":
+        return toast.error(`Rejected by ${venue}: ${err.message}`, { duration: Infinity });
+      case "geo_blocked":
+        useUi.getState().setVenueGate(market.venue, "geo_blocked");
+        return toast.error(`${venue}: not available in your region`);
+      case "not_onboarded":
+        useUi.getState().setVenueGate(market.venue, "not_onboarded");
+        return toast.info(err.message);
+      case "rate_limited":
+        setBusyUntil(Date.now() + (err.retryAfterMs ?? 5_000));
+        return toast.warning(`${venue} is busy. Try again in a moment.`);
+      case "signer":
+        return toast.info("Touch ID cancelled");
+      case "auth":
+        return toast.error("Connect a wallet to trade");
+      default:
+        return toast.error(`Order failed: ${err.message}`, { duration: Infinity });
+    }
+  }
+
+  /** Wire order (crates/model OrderRequest): decimal strings. */
+  function buildOrder(clientId: string): OrderRequest {
     const kind: OrderRequest["kind"] = isLimit
       ? { type: "limit", price: decimal(limitPrice, market.decimals), tif: "gtc" }
       : { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS };
     if (isPrediction) {
       return {
-        clientId: crypto.randomUUID(),
+        clientId,
         symbol: market.symbol,
         side: "buy",
         outcome: quote.side,
@@ -195,7 +278,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       };
     }
     return {
-      clientId: crypto.randomUUID(),
+      clientId,
       symbol: market.symbol,
       side: quote.side === "long" ? "buy" : "sell",
       kind,
@@ -206,7 +289,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   }
 
   function submit() {
-    if (busy.current || reason) return;
+    if (busy.current || flight || reason) return;
     if (confirmOrders && !reviewOpen) return setReviewOpen(true);
     void execute();
   }
@@ -374,8 +457,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         {isPrediction && <p className="pt-1 text-[11px] text-faint">Fills at current ask · custodial via Jupiter</p>}
       </dl>
 
-      <div className="mt-auto">
-        {wallet.kind === "none" ? (
+      <div className="mt-auto flex flex-col gap-2">
+        {flight?.phase === "checking" && (
+          <CheckingStatus stale={now - flight.since > STILL_CHECKING_MS} refreshing={refreshing} onRefresh={refresh} />
+        )}
+        {gate === "not_onboarded" && wallet.kind === "key" ? (
+          <VenueSetupCta venue={market.venue} />
+        ) : wallet.kind === "none" ? (
           <Button
             variant="secondary"
             className="h-11 w-full rounded-control text-[13px] font-semibold"
@@ -386,20 +474,20 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         ) : (
           <Button
             onClick={submit}
-            disabled={reason !== null || pending}
+            disabled={reason !== null || flight !== null}
             title={reason ?? undefined}
             className={cn(
               "h-11 w-full rounded-control text-[13px] font-semibold disabled:opacity-100",
-              reason
+              reason || flight
                 ? "bg-panel-2 text-muted-foreground"
                 : isLong
                   ? "skeuo bg-pos text-neutral-950 hover:bg-pos/90"
                   : "skeuo bg-neg text-neutral-950 hover:bg-neg/90",
             )}
           >
-            {pending && <IconLoader2 className="animate-spin" aria-hidden />}
-            {pending ? "Submitting…" : (reason ?? quote.label)}
-            {!pending && !reason && <kbd className="ml-1 font-mono text-[11px] opacity-60">⌘↵</kbd>}
+            {flight && <IconLoader2 className="animate-spin" aria-hidden />}
+            {flight ? (flight.phase === "sending" ? "Submitting…" : "Waiting for the venue") : (reason ?? quote.label)}
+            {!flight && !reason && <kbd className="ml-1 font-mono text-[11px] opacity-60">⌘↵</kbd>}
           </Button>
         )}
       </div>
@@ -440,6 +528,54 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       </Dialog>
     </div>
   );
+}
+
+function CheckingStatus({ stale, refreshing, onRefresh }: { stale: boolean; refreshing: boolean; onRefresh: () => void }) {
+  return (
+    <div role="status" className="flex items-center justify-between gap-2 rounded-control bg-warn/10 px-3 py-2 text-warn">
+      <span className="flex min-w-0 items-center gap-2">
+        <IconLoader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden />
+        <span className="min-w-0">{stale ? "Still checking. Don't place it again." : "Checking order status…"}</span>
+      </span>
+      {stale && (
+        <Button size="xs" variant="secondary" disabled={refreshing} onClick={onRefresh}>
+          {refreshing ? "Checking…" : "Refresh"}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Venue said not_onboarded: the one-time setup replaces the submit button. */
+function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
+  const [running, setRunning] = useState(false);
+  const go = async (action: () => unknown) => {
+    setRunning(true);
+    await action();
+    setRunning(false);
+  };
+  if (venue === "phoenix") {
+    return (
+      <div className="flex flex-col gap-1.5">
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled={running} onClick={() => go(activatePhoenix)}>
+          {running && <IconLoader2 className="animate-spin" aria-hidden />}
+          Activate Phoenix
+        </Button>
+        <p className="text-center text-[11px] text-muted-foreground">{PHOENIX_RENT_NOTE}</p>
+      </div>
+    );
+  }
+  if (venue === "pacifica") {
+    return (
+      <div className="flex flex-col gap-1.5">
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" onClick={depositPacifica}>
+          Deposit to Pacifica
+        </Button>
+        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral before your first trade.</p>
+      </div>
+    );
+  }
+  return <p className="text-center text-[12px] text-muted-foreground">{VENUE_LABEL[venue]} account isn't set up yet.</p>;
 }
 
 /** Applies orderbook / event-card prefill sent on this ticket's link group (or to every ticket). */

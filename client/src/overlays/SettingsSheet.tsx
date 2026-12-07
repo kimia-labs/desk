@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { IconCopy } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
@@ -11,8 +12,9 @@ import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL } from "@/model";
-import { source, toErrorDto, type DevVenueState } from "@/data/source";
+import { PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey, depositPacifica } from "@/lib/venueSetup";
+import { VENUE_LABEL, type SecurityMode } from "@/model";
+import { DEV_ORDER_STATES, source, toErrorDto, type DevOrderState, type DevVenueState } from "@/data/source";
 import { setWallet, useAccount, useDesk } from "@/store/account";
 import { VENUES, useMarket } from "@/store/market";
 import { useSettings, type TouchIdFrequency } from "@/store/settings";
@@ -77,6 +79,7 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
 function WalletTab() {
   const wallet = useAccount((s) => s.wallet);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [exported, setExported] = useState<string | null>(null);
   if (wallet.kind === "none") return <WalletSetup />;
   const pubkey = wallet.pubkey ?? "";
 
@@ -84,13 +87,11 @@ function WalletTab() {
     await navigator.clipboard.writeText(pubkey);
     toast.success("Public key copied");
   };
-  // ponytail: copies to clipboard; step B gives export its own reveal sheet
   const exportKey = async () => {
-    if (!(await authorize("Export secret key"))) return;
+    // key export always asks, whatever the unlock window
+    if (!(await authorize("Export secret key", { always: true }))) return;
     const secret = await attempt(() => source.walletExport());
-    if (!secret) return;
-    await navigator.clipboard.writeText(secret);
-    toast.success("Secret key copied. Clear your clipboard after saving it.");
+    if (secret) setExported(secret);
   };
   const remove = async () => {
     if (await removeWallet()) toast.info("Wallet removed");
@@ -104,10 +105,11 @@ function WalletTab() {
         </Button>
       </Row>
       {wallet.kind === "key" && (
-        <Row label="Export secret key" hint="Requires Touch ID">
+        <Row label="Export secret key" hint="Always asks for Touch ID">
           <Button variant="secondary" size="sm" onClick={exportKey}>Export</Button>
         </Row>
       )}
+      <SecretDialog secret={exported} onClose={() => setExported(null)} />
       <Row label="Remove wallet">
         <Button variant="destructive" size="sm" onClick={() => setConfirmRemove(true)}>Remove</Button>
       </Row>
@@ -123,18 +125,66 @@ function WalletTab() {
   );
 }
 
+/** Secret shown once after export: masked until revealed, copy on request. */
+function SecretDialog({ secret, onClose }: { secret: string | null; onClose: () => void }) {
+  const [shown, setShown] = useState(false);
+  const close = () => {
+    setShown(false);
+    onClose();
+  };
+  const copy = async () => {
+    if (!secret) return;
+    await navigator.clipboard.writeText(secret);
+    toast.success("Secret key copied. Clear your clipboard after saving it.");
+  };
+  return (
+    <Dialog open={secret !== null} onOpenChange={(o) => !o && close()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Secret key</DialogTitle>
+          <DialogDescription>Anyone with this key controls the wallet. Never share it or paste it into a website.</DialogDescription>
+        </DialogHeader>
+        <p
+          aria-label={shown ? "Secret key" : "Secret key, hidden"}
+          className={cn("rounded-control bg-background/60 p-3 font-mono text-[12px] break-all", !shown && "blur-sm select-none")}
+        >
+          {secret}
+        </p>
+        <DialogFooter>
+          <Button variant="secondary" onClick={() => setShown((s) => !s)}>{shown ? "Hide" : "Reveal"}</Button>
+          <Button variant="secondary" onClick={copy}>
+            <IconCopy aria-hidden /> Copy
+          </Button>
+          <Button onClick={close}>Done</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+const toMode = (f: TouchIdFrequency): SecurityMode => (f === "every" ? { mode: "every_trade" } : { mode: "window", minutes: Number(f) });
+const fromMode = (m: SecurityMode): TouchIdFrequency => (m.mode === "every_trade" ? "every" : (String(m.minutes) as TouchIdFrequency));
+
 function SecurityTab() {
   const { touchId, confirmOrders, set } = useSettings();
+  // the source persists the mode (Rust store / mock localStorage); settings keeps a cache for authorize()
+  useEffect(() => {
+    source.securityGet().then((m) => set({ touchId: fromMode(m) }), () => {});
+  }, [set]);
+  const change = async (v: string) => {
+    const f = v as TouchIdFrequency;
+    if ((await attempt(async () => (await source.securitySet(toMode(f)), true))) === true) set({ touchId: f });
+  };
   return (
     <div className="flex flex-col gap-1">
-      <Row label="Touch ID" hint="How often trades ask for Touch ID">
-        <Select value={touchId} onValueChange={(v) => set({ touchId: v as TouchIdFrequency })}>
-          <SelectTrigger className="w-40" aria-label="Touch ID frequency"><SelectValue /></SelectTrigger>
+      <Row label="Touch ID for trades" hint="Withdrawals, approvals and key export always ask">
+        <Select value={touchId} onValueChange={change}>
+          <SelectTrigger className="w-44" aria-label="Touch ID for trades"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectItem value="every">Every trade</SelectItem>
-            <SelectItem value="5">Unlock for 5 min</SelectItem>
-            <SelectItem value="15">Unlock for 15 min</SelectItem>
-            <SelectItem value="60">Unlock for 60 min</SelectItem>
+            <SelectItem value="5">Unlock window · 5 min</SelectItem>
+            <SelectItem value="15">Unlock window · 15 min</SelectItem>
+            <SelectItem value="60">Unlock window · 60 min</SelectItem>
           </SelectContent>
         </Select>
       </Row>
@@ -147,11 +197,9 @@ function SecurityTab() {
 
 function VenuesTab() {
   const desk = useDesk();
-  const geoBlocked = useSettings((s) => s.geoBlocked);
-  const approve = async (what: string, run: () => Promise<void>) => {
-    if (!(await authorize(what))) return;
-    if ((await attempt(async () => (await run(), true))) === true) toast.success(`${what}: done`);
-  };
+  const wallet = useAccount((s) => s.wallet);
+  const canSign = wallet.kind === "key";
+  const signHint = wallet.kind === "watch_only" ? "Watch-only wallet can't sign" : "Connect a wallet first";
   return (
     <div className="flex flex-col gap-1">
       {desk.venues.map((v) => (
@@ -162,18 +210,27 @@ function VenuesTab() {
           </span>
         </Row>
       ))}
-      <Row label="Pacifica agent key" hint="Lets Desk sign Pacifica orders">
-        <Button variant="secondary" size="sm" onClick={() => approve("Approve Pacifica agent key", () => source.pacificaBindAgent())}>Approve</Button>
+      <p className="pt-3 pb-1 text-[11px] font-medium text-muted-foreground">Setup</p>
+      <Row
+        label="Pacifica trading key"
+        hint={wallet.pacificaAgent ? `Approved · ${shortKey(wallet.pacificaAgent)}` : "Lets Desk sign Pacifica orders without asking your main key"}
+      >
+        <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={approvePacificaKey}>
+          {wallet.pacificaAgent ? "Re-approve" : "Approve trading key"}
+        </Button>
       </Row>
-      <Row label="Phoenix" hint="Sign in with your wallet">
-        <Button variant="secondary" size="sm" onClick={() => approve("Activate Phoenix", () => source.phoenixRegister())}>Activate</Button>
+      <Row label="Pacifica deposit" hint="USDC collateral for Pacifica perps">
+        <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={depositPacifica}>
+          Deposit
+        </Button>
       </Row>
-      <Row label="Jupiter Predict region" hint="Buys are blocked from the US, South Korea and Australia">
-        <Switch
-          checked={geoBlocked}
-          onCheckedChange={(v) => useSettings.getState().set({ geoBlocked: v })}
-          aria-label="Simulate blocked region"
-        />
+      <Row label="Phoenix account" hint={PHOENIX_RENT_NOTE}>
+        <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={activatePhoenix}>
+          Activate
+        </Button>
+      </Row>
+      <Row label="Jupiter Predict region" hint="Buying is blocked in some regions (e.g. US, South Korea, Australia). Selling and claiming still work." >
+        <span />
       </Row>
     </div>
   );
@@ -188,12 +245,25 @@ function AppearanceTab() {
   );
 }
 
+const ORDER_STATE_LABEL: Record<DevOrderState, string> = {
+  none: "None",
+  unknown: "Unknown (no confirm)",
+  pending: "Pending",
+  partially_filled: "Partially filled",
+  rejected: "Rejected",
+  geo_blocked: "Geo-blocked",
+  not_onboarded: "Not onboarded",
+  rate_limited: "Rate limited",
+  signer: "Touch ID cancelled",
+};
+
 function DeveloperTab() {
   const feeds = useMarket((s) => s.feeds);
   const wallet = useAccount((s) => s.wallet);
   const dataSource = useSettings((s) => s.dataSource);
   const dev = source?.dev;
-  const [forced, setForced] = useState<Partial<Record<(typeof VENUES)[number], DevVenueState>>>({});
+  const [forcedOrder, setForcedOrder] = useState<DevOrderState>(() => dev?.forcedOrder() ?? "none");
+  const [forced, setForced] =useState<Partial<Record<(typeof VENUES)[number], DevVenueState>>>({});
   const force = (venue: (typeof VENUES)[number], state: DevVenueState) => {
     dev?.setVenue(venue, state);
     setForced((f) => ({ ...f, [venue]: state }));
@@ -216,6 +286,16 @@ function DeveloperTab() {
       </Row>
       {dev && (
         <>
+          <Row label="Force order result" hint="Every order ends in this state until set back to None">
+            <Select value={forcedOrder} onValueChange={(v) => { dev.forceOrder(v as DevOrderState); setForcedOrder(v as DevOrderState); }}>
+              <SelectTrigger className="w-40" aria-label="Force order result"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {DEV_ORDER_STATES.map((s) => (
+                  <SelectItem key={s} value={s}>{ORDER_STATE_LABEL[s]}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </Row>
           <p className="py-2 text-[11px] text-muted-foreground">Simulate feed states to check every widget state.</p>
           {VENUES.map((venue) => (
             <Row key={venue} label={VENUE_LABEL[venue]} hint={forced[venue] === "frozen" ? "Frozen (goes stale after 10s)" : feeds[venue].status}>

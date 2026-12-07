@@ -21,8 +21,8 @@ export const tauriSource: DataSource = {
   events: () => call("events"),
   book: (venue, symbol) => call("book", { venue, symbol }),
   candles: (venue, symbol, interval, from, to) => call("candles", { venue, symbol, interval, from, to }),
-  // ponytail: no news command in Rust yet; the News widget shows its empty state
-  news: async () => [],
+  // ponytail: no news command in Rust yet (issue #15); serve the mock headlines until it lands
+  news: async () => (await import("@/mock/catalog")).NEWS_SEED,
 
   account: (venue) => call("account", { venue }),
   desk: () => call("desk"),

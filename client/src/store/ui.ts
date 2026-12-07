@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { MarketRef, Side } from "@/model";
+import type { MarketRef, Side, Venue } from "@/model";
 import type { LinkColor } from "@/store/boards";
 
 /** Something asked an Order ticket to prefill (orderbook price click, event card Buy). */
@@ -14,6 +14,9 @@ export type TicketIntent = {
 
 type TouchIdRequest = { reason: string; resolve: (ok: boolean) => void };
 
+/** What a venue said it won't do for us this session (from order errors). */
+export type VenueGate = "geo_blocked" | "not_onboarded";
+
 type UiStore = {
   commandOpen: boolean;
   widgetPaletteOpen: boolean;
@@ -21,8 +24,10 @@ type UiStore = {
   ticketIntent: TicketIntent | null;
   touchIdRequest: TouchIdRequest | null;
   unlockedUntil: number;
-  set: (patch: Partial<Omit<UiStore, "set" | "sendTicketIntent">>) => void;
+  venueGates: Partial<Record<Venue, VenueGate>>;
+  set: (patch: Partial<Omit<UiStore, "set" | "sendTicketIntent" | "setVenueGate">>) => void;
   sendTicketIntent: (intent: Omit<TicketIntent, "nonce">) => void;
+  setVenueGate: (venue: Venue, gate: VenueGate | null) => void;
 };
 
 export const useUi = create<UiStore>()((set) => ({
@@ -32,6 +37,8 @@ export const useUi = create<UiStore>()((set) => ({
   ticketIntent: null,
   touchIdRequest: null,
   unlockedUntil: 0,
+  venueGates: {},
   set: (patch) => set(patch),
   sendTicketIntent: (intent) => set({ ticketIntent: { ...intent, nonce: Date.now() } }),
+  setVenueGate: (venue, gate) => set((s) => ({ venueGates: { ...s.venueGates, [venue]: gate ?? undefined } })),
 }));

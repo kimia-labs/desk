@@ -10,10 +10,10 @@ import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
 import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type OrderRequest, type Position, type Venue } from "@/model";
+import { VENUE_LABEL, type OpenOrder, type OrderRequest, type Position, type Venue } from "@/model";
 import { source, toErrorDto } from "@/data/source";
 import { DEFAULT_SLIPPAGE_BPS, decimal, stepDecimals } from "@/lib/trading";
-import { usePositions } from "@/store/account";
+import { useAccount, usePositions } from "@/store/account";
 import { VENUES as ALL_VENUES, marketById } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 
@@ -37,12 +37,14 @@ function closeReason(p: Position) {
 
 function Positions({ groupByVenue }: Config) {
   const positions = usePositions();
+  const desk = useAccount((s) => s.desk);
+  const orders = desk?.venues.flatMap((v) => v.openOrders) ?? [];
   const [closing, setClosing] = useState<string | null>(null);
 
   const rows: Row[] = positions.map((p) => ({ ...p, key: rowKey(p) }));
   const close = (r: Row) => setClosing(r.key);
   const closingRow = rows.find((r) => r.key === closing) ?? null;
-  if (rows.length === 0) return <WidgetEmpty message="No open positions" />;
+  if (rows.length === 0 && orders.length === 0) return <WidgetEmpty message="No open positions" />;
 
   const perps = rows.filter((r) => r.kind !== "prediction");
   const predictions = rows.filter((r) => r.kind === "prediction");
@@ -51,8 +53,84 @@ function Positions({ groupByVenue }: Config) {
     <div className="h-full overflow-auto p-3 text-[12px]">
       {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
       {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
+      {orders.length > 0 && <OrdersTable orders={orders} />}
       <CloseDialog row={closingRow} onDone={() => setClosing(null)} />
     </div>
+  );
+}
+
+const STATUS_LABEL: Record<OpenOrder["status"], string> = {
+  open: "Open",
+  pending: "Pending",
+  partially_filled: "Partly filled",
+  filled: "Filled",
+  cancelled: "Cancelled",
+  rejected: "Rejected",
+};
+
+function OrdersTable({ orders }: { orders: OpenOrder[] }) {
+  return (
+    <table className="mt-4 w-full">
+      <caption className="pb-1 text-left text-muted-foreground">Open orders</caption>
+      <thead className="border-b border-line">
+        <tr>
+          <th className={th}>Market</th>
+          <th className={th}>Side</th>
+          <th className={th}>Price</th>
+          <th className={th}>Size</th>
+          <th className={th}>Status</th>
+          <th className={th}>
+            <span className="sr-only">Actions</span>
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {orders.map((o) => {
+          const market = marketById(`${o.venue}:${o.symbol}`);
+          const isPrediction = market?.kind === "prediction";
+          const side = o.outcome ? `${o.side} ${o.outcome}` : o.side === "buy" ? "Long" : "Short";
+          return (
+            <tr key={o.venueOrderId} className="hover:bg-panel-2/50">
+              <td className={cn(td, "max-w-64 truncate font-medium")} title={market?.name}>
+                <span className="inline-flex items-center gap-1.5">
+                  <VenueLogo venue={o.venue} /> {market?.name ?? o.symbol}
+                </span>
+              </td>
+              <td className={cn(td, "capitalize")}>{side}</td>
+              <td className={cn(td, num)}>
+                {o.price === undefined ? "Market" : isPrediction ? formatCents(o.price) : formatNumber(o.price, market?.decimals ?? 2)}
+              </td>
+              <td className={cn(td, num)}>{sizeText(o.size)}</td>
+              <td className={td}>{STATUS_LABEL[o.status]}</td>
+              <td className={cn(td, "text-right")}>
+                {/* Jupiter Predict pending orders can't be cancelled */}
+                {o.status !== "pending" && <CancelButton order={o} label={market?.name ?? o.symbol} />}
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
+function CancelButton({ order, label }: { order: OpenOrder; label: string }) {
+  const [pending, setPending] = useState(false);
+  const cancel = async () => {
+    setPending(true);
+    try {
+      await source.cancelOrder(order.venue, order.symbol, order.venueOrderId);
+      toast.success(`Cancelled order · ${label}`);
+    } catch (e) {
+      toast.error(`Cancel failed: ${toErrorDto(e).message}`);
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <Button size="xs" variant="secondary" disabled={pending} aria-label={`Cancel order ${label}`} onClick={cancel}>
+      {pending ? "Cancelling…" : "Cancel"}
+    </Button>
   );
 }
 
@@ -81,11 +159,10 @@ const num = "font-mono tabular-nums";
 function ClaimButton({ row }: { row: Row }) {
   const [pending, setPending] = useState(false);
   const claim = async () => {
-    if (pending || !(await authorize(`Claim ${formatUsd(row.size)} · ${marketName(row)}`))) return;
+    if (pending || !row.positionPubkey || !(await authorize(`Claim ${formatUsd(row.size)} · ${marketName(row)}`, { always: true }))) return;
     setPending(true);
     try {
-      // ponytail: gen Position has no on-chain pubkey yet; the symbol stands in until crates/model adds it
-      await source.jupiterClaim(row.symbol);
+      await source.jupiterClaim(row.positionPubkey);
       toast.success(`Claimed ${formatUsd(row.size)}`);
     } catch (e) {
       toast.error(`Claim failed: ${toErrorDto(e).message}`, { duration: Infinity });
@@ -224,7 +301,7 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
               <Pnl value={r.uPnl} pct={pnlPct(r)} />
             </td>
             <td className={cn(td, "text-right")}>
-              {r.claimable ? <ClaimButton row={r} /> : <CloseButton row={r} onClose={onClose} />}
+              {r.claimable ? r.positionPubkey && <ClaimButton row={r} /> : <CloseButton row={r} onClose={onClose} />}
             </td>
           </tr>
         ))}

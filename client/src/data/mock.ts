@@ -7,6 +7,7 @@ import type {
   Level,
   Market,
   NewsItem,
+  OpenOrder,
   OrderRequest,
   OrderResult,
   Position,
@@ -17,9 +18,10 @@ import type {
   VenueAccount,
   WalletStatus,
 } from "@/model";
+import { VENUE_LABEL } from "@/model";
 import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
 import { PREDICT_FEE, TAKER_FEE, estLiq, findReducible, marginFor } from "@/lib/trading";
-import type { DataSource, DevVenueState, Interval } from "./source";
+import type { DataSource, DevOrderState, DevVenueState, Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
 
@@ -30,7 +32,6 @@ const NEWS_EVERY_TICKS = 45;
 const BOOK_LEVELS = 50;
 const HISTORY_BARS = 500;
 const INTERVAL_S: Record<Interval, number> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14_400, "1d": 86_400 };
-const FAIL_REASONS = ["Slippage exceeded", "Venue rejected order", "Blockhash expired, try again"];
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -68,6 +69,13 @@ let news: NewsItem[] = NEWS_SEED;
 let positions: OpenPosition[] = POSITION_SEEDS.map((p) => ({ ...p }));
 const collateral: Record<Venue, number> = { ...COLLATERAL };
 const results = new Map<string, OrderResult>();
+let openOrders: OpenOrder[] = [];
+/** Dev: every order ends in this state until set back to "none". */
+let forcedOrder: DevOrderState = "none";
+/** clientId → time until which orderStatus still answers "unknown" */
+const unknownUntil = new Map<string, number>();
+const UNKNOWN_FOR_MS = 12_000;
+const RATE_LIMIT_MS = 5_000;
 /** candles per `${marketId}|${interval}`, time in unix seconds */
 const series = new Map<string, Candle[]>();
 
@@ -224,8 +232,7 @@ function buildAccount(venue: Venue): VenueAccount {
     equityUsd,
     uPnl,
     positions: valued,
-    // ponytail: mock limit orders aren't kept; real ones come from the venue feeds
-    openOrders: [],
+    openOrders: openOrders.filter((o) => o.venue === venue),
     collateralUsd,
     availableUsd: collateralUsd,
     marginUsedUsd,
@@ -272,7 +279,7 @@ function fillPerp(market: Market, req: OrderRequest, result: OrderResult): Order
   const cost = margin + price * size * TAKER_FEE;
   if (cost > collateral[market.venue]) fail("rejected", "Insufficient margin");
   collateral[market.venue] -= cost;
-  positions = [...positions, { venue: market.venue, kind: "perp", symbol: market.symbol, side, size, entry: price, margin, liqPx: estLiq(price, side, leverage) }];
+  addPosition({ venue: market.venue, kind: "perp", symbol: market.symbol, side, size, entry: price, margin, liqPx: estLiq(price, side, leverage) });
   return { ...result, filledSize: size, avgPrice: price };
 }
 
@@ -295,8 +302,41 @@ function fillPrediction(market: Market, req: OrderRequest, result: OrderResult):
   if (cost > collateral[market.venue]) fail("rejected", "Insufficient balance");
   collateral[market.venue] -= cost;
   const shares = usd / price;
-  positions = [...positions, { venue: market.venue, kind: "prediction", symbol: market.symbol, side: outcome, size: shares, entry: price, margin: 0 }];
+  addPosition({ venue: market.venue, kind: "prediction", symbol: market.symbol, side: outcome, size: shares, entry: price, margin: 0 });
   return { ...result, filledSize: shares, avgPrice: price };
+}
+
+/** Venues keep one position per market and side: a new fill merges at the size-weighted entry. */
+function addPosition(fill: OpenPosition) {
+  const same = (p: OpenPosition) => p.venue === fill.venue && p.symbol === fill.symbol && p.side === fill.side;
+  const held = positions.find(same);
+  if (!held) {
+    positions = [...positions, fill];
+    return;
+  }
+  const size = held.size + fill.size;
+  const entry = (held.entry * held.size + fill.entry * fill.size) / size;
+  positions = positions.map((p) => (same(p) ? { ...p, size, entry, margin: p.margin + fill.margin, liqPx: fill.liqPx } : p));
+}
+
+const fill = (market: Market, req: OrderRequest, base: OrderResult) =>
+  market.kind === "prediction" ? fillPrediction(market, req, base) : fillPerp(market, req, base);
+
+function toOpenOrder(market: Market, req: OrderRequest, result: OrderResult): OpenOrder {
+  const value = Number(req.size.value);
+  return {
+    venue: market.venue,
+    symbol: req.symbol,
+    side: req.side,
+    outcome: req.outcome ?? undefined,
+    price: req.kind.type === "limit" ? Number(req.kind.price) : undefined,
+    // remaining in base units / shares
+    size: req.size.unit === "base" ? value : value / lastOf(market),
+    status: result.status,
+    venueOrderId: result.venueOrderId ?? randomBase58(10),
+    clientId: req.clientId,
+    createdAt: Date.now(),
+  };
 }
 
 // ---- stream ----
@@ -400,7 +440,14 @@ export const mockSource: DataSource = {
     requireSigner();
     if (venueState[venue] === "error") fail("network", "Venue unreachable");
     const market = marketOf(venue, req.symbol) ?? fail("rejected", "Unknown market");
-    if (Math.random() < 0.1) fail("rejected", FAIL_REASONS[Math.floor(Math.random() * FAIL_REASONS.length)]);
+    const forced = forcedOrder;
+    if (forced === "rejected") fail("rejected", "Price moved past your slippage limit");
+    if (forced === "geo_blocked") fail("geo_blocked", "Not available in your region");
+    if (forced === "not_onboarded") {
+      fail("not_onboarded", venue === "phoenix" ? "Activate your Phoenix account first" : `Deposit to ${VENUE_LABEL[venue]} first`);
+    }
+    if (forced === "rate_limited") throw { kind: "rate_limited", message: `${VENUE_LABEL[venue]} is busy`, retryAfterMs: RATE_LIMIT_MS } satisfies ErrorDto;
+    if (forced === "signer") fail("signer", "Touch ID cancelled");
     const base: OrderResult = {
       clientId: req.clientId,
       venueOrderId: randomBase58(10),
@@ -411,16 +458,37 @@ export const mockSource: DataSource = {
       message: null,
     };
     let result: OrderResult;
-    if (req.kind.type === "limit") result = { ...base, status: "open" };
+    if (forced === "pending") {
+      result = { ...base, status: "pending" };
+      openOrders = [...openOrders, toOpenOrder(market, req, result)];
+    } else if (req.kind.type === "limit") {
+      result = { ...base, status: "open" };
+      openOrders = [...openOrders, toOpenOrder(market, req, result)];
+    } else if (forced === "partially_filled") {
+      // half fills now, the rest rests as an open order
+      const half = { ...req, size: { ...req.size, value: String(Number(req.size.value) / 2) } };
+      result = { ...fill(market, half, base), status: "partially_filled" };
+      openOrders = [...openOrders, toOpenOrder(market, half, { ...result, status: "open" })];
+    }
     // ponytail: mock fills at top of book; slippageBps isn't simulated
-    else result = market.kind === "prediction" ? fillPrediction(market, req, base) : fillPerp(market, req, base);
+    else result = fill(market, req, base);
     results.set(req.clientId, result);
+    // landed, but the confirmation "timed out": the UI must reconcile via orderStatus
+    if (forced === "unknown") {
+      unknownUntil.set(req.clientId, Date.now() + UNKNOWN_FOR_MS);
+      fail("unknown", "No confirmation from the venue yet");
+    }
     return result;
   },
-  async cancelOrder() {
-    fail("rejected", "Order not found");
+  async cancelOrder(_venue, _symbol, venueOrderId) {
+    await sleep(400);
+    const order = openOrders.find((o) => o.venueOrderId === venueOrderId) ?? fail("rejected", "Order not found");
+    if (order.status === "pending") fail("rejected", "Pending orders can't be cancelled");
+    openOrders = openOrders.filter((o) => o !== order);
   },
   async orderStatus(_venue, clientId) {
+    await sleep(500);
+    if ((unknownUntil.get(clientId) ?? 0) > Date.now()) fail("unknown", "Still waiting for the venue");
     return results.get(clientId) ?? null;
   },
 
@@ -470,8 +538,7 @@ export const mockSource: DataSource = {
   async jupiterClaim(positionPubkey) {
     requireSigner();
     await sleep(800);
-    // ponytail: mock keys positions by market symbol; Rust uses the on-chain position pubkey
-    const index = positions.findIndex((p) => p.venue === "jupiter_predict" && p.symbol === positionPubkey && p.claimable);
+    const index = positions.findIndex((p) => p.positionPubkey === positionPubkey && p.claimable);
     if (index < 0) fail("rejected", "Nothing to claim");
     collateral.jupiter_predict += positions[index].size;
     positions = positions.filter((_, i) => i !== index);
@@ -493,5 +560,11 @@ export const mockSource: DataSource = {
   // ponytail: mock streams every market regardless of subs (cheap at this size)
   setSubs() {},
 
-  dev: { setVenue },
+  dev: {
+    setVenue,
+    forceOrder: (state) => {
+      forcedOrder = state;
+    },
+    forcedOrder: () => forcedOrder,
+  },
 };
