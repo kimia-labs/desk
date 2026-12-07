@@ -74,11 +74,11 @@ impl Rest {
     }
 
     async fn finish(&self, res: reqwest::Result<reqwest::Response>, kind: Kind) -> Result<Value> {
-        let res = res.map_err(|e| transport_error(&e, kind))?;
+        let res = res.map_err(|e| transport_error(e, kind))?;
         let status = res.status();
         self.observe_date(res.headers());
         let reset_ms = reset_ms(res.headers());
-        let body = res.text().await.map_err(|e| transport_error(&e, kind))?;
+        let body = res.text().await.map_err(|e| transport_error(e, kind))?;
         if status == StatusCode::TOO_MANY_REQUESTS {
             self.limiter.drain(reset_ms).await;
         }
@@ -106,7 +106,9 @@ pub(crate) fn local_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn transport_error(e: &reqwest::Error, kind: Kind) -> Error {
+/// Strips the URL: reqwest puts it in the message, and a keyed URL must never reach errors/logs.
+pub(crate) fn transport_error(e: reqwest::Error, kind: Kind) -> Error {
+    let e = e.without_url();
     if e.is_connect() {
         // Never reached the venue: safe either way.
         return Error::Network(e.to_string());

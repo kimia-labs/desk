@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Pacifica;
+use crate::rest::{Kind, transport_error};
 
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -177,8 +178,8 @@ impl Pacifica {
             let http = http.clone();
             async move {
                 let body = json!({"jsonrpc":"2.0","id":1,"method":"getAccountInfo","params":[key.to_string(),{"encoding":"jsonParsed"}]});
-                let v: Value = http.post(rpc).json(&body).send().await.map_err(|e| Error::Network(e.to_string()))?
-                    .json().await.map_err(|e| Error::Decode(e.to_string()))?;
+                let v: Value = http.post(rpc).json(&body).send().await.map_err(|e| transport_error(e, Kind::Read))?
+                    .json().await.map_err(|e| Error::Decode(e.without_url().to_string()))?;
                 Ok::<Value, Error>(v["result"]["value"].clone())
             }
         };
@@ -252,6 +253,37 @@ mod tests {
         assert!(matches!(p.bind_agent_wallet(&agent, &agent.pubkey()).await, Err(Error::Signer(_))));
         assert!(matches!(p.approve_builder_code(&main, "x", Decimal::new(1, 3)).await, Err(Error::Rejected { .. })));
         assert!(matches!(p.withdraw(&main, Decimal::from_str("0.5").unwrap()).await, Err(Error::Rejected { .. })));
+    }
+
+    /// reqwest error text includes the URL; a keyed RPC/REST URL must never surface.
+    #[tokio::test]
+    async fn keyed_url_never_in_errors() {
+        // Accept-then-drop server → non-connect send error; port 9 → connect error.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let _ = l.accept().await;
+            }
+        });
+        for host in [addr.to_string(), "127.0.0.1:9".to_string()] {
+            let url = format!("http://{host}/?api-key=SECRET123");
+            let p = Pacifica::new(Config {
+                rest_url: url.clone(),
+                deposit: Some(DepositConfig::observed_pcfa5()),
+                rpc_url: Some(url),
+                ..Config::default()
+            });
+            let errs = [
+                p.verify_deposit_config().await.unwrap_err(),
+                p.rest.post("/x", &json!({})).await.unwrap_err(),
+                p.rest.get("/x", &[]).await.unwrap_err(),
+            ];
+            for e in errs {
+                let s = format!("{e} {e:?}");
+                assert!(!s.contains("SECRET123"), "{s}");
+            }
+        }
     }
 
     #[tokio::test]
