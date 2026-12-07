@@ -60,6 +60,10 @@ pub trait Venue: Send + Sync {
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult>;
     /// Venues without cancel (Jupiter Predict) return `Error::Rejected`.
     async fn cancel_order(&self, symbol: &str, venue_order_id: &str, signer: &dyn Signer) -> Result<()>;
-    /// Reconcile by client id after `Error::Unknown`. Ok(None) = venue never saw it.
+    /// Reconcile by client id after `Error::Unknown`.
+    /// `Ok(None)` ONLY when it is proven the order can never execute (its signed expiry /
+    /// blockhash has passed AND the venue shows no trace). While it still could land, or when
+    /// the venue can't be checked, return `Err(Error::Unknown)`. Callers must never re-place an
+    /// order unless they got `Ok(None)`; retries reuse the same `client_id`.
     async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>>;
 }
