@@ -35,8 +35,8 @@ pub const TESTNET_REST: &str = "https://test-api.pacifica.fi/api/v1";
 pub const TESTNET_WS: &str = "wss://test-ws.pacifica.fi/ws";
 
 /// Signature validity. Room for limiter wait is excluded (credits taken before signing);
-/// a slow Touch ID prompt triggers a re-sign (`signed_body_fresh`).
-const EXPIRY_MS: i64 = 30_000;
+/// covers a Touch ID prompt so one action = one prompt (see `signed_bodies`).
+const EXPIRY_MS: i64 = 60_000;
 const MARKETS_TTL: Duration = Duration::from_secs(3600);
 const INTERVALS: [&str; 11] = [
     "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "8h", "12h", "1d",
@@ -176,19 +176,38 @@ impl Pacifica {
         purpose: SignPurpose,
         prio: Prio,
     ) -> Result<Value> {
-        self.rest.acquire(req.path, prio).await?;
-        let (body, ts) =
-            canonical::signed_body_fresh(&req, account, signer, purpose, EXPIRY_MS, || {
-                self.rest.now_ms()
-            })
+        let (bodies, ts) = self
+            .sign_ops(&[&req], account, signer, purpose, prio)
             .await?;
+        self.post_signed(&req, &bodies[0], ts).await
+    }
+
+    /// Credits for every op, then one signature batch (one Touch ID).
+    async fn sign_ops(
+        &self,
+        reqs: &[&Built],
+        account: Pubkey,
+        signer: &dyn Signer,
+        purpose: SignPurpose,
+        prio: Prio,
+    ) -> Result<(Vec<Value>, i64)> {
+        for r in reqs {
+            self.rest.acquire(r.path, prio).await?;
+        }
+        canonical::signed_bodies(reqs, account, signer, purpose, EXPIRY_MS, || {
+            self.rest.now_ms()
+        })
+        .await
+    }
+
+    async fn post_signed(&self, req: &Built, body: &Value, ts: i64) -> Result<Value> {
         if req.op.starts_with("create")
             && let Some(cid) = req.data.get("client_order_id").and_then(Value::as_str)
         {
             self.intents
                 .record(cid, ts + EXPIRY_MS, self.rest.now_ms())?;
         }
-        self.rest.post(req.path, &body).await
+        self.rest.post(req.path, body).await
     }
 
     /// Full REST account state (also seeds the WS account stream).
@@ -241,6 +260,11 @@ impl Pacifica {
             Decimal::ZERO
         };
         let built = order::build(req, &m, mark, self.cfg.builder_code.as_deref())?;
+        let prio = if req.reduce_only {
+            Prio::Critical
+        } else {
+            Prio::Write
+        };
         if let Some(lev) = req.leverage {
             if lev == 0 || lev > m.max_leverage {
                 return Err(Error::Rejected {
@@ -264,16 +288,17 @@ impl Pacifica {
                     op: "update_leverage",
                     data: d,
                 };
-                self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Write)
+                // Leverage + order signed together: one Touch ID for the click.
+                let (bodies, ts) = self
+                    .sign_ops(&[&op, &built], account, signer, SignPurpose::Trade, prio)
+                    .await?;
+                self.rest
+                    .post(op.path, &bodies[0])
                     .await
                     .map_err(|e| leverage_error(e, cur, lev))?;
+                return self.post_signed(&built, &bodies[1], ts).await;
             }
         }
-        let prio = if req.reduce_only {
-            Prio::Critical
-        } else {
-            Prio::Write
-        };
         self.signed_post(built, account, signer, SignPurpose::Trade, prio)
             .await
     }

@@ -357,16 +357,22 @@ impl Keystore {
 
     /// Blocking (may show Touch ID). Async callers go through `KeySigner`.
     pub fn sign_blocking(&self, name: &str, msg: &[u8], purpose: SignPurpose) -> Result<Signature> {
-        self.sign_inner(name, msg, purpose, None)
+        Ok(self.sign_inner(name, &[msg], purpose, None)?.remove(0))
     }
 
+    /// All `msgs` under one prompt.
     fn sign_inner(
         &self,
         name: &str,
-        msg: &[u8],
+        msgs: &[&[u8]],
         purpose: SignPurpose,
         expect: Option<Pubkey>,
-    ) -> Result<Signature> {
+    ) -> Result<Vec<Signature>> {
+        let sign_all = |k: &SigningKey| {
+            msgs.iter()
+                .map(|m| Signature(k.sign(m).to_bytes()))
+                .collect()
+        };
         let _p = guard(&self.0.prompt);
         // Mode and epoch read together: a concurrent set_mode/lock/delete bumps the epoch, so
         // this prompt's result is never cached under a stale mode.
@@ -377,7 +383,7 @@ impl Keystore {
                 s.purge(self.0.clock.now());
                 if let Some(u) = s.keys.get(name) {
                     check_expected(&u.key, expect)?;
-                    return Ok(Signature(u.key.sign(msg).to_bytes()));
+                    return Ok(sign_all(&u.key));
                 }
             }
             (s.epoch, window)
@@ -385,7 +391,7 @@ impl Keystore {
         let seed = self.open(name, &reason(purpose, name))?;
         let key = SigningKey::from_bytes(seed.expose());
         check_expected(&key, expect)?;
-        let sig = Signature(key.sign(msg).to_bytes());
+        let sig = sign_all(&key);
         if let Some(w) = window {
             let mut s = guard(&self.0.state);
             if s.epoch == epoch {
@@ -497,9 +503,29 @@ impl Signer for KeySigner {
             message.to_vec(),
             self.pubkey,
         );
-        tokio::task::spawn_blocking(move || ks.sign_inner(&name, &msg, purpose, Some(pk)))
+        tokio::task::spawn_blocking(move || ks.sign_inner(&name, &[&msg], purpose, Some(pk)))
             .await
             .map_err(|e| Error::Signer(format!("sign task: {e}")))?
+            .map(|mut s| s.remove(0))
+    }
+
+    async fn sign_many(
+        &self,
+        messages: &[Vec<u8>],
+        purpose: SignPurpose,
+    ) -> Result<Vec<Signature>> {
+        let (ks, name, msgs, pk) = (
+            self.ks.clone(),
+            self.name.clone(),
+            messages.to_vec(),
+            self.pubkey,
+        );
+        tokio::task::spawn_blocking(move || {
+            let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+            ks.sign_inner(&name, &refs, purpose, Some(pk))
+        })
+        .await
+        .map_err(|e| Error::Signer(format!("sign task: {e}")))?
     }
 }
 
