@@ -1,7 +1,7 @@
 //! Per-client-order record written BEFORE a signed tx is sent, so `order_status` can reconcile
 //! after `Error::Unknown` or an app restart. Persisted to `state_dir` with an atomic rename.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -27,6 +27,8 @@ pub(crate) struct Track {
 pub(crate) struct Tracks {
     path: Option<PathBuf>,
     map: Mutex<HashMap<String, Track>>,
+    /// Ids with a place_order in flight (not yet recorded).
+    claimed: Mutex<HashSet<String>>,
 }
 
 impl Tracks {
@@ -41,11 +43,25 @@ impl Tracks {
                     .ok()
             })
             .unwrap_or_default();
-        Self { path, map: Mutex::new(map) }
+        Self { path, map: Mutex::new(map), claimed: Mutex::default() }
     }
 
     pub fn get(&self, client_id: &str) -> Option<Track> {
         self.map.lock().unwrap().get(client_id).cloned()
+    }
+
+    /// Reserve `client_id` for one place_order; known or in-flight ids are rejected.
+    pub fn claim(&self, client_id: &str) -> Result<()> {
+        let map = self.map.lock().unwrap();
+        if map.contains_key(client_id) || !self.claimed.lock().unwrap().insert(client_id.to_string()) {
+            return Err(Error::Rejected { code: "duplicate_client_id".into(), message: client_id.into() });
+        }
+        Ok(())
+    }
+
+    /// End the in-flight claim; a recorded id stays blocked via the map.
+    pub fn release(&self, client_id: &str) {
+        self.claimed.lock().unwrap().remove(client_id);
     }
 
     /// Insert and persist. Errors mean the caller must NOT send.
@@ -85,6 +101,18 @@ mod tests {
         assert_eq!(b.get("old"), None, "pruned");
         assert!(!dir.join("jup-predict-orders.json.tmp").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn claim_rejects_in_flight_and_recorded() {
+        let tr = Tracks::open(None);
+        tr.claim("c").unwrap();
+        assert!(tr.claim("c").is_err(), "in flight");
+        tr.release("c");
+        tr.claim("c").unwrap();
+        tr.record("c", t("s", now_ms())).unwrap();
+        tr.release("c");
+        assert!(tr.claim("c").is_err(), "recorded");
     }
 
     #[test]
