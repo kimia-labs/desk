@@ -425,6 +425,11 @@ export const mockSource: DataSource = {
   async news() {
     return news;
   },
+  async calendar(from, to) {
+    return EVENTS.filter((e) => e.endsAt >= from && e.endsAt <= to)
+      .map((e) => ({ id: `resolution:${e.id}`, kind: "resolution" as const, title: e.title, symbols: [], at: e.endsAt, source: "Jupiter Predict" }))
+      .sort((a, b) => a.at - b.at);
+  },
 
   async account(venue) {
     if (wallet.kind === "none") fail("auth", "No wallet connected");

@@ -131,6 +131,20 @@ export type PredictionEvent = { id: string, title: string, category: string,
  */
 endsAt: number, volumeUsd: number, source: string, outcomes: Array<PredictionOutcome>, };
 
+export type NewsItem = { id: string, source: string, title: string, url: string, coins: Array<string>, 
+/**
+ * Unix ms.
+ */
+publishedAt: number, };
+
+export type CalendarKind = "earnings" | "market_hours" | "resolution";
+
+export type CalendarEvent = { id: string, kind: CalendarKind, title: string, symbols: Array<string>, 
+/**
+ * Unix ms. Date-only events (earnings, hours) = 00:00 UTC of that day.
+ */
+at: number, source: string, };
+
 export type OrderSide = "buy" | "sell";
 
 export type TimeInForce = "gtc" | "ioc" | "post_only";

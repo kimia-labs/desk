@@ -117,6 +117,16 @@ pub fn run() {
                 });
             }
             app.manage(core);
+            let news = Arc::new(desk_news::News::new(desk_news::Config {
+                // build-time like HELIUS_RPC_URL; absent = RSS only
+                cryptopanic_token: option_env!("CRYPTOPANIC_TOKEN")
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| t.trim().to_owned()),
+                ..Default::default()
+            }));
+            let n = news.clone();
+            tauri::async_runtime::spawn(async move { n.run().await });
+            app.manage(news);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -127,6 +137,8 @@ pub fn run() {
             commands::events,
             commands::book,
             commands::candles,
+            commands::news,
+            commands::calendar,
             commands::account,
             commands::desk,
             commands::place_order,

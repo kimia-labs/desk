@@ -307,3 +307,27 @@ pub struct NewsItem {
     /// Unix ms.
     pub published_at: i64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum CalendarKind {
+    Earnings,
+    /// Holiday close / early close.
+    MarketHours,
+    /// Prediction event end.
+    Resolution,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CalendarEvent {
+    pub id: String,
+    pub kind: CalendarKind,
+    pub title: String,
+    pub symbols: Vec<String>,
+    /// Unix ms. Date-only events (earnings, hours) = 00:00 UTC of that day.
+    pub at: i64,
+    pub source: String,
+}
