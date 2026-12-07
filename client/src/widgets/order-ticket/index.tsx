@@ -27,6 +27,7 @@ import {
   estLiq,
   findReducible,
   marginFor,
+  orderOutcome,
   stepDecimals,
 } from "@/lib/trading";
 import { source, toErrorDto } from "@/data/source";
@@ -223,19 +224,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   function report(result: OrderResult, f: Flight) {
     const price = result.avgPrice ?? quote.price;
     const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
-    const sticky = { duration: Infinity };
-    switch (result.status) {
-      case "filled":
-        return toast.success(`Filled ${f.describe} @ ${at}`);
-      case "partially_filled":
-        return toast.info(`Filled ${trim(result.filledSize)} / ${trim(f.requested)} · ${f.describe} @ ${at}. The rest is open.`);
-      case "pending":
-        return toast.info(`Pending: ${f.describe}. Waiting for the venue to match it; it can't be cancelled.`);
-      case "open":
-        return toast.info(`Resting ${f.describe}`);
-      default:
-        return toast.error(`Order ${result.status}: ${result.message ?? f.describe}`, sticky);
-    }
+    const o = orderOutcome(result, f.describe, f.requested, at);
+    toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
   }
 
   function onError(err: ErrorDto) {
