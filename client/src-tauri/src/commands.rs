@@ -178,6 +178,12 @@ pub async fn pacifica_claim_access(app: S<'_>, code: String) -> R<()> {
     Ok(app.pacifica_claim_access(&code).await?)
 }
 
+/// `amount`: USDC decimal string.
+#[tauri::command]
+pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
+    Ok(app.pacifica_withdraw(amount).await?)
+}
+
 #[tauri::command]
 pub async fn jupiter_claim(app: S<'_>, position_pubkey: String) -> R<Option<String>> {
     Ok(app.jupiter_claim(&position_pubkey).await?)

@@ -140,6 +140,7 @@ struct FakeSetup {
     bind_fails: AtomicBool,
     binds: Mutex<Vec<(Pubkey, Pubkey)>>,
     main: Mutex<Option<Pubkey>>,
+    withdraws: Mutex<Vec<(Pubkey, Decimal)>>,
 }
 
 #[async_trait]
@@ -169,6 +170,11 @@ impl Setup for Arc<FakeSetup> {
     }
     async fn pacifica_claim_access(&self, main: &dyn Signer, _: &str) -> Result<()> {
         main.sign(b"claim", SignPurpose::Approve).await.map(drop)
+    }
+    async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()> {
+        main.sign(b"withdraw", SignPurpose::Withdraw).await?;
+        self.withdraws.lock().unwrap().push((main.pubkey(), amount));
+        Ok(())
     }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         *self.main.lock().unwrap() = main;
@@ -638,6 +644,12 @@ async fn orders_sign_with_main_or_pacifica_agent() {
     let agent = Pubkey::from_base58(st.pacifica_agent.as_deref().unwrap()).unwrap();
     assert_eq!(*r.setup.binds.lock().unwrap(), vec![(main, agent)]);
     assert_eq!(*r.setup.main.lock().unwrap(), Some(main));
+    // Withdraw signs with the main key even with an agent bound.
+    r.app.pacifica_withdraw(Decimal::TEN).await.unwrap();
+    assert_eq!(
+        *r.setup.withdraws.lock().unwrap(),
+        vec![(main, Decimal::TEN)]
+    );
 
     r.app.place_order(VenueId::Pacifica, &req()).await.unwrap();
     r.app

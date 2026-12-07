@@ -45,6 +45,7 @@ export const tauriSource: DataSource = {
   phoenixFunds: (direction, asset, amount) => call(`phoenix_${direction}`, { asset, amount }),
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
+  pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
 
   openStream(onEvent) {

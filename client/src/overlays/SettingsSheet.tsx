@@ -13,8 +13,17 @@ import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
+import {
+  PACIFICA_DEPOSIT_BLOCKED,
+  PHOENIX_FUNDS_NOTE,
+  PHOENIX_RENT_NOTE,
+  activatePhoenix,
+  approvePacificaKey,
+  movePhoenixFunds,
+  withdrawPacifica,
+  type FundsAsset,
+} from "@/lib/venueSetup";
 import { Input } from "@/components/ui/input";
-import { PHOENIX_FUNDS_NOTE, PHOENIX_RENT_NOTE, activatePhoenix, movePhoenixFunds, type FundsAsset, approvePacificaKey, depositPacifica } from "@/lib/venueSetup";
 import { VENUE_LABEL, type SecurityMode, type Venue } from "@/model";
 import { DEV_ORDER_STATES, source, toErrorDto, type DevOrderState, type DevVenueState } from "@/data/source";
 import { setWallet, useAccount, useDesk } from "@/store/account";
@@ -236,10 +245,13 @@ function VenuesTab() {
       >
         <PacificaBetaCode disabled={!canSign} />
       </Row>
-      <Row label="Pacifica deposit" hint="USDC collateral for Pacifica perps">
-        <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={depositPacifica}>
+      <Row label="Pacifica deposit" hint={PACIFICA_DEPOSIT_BLOCKED}>
+        <Button variant="secondary" size="sm" disabled title={PACIFICA_DEPOSIT_BLOCKED}>
           Deposit
         </Button>
+      </Row>
+      <Row label="Pacifica withdraw" hint="USDC to your main wallet. $1 fee, Touch ID every time.">
+        <WithdrawForm disabled={!canSign} />
       </Row>
       <Row label="Phoenix account" hint={PHOENIX_RENT_NOTE}>
         <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={activatePhoenix}>
@@ -303,6 +315,25 @@ function FundsDialog({ direction, onClose }: { direction: "deposit" | "withdraw"
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function WithdrawForm({ disabled }: { disabled: boolean }) {
+  const [amount, setAmount] = useState("");
+  const [running, setRunning] = useState(false);
+  const valid = /^\d+(\.\d{1,6})?$/.test(amount) && Number(amount) >= 1;
+  const submit = async () => {
+    setRunning(true);
+    if (await withdrawPacifica(amount)) setAmount("");
+    setRunning(false);
+  };
+  return (
+    <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (valid) void submit(); }}>
+      <Input value={amount} onChange={(e) => setAmount(e.target.value.trim())} placeholder="USDC" inputMode="decimal" aria-label="Withdraw amount (USDC)" className="w-24" disabled={disabled || running} />
+      <Button type="submit" variant="secondary" size="sm" disabled={disabled || running || !valid}>
+        Withdraw
+      </Button>
+    </form>
   );
 }
 
