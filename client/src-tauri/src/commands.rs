@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use desk_model::{
-    Book, CalendarEvent, Candle, Decimal, Desk, Market, NewsItem, OrderRequest, OrderResult,
+    Book, CalendarEvent, Candle, Decimal, Desk, Fill, Market, NewsItem, OrderRequest, OrderResult,
     PredictionEvent, Ticker, VenueAccount, VenueId,
 };
 use desk_news::News;
@@ -88,6 +88,11 @@ pub async fn account(app: S<'_>, venue: VenueId) -> R<VenueAccount> {
 }
 
 #[tauri::command]
+pub async fn fills(app: S<'_>, venue: VenueId) -> R<Vec<Fill>> {
+    Ok(app.fills(venue).await?)
+}
+
+#[tauri::command]
 pub fn desk(app: S<'_>) -> Desk {
     app.desk()
 }
@@ -155,6 +160,17 @@ pub fn security_set(app: S<'_>, mode: SecurityMode) -> R<SecurityMode> {
 #[tauri::command]
 pub async fn phoenix_register(app: S<'_>) -> R<String> {
     Ok(app.phoenix_register().await?)
+}
+
+/// `asset` = "USDC" | "SOL"; `amount` is a decimal string. Returns the tx signature.
+#[tauri::command]
+pub async fn phoenix_deposit(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+    Ok(app.phoenix_funds(true, &asset, amount).await?)
+}
+
+#[tauri::command]
+pub async fn phoenix_withdraw(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+    Ok(app.phoenix_funds(false, &asset, amount).await?)
 }
 
 #[tauri::command]

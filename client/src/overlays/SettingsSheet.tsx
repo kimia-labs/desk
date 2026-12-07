@@ -13,7 +13,16 @@ import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { PACIFICA_DEPOSIT_BLOCKED, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey, withdrawPacifica } from "@/lib/venueSetup";
+import {
+  PACIFICA_DEPOSIT_BLOCKED,
+  PHOENIX_FUNDS_NOTE,
+  PHOENIX_RENT_NOTE,
+  activatePhoenix,
+  approvePacificaKey,
+  movePhoenixFunds,
+  withdrawPacifica,
+  type FundsAsset,
+} from "@/lib/venueSetup";
 import { Input } from "@/components/ui/input";
 import { VENUE_LABEL, type SecurityMode, type Venue } from "@/model";
 import { DEV_ORDER_STATES, source, toErrorDto, type DevOrderState, type DevVenueState } from "@/data/source";
@@ -207,6 +216,7 @@ function VenuesTab() {
   const setVenueGate = useUi((s) => s.setVenueGate);
   const canSign = wallet.kind === "key";
   const signHint = wallet.kind === "watch_only" ? "Watch-only wallet can't sign" : "Connect a wallet first";
+  const [funds, setFunds] = useState<"deposit" | "withdraw" | null>(null);
   return (
     <div className="flex flex-col gap-1">
       {desk.venues.map((v) => (
@@ -248,10 +258,63 @@ function VenuesTab() {
           Activate
         </Button>
       </Row>
+      <Row label="Phoenix funds" hint="USDC or SOL collateral for Phoenix perps">
+        <span className="flex gap-2">
+          {(["deposit", "withdraw"] as const).map((d) => (
+            <Button key={d} variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={() => setFunds(d)}>
+              {d === "deposit" ? "Deposit" : "Withdraw"}
+            </Button>
+          ))}
+        </span>
+      </Row>
+      <FundsDialog direction={funds} onClose={() => setFunds(null)} />
       <Row label="Jupiter Predict region" hint="Buying is blocked in some regions (e.g. US, South Korea, Australia). Selling and claiming still work." >
         <span />
       </Row>
     </div>
+  );
+}
+
+/** Phoenix deposit/withdraw: amount, fee note, confirm → Touch ID (always) → toast with tx link. */
+function FundsDialog({ direction, onClose }: { direction: "deposit" | "withdraw" | null; onClose: () => void }) {
+  const [asset, setAsset] = useState<FundsAsset>("USDC");
+  const [amount, setAmount] = useState("");
+  const [pending, setPending] = useState(false);
+  const valid = /^\d+(\.\d+)?$/.test(amount) && Number(amount) > 0;
+  const title = direction === "withdraw" ? "Withdraw from Phoenix" : "Deposit to Phoenix";
+  const submit = async () => {
+    if (!direction || !valid || pending) return;
+    setPending(true);
+    const ok = await movePhoenixFunds(direction, asset, amount);
+    setPending(false);
+    if (ok) {
+      setAmount("");
+      onClose();
+    }
+  };
+  return (
+    <Dialog open={direction !== null} onOpenChange={(o) => !o && !pending && onClose()}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{PHOENIX_FUNDS_NOTE}</DialogDescription>
+        </DialogHeader>
+        <div className="flex gap-2">
+          <Input inputMode="decimal" placeholder="Amount" aria-label="Amount" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
+          <Select value={asset} onValueChange={(v) => setAsset(v as FundsAsset)}>
+            <SelectTrigger className="w-24" aria-label="Asset"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="USDC">USDC</SelectItem>
+              <SelectItem value="SOL">SOL</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" disabled={pending} onClick={onClose}>Cancel</Button>
+          <Button disabled={!valid || pending} onClick={submit}>{pending ? "Signing…" : direction === "withdraw" ? "Withdraw" : "Deposit"}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

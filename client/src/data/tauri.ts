@@ -26,6 +26,7 @@ export const tauriSource: DataSource = {
 
   account: (venue) => call("account", { venue }),
   desk: () => call("desk"),
+  fills: (venue) => call("fills", { venue }),
 
   placeOrder: (venue, req) => call("place_order", { venue, req }),
   cancelOrder: (venue, symbol, venueOrderId) => call("cancel_order", { venue, symbol, venueOrderId }),
@@ -42,6 +43,7 @@ export const tauriSource: DataSource = {
   securitySet: (mode) => call("security_set", { mode }),
 
   phoenixRegister: () => call("phoenix_register"),
+  phoenixFunds: (direction, asset, amount) => call(`phoenix_${direction}`, { asset, amount }),
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),

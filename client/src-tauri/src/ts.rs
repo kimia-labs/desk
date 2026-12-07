@@ -32,6 +32,7 @@ fn generate() -> String {
         Side,
         Position,
         OpenOrder,
+        Fill,
         VenueAccount,
         Desk,
         Market,

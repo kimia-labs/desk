@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_engine::{Accounts, merge_books};
 use desk_model::{
-    Book, Candle, Decimal, Desk, Error, Event, Market, OrderRequest, OrderResult, PredictionEvent,
-    Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Desk, Error, Event, Fill, Market, OrderRequest, OrderResult,
+    PredictionEvent, Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
+    VenueStatus,
 };
 use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
 use tokio::sync::{mpsc, watch};
@@ -23,6 +24,14 @@ pub type Sink = Box<dyn Fn(StreamEvent) + Send + Sync>;
 #[async_trait]
 pub trait Setup: Send + Sync {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String>;
+    /// Phoenix collateral in (`deposit`) or out; returns the tx signature.
+    async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+        main: &dyn Signer,
+    ) -> Result<String>;
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()>;
     async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()>;
     async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()>;
@@ -413,6 +422,10 @@ impl App {
         Ok(a)
     }
 
+    pub async fn fills(&self, venue: VenueId) -> Result<Vec<Fill>> {
+        self.venue(venue)?.fills(&self.owner()?).await
+    }
+
     pub fn desk(&self) -> Desk {
         lock(&self.accounts).desk()
     }
@@ -563,6 +576,17 @@ impl App {
     pub async fn phoenix_register(&self) -> Result<String> {
         let s = self.signer(MAIN).await?;
         self.setup.phoenix_register(&s).await
+    }
+
+    /// Phoenix deposit/withdraw of "USDC" | "SOL". Returns the tx signature.
+    pub async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+    ) -> Result<String> {
+        let s = self.signer(MAIN).await?;
+        self.setup.phoenix_funds(deposit, asset, amount, &s).await
     }
 
     /// Create (or reuse) the `pacifica_agent` key and bind it to the main wallet.

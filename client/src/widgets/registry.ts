@@ -15,12 +15,13 @@ import calendar from "@/widgets/calendar";
 import funding from "@/widgets/funding";
 import oi from "@/widgets/oi";
 import screener from "@/widgets/screener";
+import fills from "@/widgets/fills";
 import trades from "@/widgets/trades";
 import liquidations from "@/widgets/liquidations";
 
 /** type → module. Built in v1. */
 export const REGISTRY: Partial<Record<WidgetType, AnyWidgetModule>> = Object.fromEntries(
-  [marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, news, eventCard, openOrders, eventExplorer, calendar, funding, oi, screener, trades, liquidations].map((m) => [m.type, m]),
+  [marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, news, eventCard, openOrders, eventExplorer, calendar, funding, oi, screener, fills, trades, liquidations].map((m) => [m.type, m]),
 );
 
 /** All 18 agreed types (vault Widgets.md); unbuilt ones show "Coming soon" in the palette. */

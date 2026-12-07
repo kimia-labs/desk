@@ -266,6 +266,21 @@ async fn signer_trait_signs_verifiable_ed25519() {
     assert!(r.ks.signer("nope").is_err());
 }
 
+#[tokio::test]
+async fn sign_many_prompts_once_in_every_trade() {
+    let r = Rig::new();
+    let pk = r.ks.create(MAIN).unwrap();
+    let signer = r.ks.signer(MAIN).unwrap();
+    let msgs = vec![b"lev".to_vec(), b"order".to_vec()];
+    let sigs = signer.sign_many(&msgs, SignPurpose::Trade).await.unwrap();
+    assert_eq!(r.prompts(), 1);
+    let vk = VerifyingKey::from_bytes(&pk.0).unwrap();
+    for (m, s) in msgs.iter().zip(&sigs) {
+        vk.verify(m, &ed25519_dalek::Signature::from_bytes(&s.0))
+            .unwrap();
+    }
+}
+
 // --- review regressions ---
 
 /// #2: Instant stops during system sleep; the wall-clock deadline must still end the window.

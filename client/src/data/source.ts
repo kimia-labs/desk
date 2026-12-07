@@ -4,6 +4,7 @@ import type {
   Candle,
   Desk,
   ErrorDto,
+  Fill,
   Market,
   NewsItem,
   OrderRequest,
@@ -52,6 +53,8 @@ export interface DataSource {
   // account
   account(venue: Venue): Promise<VenueAccount>;
   desk(): Promise<Desk>;
+  /** own recent fills, newest first; rejects on venues without a history source */
+  fills(venue: Venue): Promise<Fill[]>;
   // trading
   placeOrder(venue: Venue, req: OrderRequest): Promise<OrderResult>;
   cancelOrder(venue: Venue, symbol: string, venueOrderId: string): Promise<void>;
@@ -70,6 +73,8 @@ export interface DataSource {
   securitySet(mode: SecurityMode): Promise<void>;
   // venue setup
   phoenixRegister(): Promise<void>;
+  /** amount: decimal string. Resolves to the tx signature. */
+  phoenixFunds(direction: "deposit" | "withdraw", asset: "USDC" | "SOL", amount: string): Promise<string>;
   pacificaBindAgent(): Promise<void>;
   /** Rust code `beta_access_required` → redeem here */
   pacificaClaimAccess(code: string): Promise<void>;

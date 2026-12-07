@@ -12,6 +12,7 @@ export type {
   Desk,
   ErrorDto,
   ErrorKind,
+  Fill,
   Level,
   Market,
   MarketKind,

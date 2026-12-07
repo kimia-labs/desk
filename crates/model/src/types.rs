@@ -92,6 +92,25 @@ pub struct OpenOrder {
     pub created_at: Option<i64>,
 }
 
+/// One own trade execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
+pub struct Fill {
+    pub id: String,
+    pub venue: VenueId,
+    pub symbol: String,
+    pub side: crate::OrderSide,
+    pub price: f64,
+    pub size: f64,
+    pub fee_usd: f64,
+    /// Realized PnL when the venue reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pnl_usd: Option<f64>,
+    /// Unix ms.
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
@@ -144,6 +163,9 @@ pub struct Market {
     pub max_leverage: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
+    /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+    #[serde(default)]
+    pub isolated_only: bool,
 }
 
 impl Market {

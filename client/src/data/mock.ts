@@ -4,6 +4,7 @@ import type {
   Desk,
   ErrorDto,
   ErrorKind,
+  Fill,
   Level,
   Market,
   NewsItem,
@@ -452,6 +453,25 @@ export const mockSource: DataSource = {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
     return buildDesk();
   },
+  async fills(venue) {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    // mirrors Rust: only Pacifica has a history source
+    if (venue !== "pacifica") fail("other", "fills not supported on this venue");
+    const now = Date.now();
+    return positions
+      .filter((p) => p.venue === venue)
+      .map((p, i): Fill => ({
+        id: `mock-fill-${i}`,
+        venue,
+        symbol: p.symbol,
+        side: p.side === "long" ? "buy" : "sell",
+        price: p.entry,
+        size: p.size,
+        feeUsd: p.entry * p.size * TAKER_FEE,
+        pnlUsd: 0,
+        at: now - (i + 1) * 3_600_000,
+      }));
+  },
 
   async placeOrder(venue, req) {
     await sleep(600 + Math.random() * 600);
@@ -547,6 +567,15 @@ export const mockSource: DataSource = {
   async phoenixRegister() {
     requireSigner();
     await sleep(800);
+  },
+  async phoenixFunds(direction, asset, amount) {
+    requireSigner();
+    await sleep(800);
+    // shortcut: mock values SOL at $1; only the balance moving matters here
+    const delta = (direction === "deposit" ? 1 : -1) * Number(amount) - (asset === "USDC" && direction === "withdraw" ? 0.5 : 0);
+    if (collateral.phoenix + delta < 0) fail("rejected", "Insufficient collateral");
+    collateral.phoenix += delta;
+    return randomBase58(88);
   },
   async pacificaBindAgent() {
     requireSigner();

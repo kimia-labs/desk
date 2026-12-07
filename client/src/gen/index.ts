@@ -49,6 +49,16 @@ size: number, status: OrderStatus, venueOrderId: string, clientId?: string,
  */
 createdAt?: number, };
 
+export type Fill = { id: string, venue: VenueId, symbol: string, side: OrderSide, price: number, size: number, feeUsd: number, 
+/**
+ * Realized PnL when the venue reports it.
+ */
+pnlUsd?: number, 
+/**
+ * Unix ms.
+ */
+at: number, };
+
 export type VenueAccount = { venue: VenueId, status: VenueStatus, equityUsd: number, uPnl: number, positions: Array<Position>, openOrders: Array<OpenOrder>, collateralUsd?: number, availableUsd?: number, marginUsedUsd?: number, };
 
 export type Desk = { totalEquityUsd: number, uPnl: number, venues: Array<VenueAccount>, };
@@ -73,7 +83,11 @@ decimals: number, tick: number,
 /**
  * Size step (base units). Absent for predictions.
  */
-lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, };
+lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, 
+/**
+ * Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+ */
+isolatedOnly: boolean, };
 
 export type Ticker = { marketId: string, 
 /**
