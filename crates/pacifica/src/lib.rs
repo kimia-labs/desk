@@ -194,14 +194,16 @@ impl Pacifica {
     /// Full REST account state (also seeds the WS account stream).
     pub(crate) async fn account_state(&self, owner: &Pubkey) -> Result<parse::AccountState> {
         let q = [("account", owner.to_string())];
-        let (info, positions, prices, settings) = tokio::join!(
+        let (info, positions, prices, settings, orders) = tokio::join!(
             self.rest.get("/account", &q),
             self.rest.get("/positions", &q),
             self.rest.get("/info/prices", &[]),
             self.rest.get("/account/settings", &q),
+            self.rest.get("/orders", &q),
         );
         let info = parse::info_rest(&info?);
         let positions = parse::positions_rest(&positions?)?;
+        let orders = parse::orders_rest(&orders?)?;
         let mut leverage: HashMap<String, f64> = self
             .markets
             .read()
@@ -225,6 +227,7 @@ impl Pacifica {
             positions,
             marks: parse::marks(&prices?),
             leverage,
+            orders,
         })
     }
 

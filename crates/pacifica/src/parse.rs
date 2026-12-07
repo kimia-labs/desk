@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Level, Market, MarketKind, OrderResult, OrderStatus, Position,
-    Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Level, Market, MarketKind, OpenOrder, OrderResult, OrderSide,
+    OrderStatus, Position, Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -276,6 +276,68 @@ pub(crate) fn positions_ws(data: &Value) -> Result<Vec<Pos>> {
         .collect()
 }
 
+/// One open-order row; `k` = (id, client id, symbol, side, price, amount, filled, cancelled, created).
+fn open_order_row(r: &Value, k: [&str; 9]) -> Result<OpenOrder> {
+    let bad = || Error::Decode(format!("open order: {}", short(r)));
+    let filled = num(r, k[6]).unwrap_or(0.0);
+    Ok(OpenOrder {
+        venue: V,
+        symbol: str_of(r, k[2]).ok_or_else(bad)?.to_string(),
+        side: match str_of(r, k[3]) {
+            Some("bid") => OrderSide::Buy,
+            Some("ask") => OrderSide::Sell,
+            _ => return Err(bad()),
+        },
+        outcome: None,
+        // Stop/market rows carry no (or zero) limit price.
+        price: num(r, k[4]).filter(|p| *p > 0.0),
+        size: (num(r, k[5]).ok_or_else(bad)? - filled - num(r, k[7]).unwrap_or(0.0)).max(0.0),
+        status: if filled > 0.0 {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::Open
+        },
+        venue_order_id: r
+            .get(k[0])
+            .filter(|v| !v.is_null())
+            .map(id_string)
+            .ok_or_else(bad)?,
+        client_id: str_of(r, k[1]).map(str::to_string),
+        created_at: r.get(k[8]).and_then(Value::as_i64),
+    })
+}
+
+/// REST `/orders` rows.
+pub(crate) fn orders_rest(data: &Value) -> Result<Vec<OpenOrder>> {
+    let k = [
+        "order_id",
+        "client_order_id",
+        "symbol",
+        "side",
+        "price",
+        "initial_amount",
+        "filled_amount",
+        "cancelled_amount",
+        "created_at",
+    ];
+    arr(data)?.iter().map(|r| open_order_row(r, k)).collect()
+}
+
+/// WS `account_order_updates` rows (`{i,I,s,d,ip,a,f,os,ct}`) applied to the open set by order id:
+/// open/partially_filled upserts, any other status removes.
+pub(crate) fn apply_order_updates(orders: &mut Vec<OpenOrder>, data: &Value) -> Result<()> {
+    // No cancelled amount in updates ("" never matches): a cancel arrives as its own status.
+    let k = ["i", "I", "s", "d", "ip", "a", "f", "", "ct"];
+    for r in arr(data)? {
+        let o = open_order_row(r, k)?;
+        orders.retain(|x| x.venue_order_id != o.venue_order_id);
+        if matches!(str_of(r, "os"), Some("open" | "partially_filled")) {
+            orders.push(o);
+        }
+    }
+    Ok(())
+}
+
 /// `/account/settings` → per-symbol leverage. Markets left at default (max) are omitted
 /// by the venue. `data` is an object; leverage may be a number or a string.
 pub(crate) fn leverages(settings: &Value) -> HashMap<String, f64> {
@@ -296,6 +358,7 @@ pub(crate) struct AccountState {
     pub marks: HashMap<String, f64>,
     /// Effective leverage per symbol (settings, else market max).
     pub leverage: HashMap<String, f64>,
+    pub orders: Vec<OpenOrder>,
 }
 
 impl AccountState {
@@ -341,8 +404,7 @@ impl AccountState {
             equity_usd: self.info.equity,
             u_pnl: positions.iter().map(|p| p.u_pnl).sum(),
             positions,
-            // ponytail: open orders not mapped yet; Open orders widget is post-v1.
-            open_orders: vec![],
+            open_orders: self.orders.clone(),
             collateral_usd: Some(self.info.balance),
             available_usd: Some(self.info.available),
             margin_used_usd: Some(self.info.margin_used),
@@ -482,6 +544,7 @@ mod tests {
             positions: rest,
             marks: HashMap::from([("BTC".into(), 110.0), ("SOL".into(), 58.0)]),
             leverage: HashMap::from([("BTC".into(), 5.0)]),
+            orders: vec![],
         };
         let a = st.snapshot();
         assert_eq!(a.equity_usd, 1050.0);
@@ -498,6 +561,49 @@ mod tests {
         assert_eq!(sol.liq_px, Some(70.0));
         assert_eq!(a.u_pnl, 25.0);
         assert!(positions_rest(&json!([{"symbol":"X","side":"long"}])).is_err());
+    }
+
+    #[test]
+    fn parses_open_orders() {
+        let rest = orders_rest(&json!([
+            {"order_id":315979358,"client_order_id":"c1","symbol":"SOL","side":"bid","price":"100.5","initial_amount":"2","filled_amount":"0.5","cancelled_amount":"0.25","stop_price":null,"order_type":"limit","reduce_only":false,"created_at":1748000000000i64,"updated_at":1748000000001i64},
+            {"order_id":7,"client_order_id":null,"symbol":"BTC","side":"ask","price":"0","initial_amount":"1","filled_amount":"0","cancelled_amount":"0","order_type":"stop_market","created_at":5}
+        ])).unwrap();
+        let mut ws = rest.clone();
+        apply_order_updates(&mut ws, &json!([
+            {"i":7,"I":null,"s":"BTC","d":"ask","p":"0","ip":"0","a":"1","f":"0","oe":"cancel","os":"cancelled","ct":5},
+            {"i":9,"I":"c2","s":"ETH","d":"ask","p":"0","ip":"3000","a":"2","f":"0.5","oe":"fulfill_limit","os":"partially_filled","ct":6}
+        ])).unwrap();
+        assert_eq!(ws.len(), 2);
+        assert_eq!(ws[0], rest[0]);
+        assert_eq!(
+            (ws[1].price, ws[1].size, ws[1].status),
+            (Some(3000.0), 1.5, OrderStatus::PartiallyFilled)
+        );
+        let o = &rest[0];
+        assert_eq!(
+            (o.side, o.price, o.size),
+            (OrderSide::Buy, Some(100.5), 1.25)
+        );
+        assert_eq!(o.status, OrderStatus::PartiallyFilled);
+        assert_eq!(o.venue_order_id, "315979358");
+        assert_eq!(o.client_id.as_deref(), Some("c1"));
+        assert_eq!(o.created_at, Some(1748000000000));
+        let o = &rest[1];
+        assert_eq!(
+            (o.side, o.price, o.status),
+            (OrderSide::Sell, None, OrderStatus::Open)
+        );
+        assert_eq!(o.client_id, None);
+        assert!(
+            orders_rest(&json!([{"order_id":1,"symbol":"X","side":"long","initial_amount":"1"}]))
+                .is_err()
+        );
+        let st = AccountState {
+            orders: rest,
+            ..Default::default()
+        };
+        assert_eq!(st.snapshot().open_orders.len(), 2);
     }
 
     #[test]
