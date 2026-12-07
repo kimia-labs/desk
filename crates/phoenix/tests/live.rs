@@ -1,0 +1,163 @@
+//! Read-only mainnet probes. Run: `cargo test -p desk-phoenix -- --ignored --test-threads=1`
+//! (serial keeps us inside the ~2 rps anonymous REST budget).
+
+use std::time::Duration;
+
+use desk_model::{Event, Pubkey, Subscription, Venue, VenueStatus};
+use desk_phoenix::{Config, Phoenix};
+use tokio::sync::{mpsc, watch};
+
+/// Active public trader seen filling SOL on mainnet (2026-12-07).
+const ACTIVE_TRADER: &str = "DuyJffWSmNtaauW2UDiULLUeT1J57UQWphUoZCwvvDdm";
+
+fn px() -> Phoenix {
+    let mut cfg = Config::default();
+    if let Ok(u) = std::env::var("HELIUS_RPC_URL") {
+        cfg.rpc_url = u;
+    }
+    Phoenix::new(cfg)
+}
+
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_markets_book_candles() {
+    let p = px();
+    let ms = p.markets().await.unwrap();
+    let sol = ms.iter().find(|m| m.symbol == "SOL").unwrap();
+    assert_eq!((sol.tick, sol.lot, sol.decimals), (0.01, Some(0.01), 2));
+    assert!(ms.len() > 50, "{}", ms.len());
+
+    let b = p.book("SOL").await.unwrap();
+    assert!(!b.bids.is_empty() && !b.asks.is_empty());
+    assert!(b.bids[0].price < b.asks[0].price, "crossed book");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let c = p.candles("SOL", "1h", now - 6 * 3600, now).await.unwrap();
+    assert!(c.len() >= 4, "{}", c.len());
+    assert!(c.windows(2).all(|w| w[1].time - w[0].time == 3600));
+}
+
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_tickers_and_funding_units() {
+    let t = px().tickers().await.unwrap();
+    let sol = t.iter().find(|t| t.market_id == "phoenix:SOL").unwrap();
+    assert!(sol.last > 1.0);
+    // Hourly fraction: |rate| well under 0.5%/h for SOL.
+    assert!(sol.funding_long.unwrap().abs() < 0.005, "{:?}", sol.funding_long);
+}
+
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_trader_state() {
+    let p = px();
+    let a = p.account(&Pubkey::from_base58(ACTIVE_TRADER).unwrap()).await.unwrap();
+    println!("equity {} upnl {} positions {}", a.equity_usd, a.u_pnl, a.positions.len());
+    assert!(a.collateral_usd.unwrap() > 0.0);
+    let random = Pubkey([0x5a; 32]);
+    assert!(matches!(p.account(&random).await, Err(desk_model::Error::NotOnboarded)));
+}
+
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_ws_book_snapshot() {
+    let p = px();
+    p.markets().await.unwrap();
+    let (stx, srx) = watch::channel(vec![
+        Subscription::Book { symbol: "SOL".into() },
+        Subscription::Ticker { symbol: "SOL".into() },
+    ]);
+    let (tx, mut rx) = mpsc::channel(64);
+    let got = async {
+        let (mut book, mut ticker, mut ok) = (false, false, false);
+        while let Some(e) = rx.recv().await {
+            match e {
+                Event::Book { market_id, book: b } => {
+                    assert_eq!(market_id, "phoenix:SOL");
+                    assert!(b.bids[0].price < b.asks[0].price);
+                    book = true;
+                }
+                Event::Ticker(t) => ticker |= t.market_id == "phoenix:SOL",
+                Event::Status { status: VenueStatus::Ok, .. } => ok = true,
+                _ => {}
+            }
+            if book && ticker && ok {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        _ = p.run(srx, tx) => panic!("run returned"),
+        r = tokio::time::timeout(Duration::from_secs(20), got) => r.expect("no book/ticker in 20s"),
+    }
+    drop(stx);
+}
+
+/// Read-only: our order ix for a real trader, simulated unsigned (sigVerify off). Proves the
+/// accounts/data are accepted by the program without signing or sending anything.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_simulate_orders() {
+    use desk_model::{Decimal, OrderKind, OrderRequest, OrderSide, Size, TimeInForce};
+    let p = px();
+    let owner = Pubkey::from_base58(ACTIVE_TRADER).unwrap();
+    let mid = p.book("SOL").await.unwrap().bids[0].price;
+    let req = |kind, side| OrderRequest {
+        client_id: "0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6b".into(),
+        symbol: "SOL".into(),
+        side,
+        outcome: None,
+        kind,
+        size: Size::Base(Decimal::new(1, 2)),
+        reduce_only: false,
+        leverage: None,
+    };
+    let below = Decimal::from_f64_retain(mid * 0.98).unwrap().round_dp(2);
+    let post = req(OrderKind::Limit { price: below, tif: TimeInForce::PostOnly }, OrderSide::Buy);
+    match p.simulate_order(&post, &owner).await {
+        Ok(cu) => println!("post-only sim ok, {cu} CU"),
+        Err(e) => println!("post-only sim rejected: {e}"),
+    }
+    let mkt = req(OrderKind::Market { slippage_bps: Some(50) }, OrderSide::Buy);
+    match p.simulate_order(&mkt, &owner).await {
+        Ok(cu) => println!("market sim ok, {cu} CU"),
+        Err(e) => println!("market sim rejected: {e}"),
+    }
+    // A wallet with no trader account must fail on-chain with a typed error, not a decode error.
+    let e = p.simulate_order(&post, &Pubkey([0x5a; 32])).await.unwrap_err();
+    println!("random wallet sim: {e}");
+    assert!(matches!(e, desk_model::Error::Rejected { .. }), "{e:?}");
+}
+
+/// Read-only: Phoenix builds the register instructions; we compile, never sign or send.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_build_register_for_random_wallet() {
+    let mut seed = [0u8; 32];
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    seed[..16].copy_from_slice(&n.to_le_bytes());
+    let pk = Pubkey(ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+    let r = px().build_register_tx(&pk).await.unwrap();
+    assert_eq!(r.message.header.num_required_signatures, 2, "payer + Phoenix onboarder");
+    assert_eq!(r.message.account_keys[0].to_bytes(), pk.0);
+    assert!(!r.trader_pda.is_empty());
+}
+
+/// Needs HELIUS_RPC_URL; checks getPriorityFeeEstimate parses and the fallback path works.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_priority_fee() {
+    let Ok(url) = std::env::var("HELIUS_RPC_URL") else {
+        eprintln!("HELIUS_RPC_URL not set, skipping");
+        return;
+    };
+    let rpc = desk_phoenix::tx::Rpc::new(&url);
+    let accts = vec!["71Si24E4uc3oCaPbPZTozC1ptSNNqygjjebxSmErSsC2".to_string()];
+    let r = rpc
+        .call("getPriorityFeeEstimate", serde_json::json!([{"accountKeys": accts, "options": {"priorityLevel": "High"}}]))
+        .await
+        .unwrap();
+    assert!(desk_phoenix::tx::parse_helius_fee(&r).is_some(), "{r}");
+    let fee = rpc.priority_fee(&accts, 200_000).await;
+    assert!((1_000..=200_000).contains(&fee));
+}

@@ -1,0 +1,1018 @@
+//! Solana side: JSON-RPC, instruction builders (orders, cancel, register, collateral),
+//! v0 tx assembly, priority fees, send + confirm, error mapping, fill parsing.
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use desk_model::{
+    Decimal, Error, OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Result,
+    SignPurpose, Signer, Size, TimeInForce,
+};
+use phoenix_rise::core::events::{
+    RpcInnerInstructionGroup, RpcInnerInstructionView, RpcInstructionView,
+    parse_events_from_rpc_instructions,
+};
+use phoenix_rise::events::MarketEvent;
+use phoenix_rise::ix::diagnostics::decode_program_error;
+use phoenix_rise::ix::prelude::{
+    CancelId, CancelOrdersByIdParams, DepositFundsParams, EmberDepositParams, EmberWithdrawParams,
+    LimitOrderParams, MarketOrderParams, OrderFlags, PHOENIX_PROGRAM_ID, Side as PxSide,
+    SplApproveParams, SyncNativeParams, WithdrawFundsParams, WithdrawNativeSolAction,
+    WithdrawNativeSolParams, create_associated_token_account_idempotent_ix,
+    create_cancel_orders_by_id_ix, create_deposit_funds_ix, create_deposit_native_sol_ixs,
+    create_ember_deposit_ix, create_ember_withdraw_ix, create_place_limit_order_ix,
+    create_place_market_order_ix, create_spl_approve_ix, create_withdraw_funds_ix,
+    create_withdraw_native_sol_ix, get_associated_token_address, get_ember_state_address,
+    get_trader_address, usdc_mint,
+};
+use rust_decimal::prelude::ToPrimitive;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use solana_compute_budget_interface::ComputeBudgetInstruction;
+use solana_hash::Hash;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_message::{VersionedMessage, v0};
+use solana_pubkey::Pubkey as SPubkey;
+
+use crate::rest::{ApiMarket, ExchangeKeys, net_err};
+use crate::units::{Round, Units, reject};
+
+pub const MAX_CU: u32 = 1_400_000;
+/// Floor from research §11 (observed fills paid 855–46,794 µlamports/CU).
+pub const MIN_PRIORITY_FEE: u64 = 1_000;
+/// Default market-order price cap when the request has no slippage.
+pub const DEFAULT_SLIPPAGE_BPS: u32 = 100;
+
+pub fn spk(pk: &desk_model::Pubkey) -> SPubkey {
+    SPubkey::new_from_array(pk.0)
+}
+
+pub fn parse_pk(s: &str) -> Result<SPubkey> {
+    SPubkey::from_str(s).map_err(|e| Error::Decode(format!("pubkey {s}: {e}")))
+}
+
+fn ix_err(e: impl std::fmt::Display) -> Error {
+    reject("build", e.to_string())
+}
+
+/// Cross-margin trader PDA (pda_index 0 is the only one activatable while gated).
+pub fn trader_pda(authority: &SPubkey) -> SPubkey {
+    get_trader_address(authority, 0, 0)
+}
+
+/// Exchange account keys parsed once.
+#[derive(Debug, Clone)]
+pub struct Keys {
+    pub canonical_mint: SPubkey,
+    pub global_vault: SPubkey,
+    pub perp_asset_map: SPubkey,
+    pub global_trader_index: Vec<SPubkey>,
+    pub active_trader_buffer: Vec<SPubkey>,
+    pub withdraw_queue: SPubkey,
+}
+
+impl Keys {
+    pub fn parse(k: &ExchangeKeys) -> Result<Self> {
+        let v = |xs: &[String]| xs.iter().map(|s| parse_pk(s)).collect::<Result<Vec<_>>>();
+        Ok(Self {
+            canonical_mint: parse_pk(&k.canonical_mint)?,
+            global_vault: parse_pk(&k.global_vault)?,
+            perp_asset_map: parse_pk(&k.perp_asset_map)?,
+            global_trader_index: v(&k.global_trader_index)?,
+            active_trader_buffer: v(&k.active_trader_buffer)?,
+            withdraw_queue: parse_pk(&k.withdraw_queue)?,
+        })
+    }
+}
+
+// ---------- client order id ----------
+
+/// Desk client id -> Phoenix u128: a UUID (with or without dashes) maps 1:1, anything else is
+/// FNV-1a-128 hashed so it is still deterministic.
+pub fn client_order_id(id: &str) -> u128 {
+    let hex: String = id.chars().filter(|c| *c != '-').collect();
+    if hex.len() == 32
+        && let Ok(v) = u128::from_str_radix(&hex, 16)
+    {
+        return v;
+    }
+    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
+    for b in id.bytes() {
+        h ^= b as u128;
+        h = h.wrapping_mul(0x0000000001000000000000000000013B);
+    }
+    h
+}
+
+// ---------- order instructions ----------
+
+pub struct OrderPlan {
+    pub ix: Instruction,
+    pub lots: u64,
+}
+
+/// `ref_ticks` = best opposite price in ticks; needed only for market orders.
+pub fn order_ix(
+    req: &OrderRequest,
+    m: &ApiMarket,
+    keys: &Keys,
+    authority: SPubkey,
+    ref_ticks: Option<u64>,
+) -> Result<OrderPlan> {
+    if m.market_status != "active" {
+        return Err(reject("market_status", format!("{} is {}", m.symbol, m.market_status)));
+    }
+    if m.isolated_only {
+        // ponytail: cross-margin only in v1; isolated subaccounts (error 16390) need build_isolated_*.
+        return Err(reject("16390", format!("{} is isolated-only", m.symbol)));
+    }
+    let u = m.units();
+    let lots = match &req.size {
+        Size::Base(s) => u.size_to_lots(*s)?,
+        Size::Usd(_) => return Err(reject("unsupported_size", "Phoenix orders take base size")),
+    };
+    let buy = req.side == OrderSide::Buy;
+    let side = if buy { PxSide::Bid } else { PxSide::Ask };
+    let flags = if req.reduce_only { OrderFlags::ReduceOnly } else { OrderFlags::None };
+    let coid = client_order_id(&req.client_id);
+    let trader = trader_pda(&authority);
+    let orderbook = parse_pk(&m.market_pubkey)?;
+    let spline = parse_pk(&m.spline_pubkey)?;
+
+    let market = |cap_ticks: u64| -> Result<Instruction> {
+        let p = MarketOrderParams::builder()
+            .trader(authority)
+            .trader_account(trader)
+            .perp_asset_map(keys.perp_asset_map)
+            .orderbook(orderbook)
+            .spline_collection(spline)
+            .global_trader_index(keys.global_trader_index.clone())
+            .active_trader_buffer(keys.active_trader_buffer.clone())
+            .side(side)
+            .price_in_ticks(cap_ticks)
+            .num_base_lots(lots)
+            .client_order_id(coid)
+            .order_flags(flags)
+            .symbol(m.symbol.clone())
+            .build()
+            .map_err(ix_err)?;
+        Ok(create_place_market_order_ix(p).map_err(ix_err)?.into())
+    };
+
+    let ix = match &req.kind {
+        OrderKind::Market { slippage_bps } => {
+            let r = ref_ticks.ok_or_else(|| reject("no_liquidity", "empty book side"))?;
+            market(slippage_cap(r, slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS), buy))?
+        }
+        OrderKind::Limit { price, tif } => {
+            // Passive rounding: never bid above / offer below what the user typed.
+            let ticks = u.price_to_ticks(*price, if buy { Round::Down } else { Round::Up })?;
+            match tif {
+                TimeInForce::Ioc => market(ticks)?,
+                TimeInForce::Gtc | TimeInForce::PostOnly => {
+                    let mut b = LimitOrderParams::builder()
+                        .trader(authority)
+                        .trader_account(trader)
+                        .perp_asset_map(keys.perp_asset_map)
+                        .orderbook(orderbook)
+                        .spline_collection(spline)
+                        .global_trader_index(keys.global_trader_index.clone())
+                        .active_trader_buffer(keys.active_trader_buffer.clone())
+                        .side(side)
+                        .price_in_ticks(ticks)
+                        .num_base_lots(lots)
+                        .client_order_id(coid)
+                        .order_flags(flags)
+                        .symbol(m.symbol.clone());
+                    if *tif == TimeInForce::PostOnly {
+                        // slide=false: reject on cross (24577) instead of silently repricing.
+                        b = b.post_only(false);
+                    }
+                    create_place_limit_order_ix(b.build().map_err(ix_err)?).map_err(ix_err)?.into()
+                }
+            }
+        }
+    };
+    Ok(OrderPlan { ix, lots })
+}
+
+/// Worst acceptable price in ticks: buy rounds up, sell rounds down (integer math).
+pub fn slippage_cap(ref_ticks: u64, bps: u32, buy: bool) -> u64 {
+    let r = ref_ticks as u128;
+    if buy {
+        (r * (10_000 + bps as u128)).div_ceil(10_000) as u64
+    } else {
+        (r * (10_000u128.saturating_sub(bps as u128)) / 10_000).max(1) as u64
+    }
+}
+
+/// venue_order_id = "{price_ticks}:{order_sequence_number}" (both needed by CancelOrdersById).
+pub fn parse_venue_order_id(id: &str) -> Result<(u64, u64)> {
+    let (p, s) = id.split_once(':').ok_or_else(|| reject("bad_order_id", id))?;
+    Ok((
+        p.parse().map_err(|_| reject("bad_order_id", id))?,
+        s.parse().map_err(|_| reject("bad_order_id", id))?,
+    ))
+}
+
+pub fn cancel_ix(m: &ApiMarket, keys: &Keys, authority: SPubkey, venue_order_id: &str) -> Result<Instruction> {
+    let (ticks, seq) = parse_venue_order_id(venue_order_id)?;
+    let p = CancelOrdersByIdParams::builder()
+        .trader(authority)
+        .trader_account(trader_pda(&authority))
+        .perp_asset_map(keys.perp_asset_map)
+        .orderbook(parse_pk(&m.market_pubkey)?)
+        .spline_collection(parse_pk(&m.spline_pubkey)?)
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .order_ids(vec![CancelId::new(ticks, seq)])
+        .build()
+        .map_err(ix_err)?;
+    Ok(create_cancel_orders_by_id_ix(p).map_err(ix_err)?.into())
+}
+
+// ---------- collateral builders (one tx each, signed by the authority) ----------
+
+/// USDC -> Ember wrap -> DepositFunds. `micro` = integer micro-USDC.
+pub fn deposit_usdc_ixs(keys: &Keys, authority: SPubkey, micro: u64) -> Result<Vec<Instruction>> {
+    let usdc_ata = get_associated_token_address(&authority, &usdc_mint()).map_err(ix_err)?;
+    let px_ata = get_associated_token_address(&authority, &keys.canonical_mint).map_err(ix_err)?;
+    let ata = create_associated_token_account_idempotent_ix(authority, authority, keys.canonical_mint).map_err(ix_err)?;
+    let ember = EmberDepositParams::builder()
+        .trader(authority)
+        .usdc_mint(usdc_mint())
+        .canonical_mint(keys.canonical_mint)
+        .trader_usdc_account(usdc_ata)
+        .trader_phoenix_account(px_ata)
+        .amount(micro)
+        .build()
+        .map_err(ix_err)?;
+    let dep = DepositFundsParams::builder()
+        .trader(authority)
+        .trader_account(trader_pda(&authority))
+        .canonical_mint(keys.canonical_mint)
+        .global_vault(keys.global_vault)
+        .trader_token_account(px_ata)
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .amount(micro)
+        .build()
+        .map_err(ix_err)?;
+    Ok(vec![
+        ata.into(),
+        create_ember_deposit_ix(ember).map_err(ix_err)?.into(),
+        create_deposit_funds_ix(dep).map_err(ix_err)?.into(),
+    ])
+}
+
+/// Immediate withdraw: WithdrawFunds -> Ember unwrap to USDC (0.50 USDC venue fee).
+/// Fails if the global withdraw queue is active; queued withdrawals are not built here.
+pub fn withdraw_usdc_ixs(keys: &Keys, authority: SPubkey, micro: u64) -> Result<Vec<Instruction>> {
+    let usdc_ata = get_associated_token_address(&authority, &usdc_mint()).map_err(ix_err)?;
+    let px_ata = get_associated_token_address(&authority, &keys.canonical_mint).map_err(ix_err)?;
+    let px_ata_ix = create_associated_token_account_idempotent_ix(authority, authority, keys.canonical_mint).map_err(ix_err)?;
+    let approve = SplApproveParams::builder()
+        .source(px_ata)
+        .delegate(get_ember_state_address().map_err(ix_err)?)
+        .owner(authority)
+        .amount(micro)
+        .build()
+        .map_err(ix_err)?;
+    let usdc_ata_ix = create_associated_token_account_idempotent_ix(authority, authority, usdc_mint()).map_err(ix_err)?;
+    let wd = WithdrawFundsParams::builder()
+        .trader(authority)
+        .trader_account(trader_pda(&authority))
+        .perp_asset_map(keys.perp_asset_map)
+        .global_vault(keys.global_vault)
+        .trader_token_account(px_ata)
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .withdraw_queue(keys.withdraw_queue)
+        .amount(micro)
+        .build()
+        .map_err(ix_err)?;
+    let ember = EmberWithdrawParams::builder()
+        .trader(authority)
+        .usdc_mint(usdc_mint())
+        .canonical_mint(keys.canonical_mint)
+        .trader_usdc_account(usdc_ata)
+        .trader_phoenix_account(px_ata)
+        .amount(Some(micro))
+        .build()
+        .map_err(ix_err)?;
+    Ok(vec![
+        px_ata_ix.into(),
+        create_spl_approve_ix(approve).map_err(ix_err)?.into(),
+        usdc_ata_ix.into(),
+        create_withdraw_funds_ix(wd).map_err(ix_err)?.into(),
+        create_ember_withdraw_ix(ember).map_err(ix_err)?.into(),
+    ])
+}
+
+/// Native SOL collateral (80% weight): realloc -> transfer lamports -> sync.
+pub fn deposit_sol_ixs(keys: &Keys, authority: SPubkey, lamports: u64) -> Result<Vec<Instruction>> {
+    let sync = SyncNativeParams::builder()
+        .trader_account(trader_pda(&authority))
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .build()
+        .map_err(ix_err)?;
+    Ok(create_deposit_native_sol_ixs(authority, authority, lamports, sync)
+        .map_err(ix_err)?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+pub fn withdraw_sol_ixs(keys: &Keys, authority: SPubkey, lamports: u64) -> Result<Vec<Instruction>> {
+    let p = WithdrawNativeSolParams::builder()
+        .trader(authority)
+        .trader_account(trader_pda(&authority))
+        .perp_asset_map(keys.perp_asset_map)
+        .destination(authority)
+        .withdraw_queue(keys.withdraw_queue)
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .action(WithdrawNativeSolAction::WithoutExcess { amount: lamports })
+        .build()
+        .map_err(ix_err)?;
+    Ok(vec![create_withdraw_native_sol_ix(p).map_err(ix_err)?.into()])
+}
+
+// ---------- register (no-referral path) ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiIx {
+    pub program_id: String,
+    pub keys: Vec<ApiMeta>,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiMeta {
+    pub pubkey: String,
+    pub is_signer: bool,
+    pub is_writable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildRegisterResp {
+    pub instructions: Vec<ApiIx>,
+    pub trader_pda: String,
+    pub trader_onboarder: String,
+}
+
+pub fn api_ix(i: &ApiIx) -> Result<Instruction> {
+    Ok(Instruction {
+        program_id: parse_pk(&i.program_id)?,
+        accounts: i
+            .keys
+            .iter()
+            .map(|k| Ok(AccountMeta { pubkey: parse_pk(&k.pubkey)?, is_signer: k.is_signer, is_writable: k.is_writable }))
+            .collect::<Result<_>>()?,
+        data: i.data.clone(),
+    })
+}
+
+// ---------- tx assembly ----------
+
+pub fn compile(payer: &SPubkey, ixs: &[Instruction], blockhash: Hash) -> Result<v0::Message> {
+    v0::Message::try_compile(payer, ixs, &[], blockhash).map_err(|e| reject("compile", e.to_string()))
+}
+
+pub fn message_bytes(m: &v0::Message) -> Vec<u8> {
+    VersionedMessage::V0(m.clone()).serialize()
+}
+
+fn short_vec(mut n: usize, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// Wire format: shortvec(#sigs) ‖ sigs ‖ message.
+pub fn wire(sigs: &[[u8; 64]], msg: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + sigs.len() * 64 + msg.len());
+    short_vec(sigs.len(), &mut out);
+    for s in sigs {
+        out.extend_from_slice(s);
+    }
+    out.extend_from_slice(msg);
+    out
+}
+
+/// Sign with `signer` at its slot; other signer slots stay zero (filled by e.g. Phoenix onboarder).
+pub async fn sign_message(m: &v0::Message, signer: &dyn Signer, purpose: SignPurpose) -> Result<(Vec<u8>, String)> {
+    let me = spk(&signer.pubkey());
+    let n = m.header.num_required_signatures as usize;
+    let idx = m.account_keys[..n]
+        .iter()
+        .position(|k| *k == me)
+        .ok_or_else(|| Error::Signer("wallet is not a signer of this tx".into()))?;
+    let bytes = message_bytes(m);
+    let sig = signer.sign(&bytes, purpose).await?;
+    let mut sigs = vec![[0u8; 64]; n];
+    sigs[idx] = sig.0;
+    Ok((wire(&sigs, &bytes), bs58::encode(sig.0).into_string()))
+}
+
+pub fn with_budget(cu: u32, micro_lamports: u64, ixs: &[Instruction]) -> Vec<Instruction> {
+    let mut v = vec![
+        ComputeBudgetInstruction::set_compute_unit_limit(cu),
+        ComputeBudgetInstruction::set_compute_unit_price(micro_lamports),
+    ];
+    v.extend_from_slice(ixs);
+    v
+}
+
+/// Simulated units ×1.2, capped at 1.4M.
+pub fn cu_limit(units: u64) -> u32 {
+    ((units as f64 * 1.2).ceil() as u64).clamp(10_000, MAX_CU as u64) as u32
+}
+
+pub fn writable_accounts(ixs: &[Instruction]) -> Vec<String> {
+    let mut v: Vec<String> = ixs
+        .iter()
+        .flat_map(|i| i.accounts.iter().filter(|a| a.is_writable && !a.is_signer).map(|a| a.pubkey.to_string()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v.truncate(128);
+    v
+}
+
+// ---------- errors ----------
+
+/// `meta.err` / simulation err -> `Error::Rejected` with the venue's numeric code where present.
+pub fn map_tx_error(err: &Value, ixs: &[Instruction]) -> Error {
+    if let Some([idx, inner]) = err.get("InstructionError").and_then(|v| v.as_array()).map(|a| a.as_slice())
+        && let (Some(idx), Some(code)) = (idx.as_u64(), inner.get("Custom").and_then(|c| c.as_u64()))
+    {
+        let program = ixs.get(idx as usize).map(|i| i.program_id);
+        let info = program.and_then(|p| decode_program_error(&p, code as u32));
+        return Error::Rejected {
+            code: code.to_string(),
+            message: info.map_or_else(|| format!("custom program error {code}"), |i| format!("{}: {}", i.name, i.message)),
+        };
+    }
+    let code = match err {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => o.keys().next().cloned().unwrap_or_else(|| "tx_error".into()),
+        _ => "tx_error".into(),
+    };
+    Error::Rejected { code, message: err.to_string() }
+}
+
+// ---------- RPC ----------
+
+pub struct Rpc {
+    client: reqwest::Client,
+    url: String,
+}
+
+impl Rpc {
+    pub fn new(url: &str) -> Self {
+        Self {
+            client: reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("reqwest"),
+            url: url.to_string(),
+        }
+    }
+
+    /// JSON-RPC errors come back as `Rejected { code: "rpc:<code>" }`.
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let resp = self.client.post(&self.url).json(&body).send().await.map_err(net_err)?;
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err(Error::RateLimited { retry_after_ms: 1000 });
+        }
+        let v: Value = resp.json().await.map_err(net_err)?;
+        if let Some(e) = v.get("error") {
+            return Err(Error::Rejected {
+                code: format!("rpc:{}", e.get("code").and_then(|c| c.as_i64()).unwrap_or(0)),
+                message: e.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string(),
+            });
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::Http { status, body: v.to_string() });
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn latest_blockhash(&self) -> Result<(Hash, u64)> {
+        let r = self.call("getLatestBlockhash", json!([{"commitment": "confirmed"}])).await?;
+        let v = &r["value"];
+        let h = v["blockhash"].as_str().ok_or_else(|| Error::Decode("blockhash".into()))?;
+        let h = Hash::from_str(h).map_err(|e| Error::Decode(e.to_string()))?;
+        let lv = v["lastValidBlockHeight"].as_u64().ok_or_else(|| Error::Decode("lastValidBlockHeight".into()))?;
+        Ok((h, lv))
+    }
+
+    pub async fn block_height(&self) -> Result<u64> {
+        self.call("getBlockHeight", json!([{"commitment": "confirmed"}]))
+            .await?
+            .as_u64()
+            .ok_or_else(|| Error::Decode("block height".into()))
+    }
+
+    /// µlamports/CU: Helius `getPriorityFeeEstimate` (High), else p75 of
+    /// `getRecentPrioritizationFees`; then floor + cap.
+    pub async fn priority_fee(&self, accounts: &[String], cap: u64) -> u64 {
+        let helius = self
+            .call("getPriorityFeeEstimate", json!([{"accountKeys": accounts, "options": {"priorityLevel": "High"}}]))
+            .await
+            .ok()
+            .and_then(|r| parse_helius_fee(&r));
+        let fee = match helius {
+            Some(f) => f,
+            None => self
+                .call("getRecentPrioritizationFees", json!([accounts]))
+                .await
+                .ok()
+                .map(|r| percentile_fee(&r, 75))
+                .unwrap_or(MIN_PRIORITY_FEE),
+        };
+        clamp_fee(fee, cap)
+    }
+
+    /// Returns (err, unitsConsumed). Unsigned tx is fine: sigVerify off, blockhash replaced.
+    pub async fn simulate(&self, tx: &[u8]) -> Result<(Option<Value>, Option<u64>, Vec<String>)> {
+        let r = self
+            .call(
+                "simulateTransaction",
+                json!([B64.encode(tx), {"encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true, "commitment": "confirmed"}]),
+            )
+            .await?;
+        let v = &r["value"];
+        let err = v.get("err").filter(|e| !e.is_null()).cloned();
+        let logs = v["logs"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect()).unwrap_or_default();
+        Ok((err, v["unitsConsumed"].as_u64(), logs))
+    }
+
+    pub async fn send(&self, tx: &[u8]) -> Result<String> {
+        let r = self
+            .call("sendTransaction", json!([B64.encode(tx), {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]))
+            .await?;
+        r.as_str().map(String::from).ok_or_else(|| Error::Decode("signature".into()))
+    }
+
+    /// None = not seen. Some(err) where err is Null on success.
+    pub async fn status(&self, sig: &str) -> Result<Option<(Value, String)>> {
+        let r = self.call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}])).await?;
+        let s = &r["value"][0];
+        if s.is_null() {
+            return Ok(None);
+        }
+        let conf = s["confirmationStatus"].as_str().unwrap_or("processed").to_string();
+        Ok(Some((s.get("err").cloned().unwrap_or(Value::Null), conf)))
+    }
+
+    pub async fn transaction(&self, sig: &str) -> Result<Value> {
+        self.call("getTransaction", json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]))
+            .await
+    }
+}
+
+pub fn parse_helius_fee(r: &Value) -> Option<u64> {
+    r.get("priorityFeeEstimate").and_then(|f| f.as_f64()).filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.ceil() as u64)
+}
+
+pub fn percentile_fee(r: &Value, pct: usize) -> u64 {
+    let mut fees: Vec<u64> = r
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x["prioritizationFee"].as_u64()).collect())
+        .unwrap_or_default();
+    if fees.is_empty() {
+        return MIN_PRIORITY_FEE;
+    }
+    fees.sort_unstable();
+    fees[((fees.len() - 1) * pct).div_ceil(100)]
+}
+
+pub fn clamp_fee(fee: u64, cap: u64) -> u64 {
+    fee.max(MIN_PRIORITY_FEE).min(cap.max(MIN_PRIORITY_FEE))
+}
+
+/// Outcome of a confirm loop.
+#[derive(Debug, PartialEq)]
+pub enum Landed {
+    Ok,
+    Failed(Value),
+    /// Blockhash expired without the tx landing: it can never execute.
+    Expired,
+}
+
+/// Rebroadcast the same signed tx every ~2 s until confirmed, expired, or `timeout` (-> Unknown).
+pub async fn send_and_confirm(rpc: &Rpc, tx: &[u8], sig: &str, last_valid: u64, timeout: Duration) -> Result<Landed> {
+    confirm(rpc, Some(tx), sig, last_valid, timeout).await
+}
+
+/// Poll only: someone else (Phoenix's register endpoint) submitted the tx.
+pub async fn confirm_only(rpc: &Rpc, sig: &str, last_valid: u64, timeout: Duration) -> Result<Landed> {
+    confirm(rpc, None, sig, last_valid, timeout).await
+}
+
+async fn confirm(rpc: &Rpc, tx: Option<&[u8]>, sig: &str, last_valid: u64, timeout: Duration) -> Result<Landed> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_send = None::<tokio::time::Instant>;
+    loop {
+        if let Some(tx) = tx
+            && last_send.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            if let Err(e) = rpc.send(tx).await {
+                tracing::debug!(%e, "phoenix send attempt failed");
+            }
+            last_send = Some(tokio::time::Instant::now());
+        }
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        match rpc.status(sig).await {
+            Ok(Some((err, conf))) if conf != "processed" => {
+                return Ok(if err.is_null() { Landed::Ok } else { Landed::Failed(err) });
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(%e, "phoenix status poll failed"),
+        }
+        if let Ok(h) = rpc.block_height().await
+            && h > last_valid
+        {
+            // One last look: it may have landed in the final blocks.
+            return match rpc.status(sig).await {
+                Ok(Some((err, _))) => Ok(if err.is_null() { Landed::Ok } else { Landed::Failed(err) }),
+                Ok(None) => Ok(Landed::Expired),
+                Err(e) => Err(Error::Unknown(format!("{sig}: {e}"))),
+            };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::Unknown(format!("{sig}: not confirmed in {timeout:?}")));
+        }
+    }
+}
+
+// ---------- fill parsing ----------
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Fills {
+    pub base_lots: u64,
+    pub quote_lots: u64,
+    /// (price_ticks, order_sequence_number, resting lots) if the order rested.
+    pub placed: Option<(u64, u64, i64)>,
+    pub rejected: Option<String>,
+}
+
+/// Decode Phoenix log events from a `getTransaction` (json encoding) result.
+pub fn parse_fills(tx: &Value, coid: u128) -> Result<Fills> {
+    let msg = &tx["transaction"]["message"];
+    let meta = &tx["meta"];
+    let mut keys: Vec<SPubkey> = Vec::new();
+    for k in msg["accountKeys"].as_array().into_iter().flatten() {
+        keys.push(parse_pk(k.as_str().unwrap_or(""))?);
+    }
+    for part in ["writable", "readonly"] {
+        for k in meta["loadedAddresses"][part].as_array().into_iter().flatten() {
+            keys.push(parse_pk(k.as_str().unwrap_or(""))?);
+        }
+    }
+    let decode = |ix: &Value| -> Result<(SPubkey, Vec<u8>)> {
+        let pi = ix["programIdIndex"].as_u64().ok_or_else(|| Error::Decode("programIdIndex".into()))? as usize;
+        let pid = *keys.get(pi).ok_or_else(|| Error::Decode("program index out of range".into()))?;
+        let data = bs58::decode(ix["data"].as_str().unwrap_or("")).into_vec().map_err(|e| Error::Decode(e.to_string()))?;
+        Ok((pid, data))
+    };
+    let top: Vec<(SPubkey, Vec<u8>)> = msg["instructions"].as_array().into_iter().flatten().map(decode).collect::<Result<_>>()?;
+    type InnerIx = (SPubkey, Vec<u8>, Option<u32>);
+    let mut inner: Vec<(u8, Vec<InnerIx>)> = Vec::new();
+    for g in meta["innerInstructions"].as_array().into_iter().flatten() {
+        let idx = g["index"].as_u64().unwrap_or(0) as u8;
+        let mut v = Vec::new();
+        for ix in g["instructions"].as_array().into_iter().flatten() {
+            let (p, d) = decode(ix)?;
+            v.push((p, d, ix["stackHeight"].as_u64().map(|h| h as u32)));
+        }
+        inner.push((idx, v));
+    }
+    let top_views: Vec<RpcInstructionView> = top.iter().map(|(p, d)| RpcInstructionView { program_id: p.as_ref(), data: d }).collect();
+    let inner_views: Vec<Vec<RpcInnerInstructionView>> = inner
+        .iter()
+        .map(|(_, v)| v.iter().map(|(p, d, h)| RpcInnerInstructionView { program_id: p.as_ref(), data: d, stack_height: *h }).collect())
+        .collect();
+    let groups: Vec<RpcInnerInstructionGroup> = inner
+        .iter()
+        .zip(&inner_views)
+        .map(|((idx, _), v)| RpcInnerInstructionGroup { index: *idx, instructions: v })
+        .collect();
+    let parsed = parse_events_from_rpc_instructions(&top_views, &groups, PHOENIX_PROGRAM_ID.as_ref());
+
+    let coid_bytes = phoenix_rise::ix::prelude::client_order_id_to_bytes(coid);
+    let mut f = Fills::default();
+    for ins in &parsed {
+        for ev in &ins.events {
+            match ev {
+                MarketEvent::TradeSummary(t) => {
+                    f.base_lots += t.base_lots_filled.as_inner();
+                    f.quote_lots += t.quote_lots_filled.as_inner();
+                }
+                MarketEvent::OrderPlaced(p) if p.client_order_id == coid_bytes || coid == 0 => {
+                    f.placed = Some((p.price.as_inner(), p.order_sequence_number, p.quantity.as_inner()));
+                }
+                MarketEvent::OrderRejected(r) if r.client_order_id == coid_bytes || coid == 0 => {
+                    f.rejected = Some(r.reason_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(f)
+}
+
+pub fn fills_to_result(f: &Fills, u: &Units, requested_lots: u64, client_id: &str, sig: &str) -> OrderResult {
+    let filled = u.lots_to_size(f.base_lots as i128);
+    let avg = (f.base_lots > 0)
+        .then(|| (Decimal::from(f.quote_lots) / Decimal::from(1_000_000u32) / filled).to_f64())
+        .flatten();
+    let status = if f.rejected.is_some() && f.base_lots == 0 {
+        OrderStatus::Rejected
+    } else if f.placed.is_some() {
+        if f.base_lots > 0 { OrderStatus::PartiallyFilled } else { OrderStatus::Open }
+    } else if f.base_lots >= requested_lots && requested_lots > 0 {
+        OrderStatus::Filled
+    } else if f.base_lots > 0 {
+        OrderStatus::PartiallyFilled
+    } else {
+        OrderStatus::Cancelled
+    };
+    OrderResult {
+        client_id: client_id.to_string(),
+        venue_order_id: f.placed.map(|(p, s, _)| format!("{p}:{s}")),
+        status,
+        filled_size: filled.to_f64().unwrap_or(0.0),
+        avg_price: avg,
+        tx_signature: Some(sig.to_string()),
+        message: f.rejected.clone(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::rest::LeverageTier;
+    use desk_model::{Pubkey, Signature};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    pub struct FakeSigner(pub SigningKey);
+
+    impl FakeSigner {
+        pub fn new() -> Self {
+            Self(SigningKey::from_bytes(&[7u8; 32]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Signer for FakeSigner {
+        fn pubkey(&self) -> Pubkey {
+            Pubkey(self.0.verifying_key().to_bytes())
+        }
+        async fn sign(&self, message: &[u8], _: SignPurpose) -> Result<Signature> {
+            Ok(Signature(self.0.sign(message).to_bytes()))
+        }
+    }
+
+    pub fn sol_market() -> ApiMarket {
+        ApiMarket {
+            symbol: "SOL".into(),
+            market_status: "active".into(),
+            market_pubkey: "71Si24E4uc3oCaPbPZTozC1ptSNNqygjjebxSmErSsC2".into(),
+            spline_pubkey: "EVhkquLbfm5rDRXtZu9FoyDSXX5mYq2EYU6yD8zfKEqM".into(),
+            tick_size: 100,
+            base_lots_decimals: 2,
+            leverage_tiers: vec![LeverageTier { max_leverage: 25.0 }],
+            isolated_only: false,
+        }
+    }
+
+    pub fn keys() -> Keys {
+        Keys::parse(
+            &serde_json::from_str(r#"{"canonicalMint":"PhUsd11YkbjSaWjFncfAAmatntsjx3MgDR9B6g1ks3A","globalVault":"csZXgw2G58hbiWc9ndxaxrQVYVvqdXgQzYLuznEzHJu","perpAssetMap":"2nHGAaEw3D5dd4hVueaUNoygkQFmoeKqRQWnSPqSMFUC","globalTraderIndex":["HCrPXLByGqRh2szQi3gj7oRdRVBNi1gccAyn4CQCT3HK"],"activeTraderBuffer":["2U32rSzzrQS3eVmGHsnbw5kcqKF3wQXpHGd3hMq5YJok"],"withdrawQueue":"3c3NTwpg7yW91FxijkHBXwVH1xUifun3Z8TC5eW5Si3K"}"#).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn req(kind: OrderKind, side: OrderSide, size: &str, reduce_only: bool) -> OrderRequest {
+        OrderRequest {
+            client_id: "0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6b".into(),
+            symbol: "SOL".into(),
+            side,
+            outcome: None,
+            kind,
+            size: Size::Base(Decimal::from_str(size).unwrap()),
+            reduce_only,
+            leverage: None,
+        }
+    }
+
+    #[test]
+    fn client_order_id_uuid_and_hash() {
+        assert_eq!(client_order_id("0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6b"), 0x0189a3b27c4d7e8f9a0b1c2d3e4f5a6b);
+        assert_eq!(client_order_id("abc"), client_order_id("abc"));
+        assert_ne!(client_order_id("abc"), client_order_id("abd"));
+    }
+
+    #[test]
+    fn slippage_cap_rounds_away_from_user() {
+        assert_eq!(slippage_cap(6107, 100, true), 6169); // 6168.07 -> up
+        assert_eq!(slippage_cap(6107, 100, false), 6045); // 6045.93 -> down
+        assert_eq!(slippage_cap(1, 20_000, false), 1);
+    }
+
+    #[test]
+    fn limit_gtc_ix_has_exact_ticks_lots_and_accounts() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let r = req(OrderKind::Limit { price: Decimal::from_str("61.079").unwrap(), tif: TimeInForce::Gtc }, OrderSide::Buy, "1.239", false);
+        let p = order_ix(&r, &sol_market(), &keys(), auth, None).unwrap();
+        assert_eq!(p.lots, 123);
+        assert_eq!(p.ix.program_id, *PHOENIX_PROGRAM_ID);
+        // signer = authority (readonly), trader PDA writable, orderbook + spline last.
+        let a = &p.ix.accounts;
+        assert!(a.iter().any(|m| m.pubkey == auth && m.is_signer && !m.is_writable));
+        assert!(a.iter().any(|m| m.pubkey == trader_pda(&auth) && m.is_writable));
+        assert_eq!(a[a.len() - 2].pubkey, parse_pk(&sol_market().market_pubkey).unwrap());
+        // Same params straight through the SDK must give identical bytes (buy rounds 61.079 down to 6107).
+        let expect = LimitOrderParams::builder()
+            .trader(auth)
+            .trader_account(trader_pda(&auth))
+            .perp_asset_map(keys().perp_asset_map)
+            .orderbook(a[a.len() - 2].pubkey)
+            .spline_collection(a[a.len() - 1].pubkey)
+            .global_trader_index(keys().global_trader_index)
+            .active_trader_buffer(keys().active_trader_buffer)
+            .side(PxSide::Bid)
+            .price_in_ticks(6107)
+            .num_base_lots(123)
+            .client_order_id(0x0189a3b27c4d7e8f9a0b1c2d3e4f5a6b)
+            .build()
+            .unwrap();
+        let expect: Instruction = create_place_limit_order_ix(expect).unwrap().into();
+        assert_eq!(p.ix.data, expect.data);
+    }
+
+    #[test]
+    fn variants_differ_and_reduce_only_sets_flag() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let lim = |tif| OrderKind::Limit { price: Decimal::from(61), tif };
+        let gtc = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None).unwrap();
+        let po = order_ix(&req(lim(TimeInForce::PostOnly), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None).unwrap();
+        let ioc = order_ix(&req(lim(TimeInForce::Ioc), OrderSide::Sell, "1", false), &sol_market(), &keys(), auth, None).unwrap();
+        let ro = order_ix(&req(lim(TimeInForce::Gtc), OrderSide::Sell, "1", true), &sol_market(), &keys(), auth, None).unwrap();
+        assert_ne!(gtc.ix.data, po.ix.data);
+        assert_ne!(gtc.ix.data[..8], ioc.ix.data[..8], "IOC uses PlaceMarketOrder");
+        assert_ne!(gtc.ix.data, ro.ix.data);
+        let mkt = order_ix(&req(OrderKind::Market { slippage_bps: Some(50) }, OrderSide::Buy, "0.01", false), &sol_market(), &keys(), auth, Some(6107)).unwrap();
+        assert_eq!(mkt.ix.data[..8], ioc.ix.data[..8]);
+        assert!(order_ix(&req(OrderKind::Market { slippage_bps: None }, OrderSide::Buy, "1", false), &sol_market(), &keys(), auth, None).is_err());
+    }
+
+    #[test]
+    fn local_rejects() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let lim = OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc };
+        assert!(matches!(order_ix(&req(lim.clone(), OrderSide::Buy, "0.001", false), &sol_market(), &keys(), auth, None), Err(Error::Rejected { code, .. }) if code == "min_size"));
+        let mut iso = sol_market();
+        iso.isolated_only = true;
+        assert!(order_ix(&req(lim.clone(), OrderSide::Buy, "1", false), &iso, &keys(), auth, None).is_err());
+        let mut paused = sol_market();
+        paused.market_status = "paused".into();
+        assert!(order_ix(&req(lim, OrderSide::Buy, "1", false), &paused, &keys(), auth, None).is_err());
+    }
+
+    /// Build -> sign -> serialize, then decode the wire with the Solana SDK and check it.
+    #[tokio::test]
+    async fn signed_v0_tx_roundtrips() {
+        let s = FakeSigner::new();
+        let auth = spk(&s.pubkey());
+        let p = order_ix(&req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::PostOnly }, OrderSide::Buy, "0.5", false), &sol_market(), &keys(), auth, None).unwrap();
+        let ixs = with_budget(cu_limit(250_000), 5_000, std::slice::from_ref(&p.ix));
+        let m = compile(&auth, &ixs, Hash::new_from_array([9; 32])).unwrap();
+        let (wire_bytes, sig) = sign_message(&m, &s, SignPurpose::Trade).await.unwrap();
+        let tx: solana_transaction::versioned::VersionedTransaction = wincode::deserialize(&wire_bytes).unwrap();
+        assert_eq!(tx.signatures.len(), 1);
+        assert_eq!(bs58::encode(tx.signatures[0].as_ref()).into_string(), sig);
+        let VersionedMessage::V0(dm) = &tx.message else { panic!("not v0") };
+        assert_eq!(dm.account_keys[0], auth);
+        assert_eq!(dm.recent_blockhash, Hash::new_from_array([9; 32]));
+        assert_eq!(dm.instructions.len(), 3);
+        let px = &dm.instructions[2];
+        assert_eq!(dm.account_keys[px.program_id_index as usize], *PHOENIX_PROGRAM_ID);
+        assert_eq!(px.data, p.ix.data);
+        // CU limit ix: tag 2 + u32 LE.
+        assert_eq!(dm.instructions[0].data, [&[2u8][..], &300_000u32.to_le_bytes()].concat());
+        assert_eq!(dm.instructions[1].data, [&[3u8][..], &5_000u64.to_le_bytes()].concat());
+        // Signature verifies over the message bytes.
+        use ed25519_dalek::Verifier;
+        let sig = ed25519_dalek::Signature::from_bytes(tx.signatures[0].as_ref().try_into().unwrap());
+        s.0.verifying_key().verify(&message_bytes(dm), &sig).unwrap();
+    }
+
+    #[test]
+    fn cancel_ix_carries_cancel_id() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let ix = cancel_ix(&sol_market(), &keys(), auth, "6107:42").unwrap();
+        let tail = [6107u64.to_le_bytes(), 42u64.to_le_bytes()].concat();
+        assert!(ix.data.windows(16).any(|w| w == tail.as_slice()));
+        assert!(cancel_ix(&sol_market(), &keys(), auth, "nope").is_err());
+    }
+
+    #[test]
+    fn collateral_builders() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let d = deposit_usdc_ixs(&keys(), auth, 12_500_000).unwrap();
+        assert_eq!(d.len(), 3);
+        assert!(d[2].data.ends_with(&12_500_000u64.to_le_bytes()) || d[2].data.windows(8).any(|w| w == 12_500_000u64.to_le_bytes()));
+        assert_eq!(withdraw_usdc_ixs(&keys(), auth, 1_000_000).unwrap().len(), 5);
+        let s = deposit_sol_ixs(&keys(), auth, 10_000_000).unwrap();
+        assert_eq!(s.len(), 3);
+        assert!(s[1].data.ends_with(&10_000_000u64.to_le_bytes()));
+        assert_eq!(withdraw_sol_ixs(&keys(), auth, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn program_error_mapping() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let p = order_ix(&req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc }, OrderSide::Buy, "1", false), &sol_market(), &keys(), auth, None).unwrap();
+        let ixs = with_budget(200_000, 1_000, &[p.ix]);
+        let e = map_tx_error(&json!({"InstructionError": [2, {"Custom": 20481}]}), &ixs);
+        match e {
+            Error::Rejected { code, message } => {
+                assert_eq!(code, "20481");
+                assert!(message.contains("Margin"), "{message}");
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(matches!(map_tx_error(&json!("BlockhashNotFound"), &ixs), Error::Rejected { code, .. } if code == "BlockhashNotFound"));
+        assert!(matches!(map_tx_error(&json!({"InsufficientFundsForRent": {"account_index": 0}}), &ixs), Error::Rejected { code, .. } if code == "InsufficientFundsForRent"));
+    }
+
+    #[test]
+    fn priority_fee_parsing() {
+        assert_eq!(parse_helius_fee(&json!({"priorityFeeEstimate": 12345.6})), Some(12346));
+        assert_eq!(parse_helius_fee(&json!({"nope": 1})), None);
+        let r = json!([{"slot":1,"prioritizationFee":0},{"slot":2,"prioritizationFee":500},{"slot":3,"prioritizationFee":2000},{"slot":4,"prioritizationFee":9000}]);
+        assert_eq!(percentile_fee(&r, 75), 9000);
+        assert_eq!(percentile_fee(&json!([]), 75), MIN_PRIORITY_FEE);
+        assert_eq!(clamp_fee(10, 50_000), MIN_PRIORITY_FEE);
+        assert_eq!(clamp_fee(1_000_000, 50_000), 50_000);
+        assert_eq!(cu_limit(389_505), 467_406);
+        assert_eq!(cu_limit(5_000_000), MAX_CU);
+    }
+
+    #[test]
+    fn register_ixs_from_api_build_a_two_signer_tx() {
+        let resp: BuildRegisterResp = serde_json::from_str(include_str!("../fixtures/build_register.json")).unwrap();
+        let ixs: Vec<Instruction> = resp.instructions.iter().map(api_ix).collect::<Result<_>>().unwrap();
+        let payer = parse_pk("9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM").unwrap();
+        let m = compile(&payer, &ixs, Hash::default()).unwrap();
+        assert_eq!(m.header.num_required_signatures, 2, "payer + onboarder");
+        assert_eq!(m.account_keys[0], payer);
+        assert!(m.account_keys[..2].contains(&parse_pk(&resp.trader_onboarder).unwrap()));
+    }
+
+    /// Real mainnet PlaceMarketOrder (0.04 + 0.01 SOL @ 61.11) from getTransaction.
+    #[test]
+    fn parse_real_fill_tx() {
+        let v: Value = serde_json::from_str(include_str!("../fixtures/fill_tx.json")).unwrap();
+        let f = parse_fills(&v["result"], 0).unwrap();
+        assert_eq!(f.base_lots, 5);
+        assert_eq!(f.quote_lots, 3_055_500);
+        assert!(f.placed.is_none());
+        let u = sol_market().units();
+        let r = fills_to_result(&f, &u, 5, "c", "sig");
+        assert_eq!(r.status, OrderStatus::Filled);
+        assert_eq!(r.filled_size, 0.05);
+        assert_eq!(r.avg_price, Some(61.11));
+    }
+
+    #[test]
+    fn fills_status_mapping() {
+        let u = sol_market().units();
+        let open = Fills { placed: Some((6107, 9, 5)), ..Default::default() };
+        let r = fills_to_result(&open, &u, 5, "c", "s");
+        assert_eq!((r.status, r.venue_order_id.as_deref()), (OrderStatus::Open, Some("6107:9")));
+        let none = Fills::default();
+        assert_eq!(fills_to_result(&none, &u, 5, "c", "s").status, OrderStatus::Cancelled);
+        let rej = Fills { rejected: Some("PostOnlyCross".into()), ..Default::default() };
+        assert_eq!(fills_to_result(&rej, &u, 5, "c", "s").status, OrderStatus::Rejected);
+        let part = Fills { base_lots: 2, quote_lots: 122_000, ..Default::default() };
+        assert_eq!(fills_to_result(&part, &u, 5, "c", "s").status, OrderStatus::PartiallyFilled);
+    }
+}
