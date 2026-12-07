@@ -98,10 +98,10 @@ function initialTicker(market: Market): Ticker {
     marketId: market.id,
     last,
     change24h: (Math.random() - 0.4) * (isPerp ? 0.06 : 0.12),
-    // Pacifica/Phoenix send no 24h high/low (crates/model); OI is perps-only
-    high24h: isPerp ? undefined : last * 1.021,
-    low24h: isPerp ? undefined : last * 0.976,
-    volume24h: isPerp ? last * 1_000_000 * (1 + Math.random()) : 250_000 + Math.random() * 2_000_000,
+    // Jupiter sends no 24h volume (crates/model); OI is perps-only
+    high24h: last * 1.021,
+    low24h: last * 0.976,
+    volume24h: isPerp ? last * 1_000_000 * (1 + Math.random()) : undefined,
     openInterestUsd: isPerp ? last * 400_000 * (1 + Math.random()) : undefined,
     fundingLong: isPerp ? 0.0000125 : undefined,
     fundingShort: isPerp ? -0.0000125 : undefined,
@@ -118,7 +118,7 @@ function nextTicker(prev: Ticker, market: Market): Ticker {
     change24h: last / open - 1,
     high24h: prev.high24h === undefined ? undefined : Math.max(prev.high24h, last),
     low24h: prev.low24h === undefined ? undefined : Math.min(prev.low24h, last),
-    volume24h: prev.volume24h + Math.random() * prev.volume24h * 0.0005,
+    volume24h: prev.volume24h === undefined ? undefined : prev.volume24h * (1 + Math.random() * 0.0005),
     fundingLong: prev.fundingLong !== undefined ? prev.fundingLong + (Math.random() - 0.5) * 1e-6 : undefined,
     fundingShort: prev.fundingShort !== undefined ? -(prev.fundingLong ?? 0) : undefined,
     updatedAt: Date.now(),

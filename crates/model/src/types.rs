@@ -193,12 +193,14 @@ pub struct Ticker {
     pub last: f64,
     /// Fraction: 0.0076 = +0.76%.
     pub change24h: f64,
-    /// None when the venue doesn't provide it (Pacifica, Phoenix stats feed).
+    /// None until known. Pacifica/Phoenix: from cached 1h candles; Jupiter: never.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub high24h: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low24h: Option<f64>,
-    pub volume24h: f64,
+    /// None when the venue doesn't provide it (Jupiter Predict).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume24h: Option<f64>,
     /// Perps only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_interest_usd: Option<f64>,

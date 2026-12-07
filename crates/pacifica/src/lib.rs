@@ -82,6 +82,8 @@ pub struct Pacifica {
     /// Main wallet the agent key trades for. None → the signer is the main wallet.
     main_account: RwLock<Option<Pubkey>>,
     intents: intents::Intents,
+    /// Prices feed has no 24h high/low; filled from 1h candles.
+    pub(crate) hilo: desk_model::HiLoCache,
 }
 
 impl Pacifica {
@@ -92,6 +94,22 @@ impl Pacifica {
             cfg,
             markets: Default::default(),
             main_account: RwLock::new(None),
+            hilo: Default::default(),
+        }
+    }
+
+    /// 24h high/low from 1h candles into `hilo`.
+    pub(crate) async fn refresh_hilo(&self, symbol: String) -> Result<()> {
+        let now = self.rest.now_ms() / 1000;
+        let r = self.candles(&symbol, "1h", now - 86_400, now).await;
+        self.hilo.put(symbol, r.as_deref().ok());
+        r.map(drop)
+    }
+
+    /// Cached 24h high/low onto a live ticker.
+    pub(crate) fn fill_hilo(&self, t: &mut Ticker) {
+        if let Some((_, sym)) = t.market_id.clone().split_once(':') {
+            self.hilo.fill(sym, t);
         }
     }
 
@@ -569,6 +587,26 @@ mod tests {
             message: "amount too low".into()
         }));
         assert!(!is_duplicate_cloid(&Error::Unknown("duplicate".into())));
+    }
+
+    #[tokio::test]
+    async fn hilo_cached_and_filled() {
+        let p = Pacifica::new(Config {
+            rest_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        });
+        let want = ["SOL".to_string()];
+        assert_eq!(p.hilo.stale(&want).as_deref(), Some("SOL"));
+        // Failed fetch cached: no hammering until HILO_EVERY.
+        assert!(p.refresh_hilo("SOL".into()).await.is_err());
+        assert_eq!(p.hilo.stale(&want), None);
+        let bar = parse::candles(&json!([{"t":1,"o":"100","h":"120","l":"90","c":"105","v":"1"}]))
+            .unwrap();
+        p.hilo.put("SOL".into(), Some(&bar));
+        let mut t =
+            parse::ticker(&json!({"symbol":"SOL","mark":"125","yesterday_price":"100"})).unwrap();
+        p.fill_hilo(&mut t);
+        assert_eq!((t.high24h, t.low24h), (Some(125.0), Some(90.0)));
     }
 
     /// The send record is written before the POST, so even a request that never answers is covered.

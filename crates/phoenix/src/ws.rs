@@ -161,10 +161,10 @@ impl StatsRow {
             } else {
                 0.0
             },
-            // Filled from cached 1h candles (`Phoenix::fill_hilo`); stats feed has none.
+            // Filled from cached 1h candles (`HiLoCache`); stats feed has none.
             high24h: None,
             low24h: None,
-            volume24h: self.day_volume_usd,
+            volume24h: Some(self.day_volume_usd),
             open_interest_usd: (self.open_interest > 0.0)
                 .then_some(self.open_interest * self.mark_price),
             funding_long: Some(f),
@@ -400,7 +400,7 @@ async fn session(
                 if last_account.elapsed() >= ACCOUNT_RECONCILE {
                     dirty.extend(want.owners.iter().copied());
                 }
-                if hilo_fetch.is_none() && let Some(sym) = px.stale_hilo(&want.tickers) {
+                if hilo_fetch.is_none() && let Some(sym) = px.hilo.stale(&want.tickers) {
                     hilo_fetch = Some(Box::pin(px.refresh_hilo(sym)));
                 }
                 if fetching.is_none() && !dirty.is_empty() && last_account.elapsed() >= ACCOUNT_MIN_GAP {
@@ -506,7 +506,7 @@ fn handle(
             .filter(|s| want.tickers.contains(&s.symbol))
             .map(|s| {
                 let mut t = s.to_ticker();
-                px.fill_hilo(&s.symbol, &mut t);
+                px.hilo.fill(&s.symbol, &mut t);
                 Event::Ticker(t)
             })
             .collect(),

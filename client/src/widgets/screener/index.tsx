@@ -95,7 +95,7 @@ function View({ id, config }: { id: string; config: Config }) {
                     </td>
                     <td className={num}>{t ? formatNumber(t.last, m.decimals) : "—"}</td>
                     <td className={num}>{t ? <ChangeText value={t.change24h} /> : "—"}</td>
-                    <td className={num}>{t ? formatCompactUsd(t.volume24h) : "—"}</td>
+                    <td className={num}>{t?.volume24h === undefined ? "—" : formatCompactUsd(t.volume24h)}</td>
                     <td className={num}>{t?.openInterestUsd === undefined ? "—" : formatCompactUsd(t.openInterestUsd)}</td>
                     <td className={num}>{t?.fundingLong === undefined ? "—" : formatPct(t.fundingLong * 24 * 365)}</td>
                   </tr>
