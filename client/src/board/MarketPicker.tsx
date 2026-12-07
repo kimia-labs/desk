@@ -2,11 +2,8 @@ import { useState, type ReactNode } from "react";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { VenueLogo } from "@/components/market";
-import { VENUE_LABEL, type Market, type MarketRef, type Venue } from "@/model";
-import { MARKETS } from "@/mock/catalog";
-
-const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
-const MERGEABLE = [...new Set(MARKETS.filter((m) => m.kind === "perp").map((m) => m.symbol))];
+import { VENUE_LABEL, type Market, type MarketRef } from "@/model";
+import { VENUES, useMarket } from "@/store/market";
 
 type Props = {
   value?: MarketRef;
@@ -20,6 +17,8 @@ type Props = {
 /** Searchable market list grouped by venue. */
 export function MarketPicker({ value, onSelect, supports, allowsMerged, children }: Props) {
   const [open, setOpen] = useState(false);
+  const markets = useMarket((s) => s.markets);
+  const mergeable = [...new Set(markets.filter((m) => m.kind === "perp").map((m) => m.symbol))];
   const pick = (ref: MarketRef) => {
     onSelect(ref);
     setOpen(false);
@@ -35,7 +34,7 @@ export function MarketPicker({ value, onSelect, supports, allowsMerged, children
             <CommandEmpty>No markets match.</CommandEmpty>
             {allowsMerged && (
               <CommandGroup heading="Merged · all venues">
-                {MERGEABLE.map((symbol) => (
+                {mergeable.map((symbol) => (
                   <CommandItem
                     key={`merged-${symbol}`}
                     value={`${symbol} merged`}
@@ -49,7 +48,7 @@ export function MarketPicker({ value, onSelect, supports, allowsMerged, children
             )}
             {VENUES.map((venue) => (
               <CommandGroup key={venue} heading={VENUE_LABEL[venue]}>
-                {MARKETS.filter((m) => m.venue === venue).map((m) => {
+                {markets.filter((m) => m.venue === venue).map((m) => {
                   const support = supports?.(m) ?? true;
                   const disabled = support !== true;
                   return (

@@ -13,6 +13,7 @@ import { createBlankBoard, createDefaultBoard, duplicateBoard } from "@/board/de
 import { formatCents, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { MarketRef } from "@/model";
+import { tickerSub, useSubs } from "@/data/connect";
 import { useBoards, type Board } from "@/store/boards";
 import { findMarket, marketLabel, useMarket } from "@/store/market";
 import { REGISTRY } from "@/widgets/registry";
@@ -152,7 +153,9 @@ function BoardChip({ board, active, onClose }: { board: Board; active: boolean; 
 }
 
 function CoinChip({ market, active, onClose }: { market: MarketRef; active: boolean; onClose: () => void }) {
+  useMarket((s) => s.ready); // re-render once markets load
   const info = findMarket(market);
+  useSubs(info ? [tickerSub(info)] : []);
   const last = useMarket((s) => (info ? s.tickers[info.id]?.last : undefined));
   const price = last === undefined ? "—" : info?.kind === "prediction" ? formatCents(last) : formatUsd(last, info?.decimals);
   const label = marketLabel(market);

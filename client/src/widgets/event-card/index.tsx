@@ -7,9 +7,9 @@ import { useNow } from "@/lib/useNow";
 import type { MarketRef, PredictionOutcome } from "@/model";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useWidgetLink, type LinkColor } from "@/store/boards";
-import { findMarket, useMarket } from "@/store/market";
+import { findMarket, marketById, useMarket } from "@/store/market";
 import { useUi } from "@/store/ui";
-import { EVENTS, MARKET_BY_ID } from "@/mock/catalog";
+import { tickerSub, useSubs } from "@/data/connect";
 import type { WidgetModule } from "@/widgets/types";
 
 export type EventCardConfig = { market: MarketRef };
@@ -20,7 +20,7 @@ function View({ id, market }: { id: string; config: EventCardConfig; market: Mar
   const link = useWidgetLink(id);
   const now = useNow();
   const selected = findMarket(market);
-  const event = EVENTS.find((e) => e.id === selected?.eventId);
+  const event = useMarket((s) => s.events.find((e) => e.id === selected?.eventId));
 
   if (!selected || selected.kind !== "prediction" || !event) return <WidgetEmpty message={`${UNSUPPORTED}.`} />;
 
@@ -61,7 +61,9 @@ function View({ id, market }: { id: string; config: EventCardConfig; market: Mar
 
 function OutcomeRow({ outcome, active, link }: { outcome: PredictionOutcome; active: boolean; link: LinkColor }) {
   const yes = useMarket((s) => s.tickers[outcome.marketId]?.last);
-  const ref: MarketRef = { symbol: MARKET_BY_ID.get(outcome.marketId)!.symbol, venue: "jupiter_predict" };
+  const market = marketById(outcome.marketId);
+  useSubs(market ? [tickerSub(market)] : []);
+  const ref: MarketRef = { symbol: market?.symbol ?? outcome.marketId.split(":")[1], venue: "jupiter_predict" };
   const buy = (side: "yes" | "no") => useUi.getState().sendTicketIntent({ link, market: ref, side });
   const pct = yes === undefined ? undefined : yes * 100;
 

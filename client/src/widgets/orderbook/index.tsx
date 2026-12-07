@@ -14,6 +14,7 @@ import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
 import { groupLevels, last, mirrorBook, withTotals, type Row } from "./book";
 import { useWidgetLink } from "@/store/boards";
+import { useSubs } from "@/data/connect";
 
 type Depth = 10 | 20 | 50;
 type Grouping = 1 | 2 | 5 | 10;
@@ -67,13 +68,20 @@ type BodyProps = { id: string; config: OrderbookConfig; markets: Market[]; merge
 
 function BookBody({ id, config, markets, merged, outcome }: BodyProps) {
   const link = useWidgetLink(id);
-  const books = useMarket((s) => s.books);
   const first = markets[0];
-  const raw = { bids: [] as Level[], asks: [] as Level[] };
-  for (const m of markets) {
-    raw.bids.push(...(books[m.id]?.bids ?? []));
-    raw.asks.push(...(books[m.id]?.asks ?? []));
-  }
+  // merged: one shared stream per symbol (union of venues, max depth); trimmed to this widget's venues here
+  const bookId = merged ? `merged:${first.symbol}` : first.id;
+  useSubs([
+    merged
+      ? { type: "book", venue: "merged", symbol: first.symbol, depth: config.depth, venues: markets.map((m) => m.venue) }
+      : { type: "book", venue: first.venue, symbol: first.symbol, depth: config.depth },
+  ]);
+  const snapshot = useMarket((s) => s.books[bookId]);
+  const venues = new Set(markets.map((m) => m.venue));
+  const raw: { bids: Level[]; asks: Level[] } = {
+    bids: snapshot?.bids.filter((l) => venues.has(l.venue)) ?? [],
+    asks: snapshot?.asks.filter((l) => venues.has(l.venue)) ?? [],
+  };
   const book = outcome === "no" ? mirrorBook(raw) : raw;
   const step = first.tick * config.grouping;
   const bids = withTotals(groupLevels(book.bids, step, false).slice(0, config.depth));

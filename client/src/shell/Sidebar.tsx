@@ -47,7 +47,7 @@ export function DeskSidebar() {
             className={TILE}
             onClick={openSettings}
             link={{
-              label: wallet ? shortKey(wallet.pubkey) : "Connect wallet",
+              label: wallet.pubkey ? shortKey(wallet.pubkey) : "Connect wallet",
               href: "#",
               icon: <TileIcon><IconWallet className={ICON} aria-hidden /></TileIcon>,
             }}

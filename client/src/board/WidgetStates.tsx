@@ -3,8 +3,8 @@ import { IconAlertTriangle, IconWallet } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { VENUE_LABEL, type Venue } from "@/model";
-import { reconnectVenue } from "@/mock/feed";
-import { useAccount } from "@/store/account";
+import { retryVenue } from "@/data/connect";
+import { hasWallet, useAccount } from "@/store/account";
 import { STALE_AFTER_MS, useMarket } from "@/store/market";
 import { useUi } from "@/store/ui";
 
@@ -63,7 +63,7 @@ export function FeedGate({ venues, children }: { venues: Venue[]; children: Reac
   const feeds = useMarket((s) => s.feeds);
   const broken = venues.find((v) => feeds[v].status === "error");
   if (broken) {
-    return <WidgetError message={`${VENUE_LABEL[broken]} feed disconnected.`} onRetry={() => reconnectVenue(broken)} />;
+    return <WidgetError message={`${VENUE_LABEL[broken]} feed disconnected.`} onRetry={() => retryVenue(broken)} />;
   }
   if (venues.some((v) => feeds[v].status === "loading")) return <WidgetLoading />;
   return children;
@@ -72,7 +72,7 @@ export function FeedGate({ venues, children }: { venues: Venue[]; children: Reac
 /** Account widgets: Connect wallet CTA until a key or watch-only pubkey exists. */
 export function WalletGate({ action, children }: { action?: string; children: ReactNode }) {
   const wallet = useAccount((s) => s.wallet);
-  return wallet ? children : <NeedsWallet action={action} />;
+  return hasWallet(wallet) ? children : <NeedsWallet action={action} />;
 }
 
 /** Oldest update among `venues` when any is stale (>10s), else null. */

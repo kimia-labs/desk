@@ -15,14 +15,12 @@ import { VenueLogo } from "@/components/market";
 import { cn } from "@/lib/utils";
 import { formatTimeAgo } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
-import type { MarketRef, Venue } from "@/model";
+import type { MarketRef } from "@/model";
 import { MarketPicker } from "@/board/MarketPicker";
-import { WidgetEmpty, useStaleSince } from "@/board/WidgetStates";
+import { WidgetEmpty, WidgetLoading, useStaleSince } from "@/board/WidgetStates";
 import { LINK_COLORS, useBoards, useWidgetMarket, type LinkColor, type WidgetInstance } from "@/store/boards";
-import { marketLabel, resolveMarkets } from "@/store/market";
+import { VENUES as ALL_VENUES, marketLabel, resolveMarkets, useMarket } from "@/store/market";
 import type { AnyWidgetModule } from "@/widgets/types";
-
-const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
 
 export const LINK_DOT: Record<LinkColor, string> = {
   none: "border border-neutral-500 bg-transparent",
@@ -45,6 +43,8 @@ export function WidgetFrame({ widget, module }: Props) {
   const { updateWidget, removeWidget, setLinkMarket, focusWidget } = useBoards.getState();
   const market = useWidgetMarket(widget);
   const now = useNow();
+  // re-renders every widget once markets arrive (findMarket reads the store non-reactively)
+  const ready = useMarket((s) => s.ready);
 
   const venues = module.usesMarket && market ? resolveMarkets(market).map((m) => m.venue) : ALL_VENUES;
   const staleSince = useStaleSince(venues, now);
@@ -126,7 +126,9 @@ export function WidgetFrame({ widget, module }: Props) {
       </header>
 
       <div className="min-h-0 flex-1">
-        {module.usesMarket && !market ? (
+        {!ready ? (
+          <WidgetLoading />
+        ) : module.usesMarket && !market ? (
           <WidgetEmpty message="No market selected." />
         ) : (
           <module.View id={widget.id} config={widget.config} market={market as MarketRef} />

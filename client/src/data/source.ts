@@ -1,0 +1,86 @@
+import type {
+  Book,
+  Candle,
+  Desk,
+  ErrorDto,
+  Market,
+  NewsItem,
+  OrderRequest,
+  OrderResult,
+  PredictionEvent,
+  SecurityMode,
+  StreamEvent,
+  Sub,
+  Ticker,
+  Venue,
+  VenueAccount,
+  WalletStatus,
+} from "@/model";
+
+// The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
+// imports either. Every method rejects with ErrorDto.
+
+export type Interval = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+export type DataSourceKind = "mock" | "rust";
+export type DevVenueState = "live" | "frozen" | "error";
+
+export interface DataSource {
+  kind: DataSourceKind;
+  // market data
+  markets(venue: Venue): Promise<Market[]>;
+  tickers(venue: Venue): Promise<Ticker[]>;
+  events(): Promise<PredictionEvent[]>;
+  book(venue: Venue, symbol: string): Promise<Book>;
+  /** from/to: unix seconds */
+  candles(venue: Venue, symbol: string, interval: Interval, from: number, to: number): Promise<Candle[]>;
+  news(): Promise<NewsItem[]>;
+  // account
+  account(venue: Venue): Promise<VenueAccount>;
+  desk(): Promise<Desk>;
+  // trading
+  placeOrder(venue: Venue, req: OrderRequest): Promise<OrderResult>;
+  cancelOrder(venue: Venue, symbol: string, venueOrderId: string): Promise<void>;
+  /** null = provably dead (safe to re-place); rejects "unknown" = keep checking */
+  orderStatus(venue: Venue, clientId: string): Promise<OrderResult | null>;
+  // wallet
+  walletStatus(): Promise<WalletStatus>;
+  walletCreate(): Promise<WalletStatus>;
+  walletImport(secret: string): Promise<WalletStatus>;
+  walletWatch(pubkey: string): Promise<WalletStatus>;
+  /** always prompts in Rust */
+  walletExport(): Promise<string>;
+  walletDelete(): Promise<WalletStatus>;
+  // security
+  securityGet(): Promise<SecurityMode>;
+  securitySet(mode: SecurityMode): Promise<void>;
+  // venue setup
+  phoenixRegister(): Promise<void>;
+  pacificaBindAgent(): Promise<void>;
+  jupiterClaim(positionPubkey: string): Promise<void>;
+  // streams
+  /** Replaces any previous stream; first event is `desk`. Returns close. */
+  openStream(onEvent: (e: StreamEvent) => void): () => void;
+  /** Full desired set every time; the source diffs. */
+  setSubs(subs: Sub[]): void;
+  /** Mock only: force venue feed states for the Dev tab. */
+  dev?: { setVenue(venue: Venue, state: DevVenueState): void };
+}
+
+/** Active source. Live binding: set once by `initSource` before the app renders data. */
+export let source: DataSource;
+
+export async function initSource(kind: DataSourceKind) {
+  // lazy: the mock path never loads @tauri-apps/api
+  source = kind === "rust" ? (await import("./tauri")).tauriSource : (await import("./mock")).mockSource;
+  return source;
+}
+
+export function isErrorDto(e: unknown): e is ErrorDto {
+  return typeof e === "object" && e !== null && "kind" in e && "message" in e;
+}
+
+/** Any rejection → ErrorDto (a non-DTO throw is a bug or transport failure → "other"). */
+export function toErrorDto(e: unknown): ErrorDto {
+  if (isErrorDto(e)) return e;
+  return { kind: "other", message: e instanceof Error ? e.message : String(e) };
+}

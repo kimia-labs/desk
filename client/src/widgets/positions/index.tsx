@@ -10,22 +10,21 @@ import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
 import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Position, type Venue } from "@/model";
-import { MARKET_BY_ID } from "@/mock/catalog";
-import { useAccount, valuePosition, type OpenPosition } from "@/store/account";
-import { useMarket } from "@/store/market";
+import { VENUE_LABEL, type OrderRequest, type Position, type Venue } from "@/model";
+import { source, toErrorDto } from "@/data/source";
+import { DEFAULT_SLIPPAGE_BPS, decimal, stepDecimals } from "@/lib/trading";
+import { usePositions } from "@/store/account";
+import { VENUES as ALL_VENUES, marketById } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 
 type Config = { groupByVenue: boolean };
 
-const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
-const CLOSE_LATENCY_MS = 700;
+/** Position plus a stable key (desk snapshots are replaced every tick, so no object identity). */
+type Row = Position & { key: string };
 
-/** Valued position plus its store object; close looks the index up again by identity after the await. */
-type Row = Position & { index: number; source: OpenPosition };
-
-const marketName = (p: Position) => MARKET_BY_ID.get(`${p.venue}:${p.symbol}`)?.name ?? p.symbol;
-const priceDecimals = (p: Position) => MARKET_BY_ID.get(`${p.venue}:${p.symbol}`)?.decimals ?? 2;
+const rowKey = (p: Position) => `${p.venue}:${p.symbol}:${p.side}`;
+const marketName = (p: Position) => marketById(`${p.venue}:${p.symbol}`)?.name ?? p.symbol;
+const priceDecimals = (p: Position) => marketById(`${p.venue}:${p.symbol}`)?.decimals ?? 2;
 const sizeText = (size: number) => formatNumber(size, size < 1 ? 4 : 2);
 const sideLabel = (p: Position) => p.side[0].toUpperCase() + p.side.slice(1);
 const costBasis = (p: Position) => (p.kind === "prediction" ? p.entry * p.size : p.margin);
@@ -37,13 +36,12 @@ function closeReason(p: Position) {
 }
 
 function Positions({ groupByVenue }: Config) {
-  const positions = useAccount((s) => s.positions);
-  const tickers = useMarket((s) => s.tickers);
-  const [closing, setClosing] = useState<OpenPosition | null>(null);
+  const positions = usePositions();
+  const [closing, setClosing] = useState<string | null>(null);
 
-  const rows: Row[] = positions.map((p, index) => ({ ...valuePosition(p, tickers), index, source: p }));
-  const close = (r: Row) => setClosing(r.source);
-  const closingRow = rows.find((r) => r.source === closing) ?? null;
+  const rows: Row[] = positions.map((p) => ({ ...p, key: rowKey(p) }));
+  const close = (r: Row) => setClosing(r.key);
+  const closingRow = rows.find((r) => r.key === closing) ?? null;
   if (rows.length === 0) return <WidgetEmpty message="No open positions" />;
 
   const perps = rows.filter((r) => r.kind !== "prediction");
@@ -79,13 +77,24 @@ const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
 const td = "px-2 py-1.5 whitespace-nowrap";
 const num = "font-mono tabular-nums";
 
-/** Jupiter Predict resolved win: claim payout (mock: Touch ID → toast). */
+/** Jupiter Predict resolved win: claim payout. */
 function ClaimButton({ row }: { row: Row }) {
+  const [pending, setPending] = useState(false);
   const claim = async () => {
-    if (await authorize(`Claim ${formatUsd(row.size)} · ${marketName(row)}`)) toast.success(`Claimed ${formatUsd(row.size)} (mock)`);
+    if (pending || !(await authorize(`Claim ${formatUsd(row.size)} · ${marketName(row)}`))) return;
+    setPending(true);
+    try {
+      // ponytail: gen Position has no on-chain pubkey yet; the symbol stands in until crates/model adds it
+      await source.jupiterClaim(row.symbol);
+      toast.success(`Claimed ${formatUsd(row.size)}`);
+    } catch (e) {
+      toast.error(`Claim failed: ${toErrorDto(e).message}`, { duration: Infinity });
+    } finally {
+      setPending(false);
+    }
   };
   return (
-    <Button size="xs" className="bg-pos text-neutral-950 hover:bg-pos/90" aria-label={`Claim ${marketName(row)}`} onClick={claim}>
+    <Button size="xs" disabled={pending} className="bg-pos text-neutral-950 hover:bg-pos/90" aria-label={`Claim ${marketName(row)}`} onClick={claim}>
       Claim
     </Button>
   );
@@ -137,7 +146,7 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
               </tr>
             )}
             {group.map((r) => (
-              <tr key={r.index} className="hover:bg-panel-2/50">
+              <tr key={r.key} className="hover:bg-panel-2/50">
                 <td className={cn(td, "font-medium")}>{marketName(r)}</td>
                 <td className={td}>
                   <VenueLogo venue={r.venue} />
@@ -200,7 +209,7 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
       </thead>
       <tbody>
         {rows.map((r) => (
-          <tr key={r.index} className="hover:bg-panel-2/50">
+          <tr key={r.key} className="hover:bg-panel-2/50">
             <td className={cn(td, "max-w-64 truncate font-medium")} title={marketName(r)}>
               {marketName(r)}
             </td>
@@ -236,6 +245,21 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
   );
 }
 
+/** Market order that flattens the row: reduce-only opposite side (perps) or sell the held outcome (predictions). */
+function closeOrder(row: Row): OrderRequest {
+  const lot = marketById(`${row.venue}:${row.symbol}`)?.lot;
+  const isPrediction = row.kind === "prediction";
+  return {
+    clientId: crypto.randomUUID(),
+    symbol: row.symbol,
+    side: isPrediction || row.side === "long" ? "sell" : "buy",
+    outcome: isPrediction ? row.side : undefined,
+    kind: { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS },
+    size: { unit: "base", value: decimal(row.size, stepDecimals(lot, 6)) },
+    reduceOnly: !isPrediction,
+  };
+}
+
 function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
   const [pending, setPending] = useState(false);
 
@@ -247,15 +271,15 @@ function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
       return onDone();
     }
     setPending(true);
-    await new Promise((r) => setTimeout(r, CLOSE_LATENCY_MS));
-    const { positions, closePosition } = useAccount.getState();
-    const index = positions.indexOf(row.source);
-    setPending(false);
-    onDone();
-    if (index < 0) return void toast.error("Position already closed", { duration: Infinity });
-    // predictions credit sale proceeds; perps credit margin + realized PnL (store adds margin back)
-    closePosition(index, row.kind === "prediction" ? row.equityUsd : row.uPnl);
-    toast.success(`${reason} · ${formatSignedUsd(row.uPnl)} realized`);
+    try {
+      await source.placeOrder(row.venue, closeOrder(row));
+      toast.success(`${reason} · ${formatSignedUsd(row.uPnl)} realized`);
+    } catch (e) {
+      toast.error(`${reason} failed: ${toErrorDto(e).message}`, { duration: Infinity });
+    } finally {
+      setPending(false);
+      onDone();
+    }
   };
 
   return (

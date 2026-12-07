@@ -18,7 +18,8 @@ import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useBoards } from "@/store/boards";
 import { findMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
-import { PROVIDER, mockProvider, toSymbol } from "./mockProvider";
+import { useSubs } from "@/data/connect";
+import { PROVIDER, deskProvider, toInterval, toSymbol } from "./provider";
 
 type ChartType = "candles" | "line";
 type Config = { market?: MarketRef; timeframe: string; chartType: ChartType; volume: boolean; indicators: string[] };
@@ -82,6 +83,8 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
   const isPrediction = market.kind === "prediction";
   const priceStyle: ChartType = isPrediction ? "line" : config.chartType;
   const symbol = toSymbol(market.id);
+  const interval = toInterval(config.timeframe);
+  useSubs(interval ? [{ type: "candles", venue: market.venue, symbol: market.symbol, interval }] : []);
   const indicatorKey = config.indicators.join(",");
   const predictionRef = useRef(isPrediction);
   const initial = useRef({ symbol, timeframe: config.timeframe, priceStyle, volume: config.volume && !isPrediction });
@@ -130,7 +133,7 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
         price: (v, ctx) => (ctx.mode === "price" && predictionRef.current ? `${formatNumber(v, v % 1 === 0 ? 0 : 1)}%` : ctx.fallback()),
       },
     });
-    void c.data.registerProvider(PROVIDER, mockProvider);
+    void c.data.registerProvider(PROVIDER, deskProvider);
     const onMove = (e: CrosshairEvent) => {
       if (!e.ohlc) return setHover(null);
       const { x, y, width } = pointer.current;

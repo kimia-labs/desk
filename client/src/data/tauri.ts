@@ -1,0 +1,61 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type { StreamEvent } from "@/model";
+import { toErrorDto, type DataSource } from "./source";
+
+// Rust backend (client/src-tauri). Commands are snake_case, args camelCase; failures
+// reject with ErrorDto, normalised here so callers can always read `kind`.
+
+const call = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (e) {
+    throw toErrorDto(e);
+  }
+};
+
+export const tauriSource: DataSource = {
+  kind: "rust",
+
+  markets: (venue) => call("markets", { venue }),
+  tickers: (venue) => call("tickers", { venue }),
+  events: () => call("events"),
+  book: (venue, symbol) => call("book", { venue, symbol }),
+  candles: (venue, symbol, interval, from, to) => call("candles", { venue, symbol, interval, from, to }),
+  // ponytail: no news command in Rust yet; the News widget shows its empty state
+  news: async () => [],
+
+  account: (venue) => call("account", { venue }),
+  desk: () => call("desk"),
+
+  placeOrder: (venue, req) => call("place_order", { venue, req }),
+  cancelOrder: (venue, symbol, venueOrderId) => call("cancel_order", { venue, symbol, venueOrderId }),
+  orderStatus: (venue, clientId) => call("order_status", { venue, clientId }),
+
+  walletStatus: () => call("wallet_status"),
+  walletCreate: () => call("wallet_create"),
+  walletImport: (secret) => call("wallet_import", { secret }),
+  walletWatch: (pubkey) => call("wallet_watch", { pubkey }),
+  walletExport: () => call("wallet_export"),
+  walletDelete: () => call("wallet_delete"),
+
+  securityGet: () => call("security_get"),
+  securitySet: (mode) => call("security_set", { mode }),
+
+  phoenixRegister: () => call("phoenix_register"),
+  pacificaBindAgent: () => call("pacifica_bind_agent"),
+  jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
+
+  openStream(onEvent) {
+    const channel = new Channel<StreamEvent>();
+    let open = true;
+    channel.onmessage = (e) => open && onEvent(e);
+    void call("stream_open", { channel }).catch((e) => console.error("stream_open failed", e));
+    // Rust drops the old channel when a new one opens; closing just stops listening
+    return () => {
+      open = false;
+    };
+  },
+  setSubs(subs) {
+    void call("stream_set", { subs }).catch((e) => console.error("stream_set failed", e));
+  },
+};

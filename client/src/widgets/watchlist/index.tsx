@@ -10,6 +10,7 @@ import { MarketPicker } from "@/board/MarketPicker";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useBoards, useWidgetLink } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
+import { tickerSub, useSubs } from "@/data/connect";
 import type { WidgetModule } from "@/widgets/types";
 
 type Tab = "perps" | "predictions";
@@ -110,6 +111,7 @@ type RowProps = {
 
 function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: RowProps) {
   const market = findMarket(ref_);
+  useSubs(market ? [tickerSub(market)] : []);
   const ticker = useMarket((s) => (market ? s.tickers[market.id] : undefined));
   if (!market) return null;
   const isPrediction = market.kind === "prediction";

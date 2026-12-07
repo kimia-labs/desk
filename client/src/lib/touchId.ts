@@ -1,3 +1,4 @@
+import { source } from "@/data/source";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 
@@ -7,6 +8,8 @@ import { useUi } from "@/store/ui";
  * The TouchIdDialog overlay renders the request and fakes the sensor delay.
  */
 export function authorize(reason: string): Promise<boolean> {
+  // Rust signer runs the real Touch ID prompt itself; a mock one here would ask twice
+  if (source?.kind === "rust") return Promise.resolve(true);
   const { touchId } = useSettings.getState();
   const ui = useUi.getState();
   if (touchId !== "every" && Date.now() < ui.unlockedUntil) return Promise.resolve(true);

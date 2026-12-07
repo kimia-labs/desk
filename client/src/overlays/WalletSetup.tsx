@@ -5,33 +5,33 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { source, toErrorDto } from "@/data/source";
 import { authorize } from "@/lib/touchId";
-import { useAccount } from "@/store/account";
+import type { WalletStatus } from "@/model";
+import { setWallet } from "@/store/account";
 
-const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-
-// ponytail: mock keypair; real keys generated + stored in Keychain by Rust signer.rs
-function mockPubkey() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(44)), (b) => BASE58[b % BASE58.length]).join("");
-}
 
 /** Create / Import / Watch-only. Used by Settings › Wallet and Onboarding step 1. */
 export function WalletSetup({ onDone }: { onDone?: () => void }) {
-  const setWallet = useAccount((s) => s.setWallet);
   const [secret, setSecret] = useState("");
   const [watchKey, setWatchKey] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const finish = (pubkey: string, mode: "keypair" | "watch", message: string) => {
-    setWallet({ pubkey, mode });
-    toast.success(message);
-    onDone?.();
+  /** Keys are generated / stored by the source (Rust: Keychain); the UI only keeps the status. */
+  const finish = async (run: () => Promise<WalletStatus>, message: string) => {
+    try {
+      setWallet(await run());
+      toast.success(message);
+      onDone?.();
+    } catch (e) {
+      setError(toErrorDto(e).message);
+    }
   };
 
   const create = async () => {
     if (!(await authorize("Create a new wallet in Keychain"))) return;
-    finish(mockPubkey(), "keypair", "Wallet created");
+    await finish(() => source.walletCreate(), "Wallet created");
   };
 
   const importKey = async (e: FormEvent) => {
@@ -41,14 +41,15 @@ export function WalletSetup({ onDone }: { onDone?: () => void }) {
     const isBase58 = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(secret.trim());
     if (!isSeed && !isBase58) return setError("Enter a 12 or 24 word seed phrase, or a base58 secret key.");
     if (!(await authorize("Import wallet into Keychain"))) return;
+    const value = secret.trim();
     setSecret("");
-    finish(mockPubkey(), "keypair", "Wallet imported");
+    await finish(() => source.walletImport(value), "Wallet imported");
   };
 
-  const watch = (e: FormEvent) => {
+  const watch = async (e: FormEvent) => {
     e.preventDefault();
     if (!PUBKEY_RE.test(watchKey.trim())) return setError("That isn't a valid Solana public key.");
-    finish(watchKey.trim(), "watch", "Watching wallet");
+    await finish(() => source.walletWatch(watchKey.trim()), "Watching wallet");
   };
 
   return (

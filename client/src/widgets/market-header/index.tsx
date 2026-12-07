@@ -4,7 +4,7 @@ import { formatCents, formatCompactUsd, formatCountdown, formatNumber, formatPct
 import { useNow } from "@/lib/useNow";
 import type { Market, MarketRef, Ticker } from "@/model";
 import { FeedGate, WidgetEmpty, WidgetLoading } from "@/board/WidgetStates";
-import { EVENTS } from "@/mock/catalog";
+import { tickerSub, useSubs } from "@/data/connect";
 import { findMarket, useMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 
@@ -23,6 +23,7 @@ function View({ market: ref }: { config: Config; market: MarketRef }) {
 }
 
 function Header({ market }: { market: Market }) {
+  useSubs([tickerSub(market)]);
   const ticker = useMarket((s) => s.tickers[market.id]);
   if (!ticker) return <WidgetLoading rows={2} />;
   const isPrediction = market.kind === "prediction";
@@ -82,7 +83,7 @@ function FundingStat({ ticker }: { ticker: Ticker }) {
 
 function PredictionStats({ market, ticker }: { market: Market; ticker: Ticker }) {
   const now = useNow();
-  const event = EVENTS.find((e) => e.id === market.eventId);
+  const event = useMarket((s) => s.events.find((e) => e.id === market.eventId));
   return (
     <>
       <Stat label="Volume">

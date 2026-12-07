@@ -1,0 +1,497 @@
+import type {
+  Book,
+  Candle,
+  Desk,
+  ErrorDto,
+  ErrorKind,
+  Level,
+  Market,
+  NewsItem,
+  OrderRequest,
+  OrderResult,
+  Position,
+  SecurityMode,
+  StreamEvent,
+  Ticker,
+  Venue,
+  VenueAccount,
+  WalletStatus,
+} from "@/model";
+import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
+import { PREDICT_FEE, TAKER_FEE, estLiq, findReducible, marginFor } from "@/lib/trading";
+import type { DataSource, DevVenueState, Interval } from "./source";
+
+// In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
+
+const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+const TICK_MS = 1000;
+const FIRST_DATA_MS = 900;
+const NEWS_EVERY_TICKS = 45;
+const BOOK_LEVELS = 50;
+const HISTORY_BARS = 500;
+const INTERVAL_S: Record<Interval, number> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14_400, "1d": 86_400 };
+const FAIL_REASONS = ["Slippage exceeded", "Venue rejected order", "Blockhash expired, try again"];
+const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const fail = (kind: ErrorKind, message: string): never => {
+  throw { kind, message } satisfies ErrorDto;
+};
+const randomBase58 = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => BASE58[b % BASE58.length]).join("");
+
+// ---- persisted mock wallet / security (Rust keeps these in Keychain / its store) ----
+
+const load = <T>(key: string, fallback: T): T => {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "") as T;
+  } catch {
+    return fallback;
+  }
+};
+let wallet = load<WalletStatus>("mock:wallet", { kind: "none" });
+let security = load<SecurityMode>("mock:security", { mode: "every_trade" });
+const setMockWallet = (w: WalletStatus) => {
+  wallet = w;
+  localStorage.setItem("mock:wallet", JSON.stringify(w));
+  return w;
+};
+
+// ---- market state ----
+
+type OpenPosition = Omit<Position, "mark" | "uPnl" | "equityUsd">;
+
+const venueState: Record<Venue, DevVenueState> = { pacifica: "live", phoenix: "live", jupiter_predict: "live" };
+const tickers = new Map<string, Ticker>(MARKETS.map((m) => [m.id, initialTicker(m)]));
+const books = new Map<string, Book>(MARKETS.map((m) => [m.id, buildBook(m, seedPrice(m))]));
+let news: NewsItem[] = NEWS_SEED;
+let positions: OpenPosition[] = POSITION_SEEDS.map((p) => ({ ...p }));
+const collateral: Record<Venue, number> = { ...COLLATERAL };
+const results = new Map<string, OrderResult>();
+/** candles per `${marketId}|${interval}`, time in unix seconds */
+const series = new Map<string, Candle[]>();
+
+const marketOf = (venue: Venue, symbol: string) => MARKETS.find((m) => m.venue === venue && m.symbol === symbol);
+const lastOf = (m: Market) => tickers.get(m.id)?.last ?? seedPrice(m);
+
+function randomWalk(price: number, market: Market) {
+  const vol = market.kind === "prediction" ? 0.006 : 0.0009;
+  const next = price * (1 + (Math.random() - 0.5) * 2 * vol);
+  if (market.kind === "prediction") return Math.min(0.99, Math.max(0.01, next));
+  return Math.round(next / market.tick) * market.tick;
+}
+
+function initialTicker(market: Market): Ticker {
+  const last = seedPrice(market);
+  const isPerp = market.kind === "perp";
+  return {
+    marketId: market.id,
+    last,
+    change24h: (Math.random() - 0.4) * (isPerp ? 0.06 : 0.12),
+    // Pacifica/Phoenix send no 24h high/low (crates/model); OI is perps-only
+    high24h: isPerp ? undefined : last * 1.021,
+    low24h: isPerp ? undefined : last * 0.976,
+    volume24h: isPerp ? last * 1_000_000 * (1 + Math.random()) : 250_000 + Math.random() * 2_000_000,
+    openInterestUsd: isPerp ? last * 400_000 * (1 + Math.random()) : undefined,
+    fundingLong: isPerp ? 0.0000125 : undefined,
+    fundingShort: isPerp ? -0.0000125 : undefined,
+    updatedAt: Date.now(),
+  };
+}
+
+function nextTicker(prev: Ticker, market: Market): Ticker {
+  const last = randomWalk(prev.last, market);
+  const open = prev.last / (1 + prev.change24h);
+  return {
+    ...prev,
+    last,
+    change24h: last / open - 1,
+    high24h: prev.high24h === undefined ? undefined : Math.max(prev.high24h, last),
+    low24h: prev.low24h === undefined ? undefined : Math.min(prev.low24h, last),
+    volume24h: prev.volume24h + Math.random() * prev.volume24h * 0.0005,
+    fundingLong: prev.fundingLong !== undefined ? prev.fundingLong + (Math.random() - 0.5) * 1e-6 : undefined,
+    fundingShort: prev.fundingShort !== undefined ? -(prev.fundingLong ?? 0) : undefined,
+    updatedAt: Date.now(),
+  };
+}
+
+function buildBook(market: Market, mid: number): Book {
+  const isPrediction = market.kind === "prediction";
+  const step = isPrediction ? 0.01 : market.tick * Math.max(1, Math.round((mid * 0.0001) / market.tick));
+  const level = (i: number, isAsk: boolean): Level => {
+    const raw = isAsk ? mid + step * (i + 1) : mid - step * (i + 1);
+    const price = isPrediction ? Math.round(raw * 100) / 100 : Math.round(raw / market.tick) * market.tick;
+    const baseSize = isPrediction ? 400 : 5000 / mid;
+    return { price, size: baseSize * (0.3 + Math.random() * 2) * (1 + i * 0.08), venue: market.venue };
+  };
+  const levels = Array.from({ length: BOOK_LEVELS }, (_, i) => i);
+  return {
+    asks: levels.map((i) => level(i, true)).filter((l) => !isPrediction || l.price < 1),
+    bids: levels.map((i) => level(i, false)).filter((l) => l.price > 0),
+    updatedAt: Date.now(),
+  };
+}
+
+/** Rust merges per symbol across venues: one book, levels tagged by venue, best first. */
+function mergedBook(symbol: string): Book {
+  const parts = MARKETS.filter((m) => m.kind === "perp" && m.symbol === symbol && venueState[m.venue] === "live").map((m) => books.get(m.id)!);
+  return {
+    bids: parts.flatMap((b) => b.bids).sort((a, b) => b.price - a.price),
+    asks: parts.flatMap((b) => b.asks).sort((a, b) => a.price - b.price),
+    updatedAt: Date.now(),
+  };
+}
+
+// ---- candles ----
+
+function stepBack(market: Market, value: number, intervalS: number) {
+  const noise = (Math.random() - 0.5) * 2 * Math.sqrt(intervalS / 60);
+  if (market.kind === "prediction") return Math.min(0.99, Math.max(0.01, value + Math.max(-0.03, Math.min(0.03, noise * 0.0015))));
+  return value * (1 + noise * 0.0008);
+}
+
+function barVolume(market: Market, intervalS: number) {
+  const daily = tickers.get(market.id)?.volume24h ?? 1_000_000;
+  return market.kind === "prediction" ? 0 : daily * (intervalS / 86_400) * (0.4 + Math.random() * 1.2);
+}
+
+/** Random walk backward from the live price so the newest close matches the ticker. */
+function getSeries(market: Market, interval: Interval) {
+  const key = `${market.id}|${interval}`;
+  let bars = series.get(key);
+  if (bars) return bars;
+  const s = INTERVAL_S[interval];
+  bars = [];
+  let close = lastOf(market);
+  let time = Math.floor(Date.now() / 1000 / s) * s;
+  for (let i = 0; i < HISTORY_BARS; i++, time -= s) {
+    const open = stepBack(market, close, s);
+    const wick = Math.abs(open - close) * Math.random() + Math.abs(close) * 0.0004;
+    bars.push({ time, open, close, high: Math.max(open, close) + wick, low: Math.min(open, close) - wick, volume: barVolume(market, s) });
+    close = open;
+  }
+  bars.reverse();
+  series.set(key, bars);
+  return bars;
+}
+
+/** Same bucket → move close/high/low; new bucket → append a bar opening at the last close. */
+function formingBar(market: Market, interval: Interval, bars: Candle[]): Candle {
+  const s = INTERVAL_S[interval];
+  const value = lastOf(market);
+  const bucket = Math.floor(Date.now() / 1000 / s) * s;
+  const last = bars[bars.length - 1];
+  if (last.time === bucket) {
+    last.close = value;
+    last.high = Math.max(last.high, value);
+    last.low = Math.min(last.low, value);
+    last.volume += barVolume(market, s) / 60;
+    return { ...last };
+  }
+  const bar = { time: bucket, open: last.close, high: Math.max(last.close, value), low: Math.min(last.close, value), close: value, volume: 0 };
+  bars.push(bar);
+  return { ...bar };
+}
+
+// ---- account ----
+
+function markOf(p: OpenPosition): number {
+  const m = marketOf(p.venue, p.symbol);
+  const last = m ? lastOf(m) : p.entry;
+  return p.side === "no" ? 1 - last : last;
+}
+
+function valuePosition(p: OpenPosition): Position {
+  const mark = markOf(p);
+  const direction = p.side === "short" ? -1 : 1;
+  const uPnl = (mark - p.entry) * p.size * direction;
+  const equityUsd = p.kind === "prediction" ? mark * p.size : p.margin + uPnl;
+  return { ...p, mark, uPnl, equityUsd };
+}
+
+const STATUS: Record<DevVenueState, VenueAccount["status"]> = { live: "ok", frozen: "stale", error: "disconnected" };
+
+function buildAccount(venue: Venue): VenueAccount {
+  const valued = positions.filter((p) => p.venue === venue).map(valuePosition);
+  const uPnl = valued.reduce((sum, p) => sum + p.uPnl, 0);
+  const marginUsedUsd = valued.reduce((sum, p) => sum + p.margin, 0);
+  const predictionValue = valued.filter((p) => p.kind === "prediction").reduce((sum, p) => sum + p.equityUsd, 0);
+  const collateralUsd = collateral[venue];
+  const equityUsd = venue === "jupiter_predict" ? collateralUsd + predictionValue : collateralUsd + marginUsedUsd + uPnl;
+  return {
+    venue,
+    status: STATUS[venueState[venue]],
+    equityUsd,
+    uPnl,
+    positions: valued,
+    // ponytail: mock limit orders aren't kept; real ones come from the venue feeds
+    openOrders: [],
+    collateralUsd,
+    availableUsd: collateralUsd,
+    marginUsedUsd,
+  };
+}
+
+function buildDesk(): Desk {
+  const venues = VENUES.map(buildAccount);
+  return {
+    totalEquityUsd: venues.reduce((sum, v) => sum + v.equityUsd, 0),
+    uPnl: venues.reduce((sum, v) => sum + v.uPnl, 0),
+    venues,
+  };
+}
+
+const requireSigner = () => {
+  if (wallet.kind === "none") fail("auth", "No wallet connected");
+  if (wallet.kind === "watch_only") fail("signer", "Watch-only wallet can't sign");
+};
+
+// ---- orders ----
+
+function fillPerp(market: Market, req: OrderRequest, result: OrderResult): OrderResult {
+  const buy = req.side === "buy";
+  const book = books.get(market.id);
+  const price = (buy ? book?.asks[0]?.price : book?.bids[0]?.price) ?? lastOf(market);
+  const value = Number(req.size.value);
+  const size = req.size.unit === "base" ? value : value / price;
+  const side = buy ? "long" : "short";
+  if (req.reduceOnly) {
+    const index = findReducible(positions.map(valuePosition), market, side);
+    if (index < 0) fail("rejected", "No position to reduce");
+    const p = positions[index];
+    const closed = Math.min(size, p.size);
+    const direction = p.side === "short" ? -1 : 1;
+    const realized = (price - p.entry) * closed * direction - price * closed * TAKER_FEE;
+    const releasedMargin = (p.margin * closed) / p.size;
+    collateral[market.venue] += releasedMargin + realized;
+    positions = p.size - closed <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - closed, margin: q.margin - releasedMargin } : q));
+    return { ...result, filledSize: closed, avgPrice: price };
+  }
+  const leverage = req.leverage ?? 5;
+  const margin = marginFor(price * size, leverage);
+  const cost = margin + price * size * TAKER_FEE;
+  if (cost > collateral[market.venue]) fail("rejected", "Insufficient margin");
+  collateral[market.venue] -= cost;
+  positions = [...positions, { venue: market.venue, kind: "perp", symbol: market.symbol, side, size, entry: price, margin, liqPx: estLiq(price, side, leverage) }];
+  return { ...result, filledSize: size, avgPrice: price };
+}
+
+function fillPrediction(market: Market, req: OrderRequest, result: OrderResult): OrderResult {
+  const outcome = req.outcome;
+  if (outcome !== "yes" && outcome !== "no") return fail("rejected", "Pick Yes or No");
+  const price = outcome === "yes" ? lastOf(market) : 1 - lastOf(market);
+  const value = Number(req.size.value);
+  if (req.side === "sell") {
+    const index = positions.findIndex((p) => p.venue === market.venue && p.symbol === market.symbol && p.side === outcome);
+    if (index < 0) fail("rejected", "No shares to sell");
+    const p = positions[index];
+    const shares = Math.min(req.size.unit === "base" ? value : value / price, p.size);
+    collateral[market.venue] += shares * price * (1 - PREDICT_FEE);
+    positions = p.size - shares <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - shares } : q));
+    return { ...result, filledSize: shares, avgPrice: price };
+  }
+  const usd = req.size.unit === "usd" ? value : value * price;
+  const cost = usd * (1 + PREDICT_FEE);
+  if (cost > collateral[market.venue]) fail("rejected", "Insufficient balance");
+  collateral[market.venue] -= cost;
+  const shares = usd / price;
+  positions = [...positions, { venue: market.venue, kind: "prediction", symbol: market.symbol, side: outcome, size: shares, entry: price, margin: 0 }];
+  return { ...result, filledSize: shares, avgPrice: price };
+}
+
+// ---- stream ----
+
+let emit: ((e: StreamEvent) => void) | null = null;
+let timer: ReturnType<typeof setInterval> | undefined;
+let ticks = 0;
+
+function tick() {
+  ticks++;
+  for (const market of MARKETS) {
+    if (venueState[market.venue] !== "live") continue;
+    const ticker = nextTicker(tickers.get(market.id)!, market);
+    const book = buildBook(market, ticker.last);
+    tickers.set(market.id, ticker);
+    books.set(market.id, book);
+    emit?.({ type: "ticker", data: ticker });
+    emit?.({ type: "book", data: { marketId: market.id, book } });
+  }
+  for (const symbol of new Set(MARKETS.filter((m) => m.kind === "perp").map((m) => m.symbol))) {
+    emit?.({ type: "book", data: { marketId: `merged:${symbol}`, book: mergedBook(symbol) } });
+  }
+  for (const [key, bars] of series) {
+    const [marketId, interval] = key.split("|") as [string, Interval];
+    const market = MARKETS.find((m) => m.id === marketId)!;
+    if (venueState[market.venue] !== "live") continue;
+    emit?.({ type: "candle", data: { marketId, interval, candle: formingBar(market, interval, bars) } });
+  }
+  if (ticks % NEWS_EVERY_TICKS === 0) {
+    const pick = BREAKING_HEADLINES[Math.floor(Math.random() * BREAKING_HEADLINES.length)];
+    news = [{ ...pick, id: `live-${Date.now()}`, publishedAt: Date.now() }, ...news];
+  }
+  if (wallet.kind !== "none") emit?.({ type: "desk", data: buildDesk() });
+}
+
+function setVenue(venue: Venue, state: DevVenueState) {
+  const was = venueState[venue];
+  if (state === "error") {
+    venueState[venue] = "error";
+    emit?.({ type: "status", data: { venue, status: "disconnected" } });
+    return;
+  }
+  if (state === "frozen") {
+    venueState[venue] = "frozen";
+    return;
+  }
+  // reconnect: an erroring venue takes a moment to come back
+  setTimeout(
+    () => {
+      venueState[venue] = "live";
+      emit?.({ type: "status", data: { venue, status: "ok" } });
+    },
+    was === "error" ? FIRST_DATA_MS : 0,
+  );
+}
+
+const live = async (venue: Venue) => {
+  await sleep(FIRST_DATA_MS);
+  if (venueState[venue] === "error") fail("network", "Venue unreachable");
+};
+
+export const mockSource: DataSource = {
+  kind: "mock",
+
+  async markets(venue) {
+    await live(venue);
+    return MARKETS.filter((m) => m.venue === venue);
+  },
+  async tickers(venue) {
+    await live(venue);
+    return MARKETS.filter((m) => m.venue === venue).map((m) => tickers.get(m.id)!);
+  },
+  async events() {
+    return EVENTS;
+  },
+  async book(venue, symbol) {
+    const m = marketOf(venue, symbol) ?? fail("rejected", "Unknown market");
+    return books.get(m.id)!;
+  },
+  async candles(venue, symbol, interval, from, to) {
+    const m = marketOf(venue, symbol) ?? fail("rejected", "Unknown market");
+    return getSeries(m, interval)
+      .filter((b) => b.time >= from && b.time <= to)
+      .map((b) => ({ ...b }));
+  },
+  async news() {
+    return news;
+  },
+
+  async account(venue) {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    return buildAccount(venue);
+  },
+  async desk() {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    return buildDesk();
+  },
+
+  async placeOrder(venue, req) {
+    await sleep(600 + Math.random() * 600);
+    requireSigner();
+    if (venueState[venue] === "error") fail("network", "Venue unreachable");
+    const market = marketOf(venue, req.symbol) ?? fail("rejected", "Unknown market");
+    if (Math.random() < 0.1) fail("rejected", FAIL_REASONS[Math.floor(Math.random() * FAIL_REASONS.length)]);
+    const base: OrderResult = {
+      clientId: req.clientId,
+      venueOrderId: randomBase58(10),
+      status: "filled",
+      filledSize: 0,
+      avgPrice: null,
+      txSignature: venue === "pacifica" ? null : randomBase58(88),
+      message: null,
+    };
+    let result: OrderResult;
+    if (req.kind.type === "limit") result = { ...base, status: "open" };
+    // ponytail: mock fills at top of book; slippageBps isn't simulated
+    else result = market.kind === "prediction" ? fillPrediction(market, req, base) : fillPerp(market, req, base);
+    results.set(req.clientId, result);
+    return result;
+  },
+  async cancelOrder() {
+    fail("rejected", "Order not found");
+  },
+  async orderStatus(_venue, clientId) {
+    return results.get(clientId) ?? null;
+  },
+
+  async walletStatus() {
+    return wallet;
+  },
+  async walletCreate() {
+    return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
+  },
+  async walletImport(secret) {
+    const s = secret.trim();
+    const words = s.split(/\s+/);
+    if (words.length !== 12 && words.length !== 24 && !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(s)) {
+      fail("rejected", "Enter a 12 or 24 word seed phrase, or a base58 secret key.");
+    }
+    return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
+  },
+  async walletWatch(pubkey) {
+    if (!PUBKEY_RE.test(pubkey.trim())) fail("rejected", "That isn't a valid Solana public key.");
+    return setMockWallet({ kind: "watch_only", pubkey: pubkey.trim() });
+  },
+  async walletExport() {
+    requireSigner();
+    return randomBase58(88);
+  },
+  async walletDelete() {
+    return setMockWallet({ kind: "none" });
+  },
+
+  async securityGet() {
+    return security;
+  },
+  async securitySet(mode) {
+    security = mode;
+    localStorage.setItem("mock:security", JSON.stringify(mode));
+  },
+
+  async phoenixRegister() {
+    requireSigner();
+    await sleep(800);
+  },
+  async pacificaBindAgent() {
+    requireSigner();
+    await sleep(800);
+    setMockWallet({ ...wallet, pacificaAgent: randomBase58(44) });
+  },
+  async jupiterClaim(positionPubkey) {
+    requireSigner();
+    await sleep(800);
+    // ponytail: mock keys positions by market symbol; Rust uses the on-chain position pubkey
+    const index = positions.findIndex((p) => p.venue === "jupiter_predict" && p.symbol === positionPubkey && p.claimable);
+    if (index < 0) fail("rejected", "Nothing to claim");
+    collateral.jupiter_predict += positions[index].size;
+    positions = positions.filter((_, i) => i !== index);
+  },
+
+  openStream(onEvent) {
+    // like Rust: a new stream replaces the old one
+    clearInterval(timer);
+    emit = onEvent;
+    if (wallet.kind !== "none") onEvent({ type: "desk", data: buildDesk() });
+    const own = setInterval(tick, TICK_MS);
+    timer = own;
+    // closing an already-replaced stream must not stop its successor
+    return () => {
+      clearInterval(own);
+      if (emit === onEvent) emit = null;
+    };
+  },
+  // ponytail: mock streams every market regardless of subs (cheap at this size)
+  setSubs() {},
+
+  dev: { setVenue },
+};

@@ -14,19 +14,22 @@ import { WidgetEmpty } from "@/board/WidgetStates";
 import { formatCents, formatNumber, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Market, type MarketRef, type Side } from "@/model";
+import { VENUE_LABEL, type Market, type MarketRef, type OrderRequest, type Side } from "@/model";
 import {
+  DEFAULT_SLIPPAGE_BPS,
   LEVERAGES,
   PREDICT_FEE,
   PREDICT_MIN_USD,
   TAKER_FEE,
+  decimal,
   estLiq,
   findReducible,
   marginFor,
-  submitOrder,
-  type OrderRequest,
-} from "@/mock/orders";
-import { useAccount } from "@/store/account";
+  stepDecimals,
+} from "@/lib/trading";
+import { source, toErrorDto } from "@/data/source";
+import { tickerSub, useSubs } from "@/data/connect";
+import { useAccount, usePositions } from "@/store/account";
 import { useBoards, useWidgetLink, type LinkColor } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
 import { useSettings } from "@/store/settings";
@@ -55,8 +58,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const isPrediction = market.kind === "prediction";
   const link = useWidgetLink(id);
   const wallet = useAccount((s) => s.wallet);
-  const available = useAccount((s) => s.collateral[market.venue]);
-  const positions = useAccount((s) => s.positions);
+  const available = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd ?? 0);
+  const positions = usePositions();
+  useSubs([tickerSub(market), { type: "book", venue: market.venue, symbol: market.symbol, depth: 1 }]);
   const feed = useMarket((s) => s.feeds[market.venue]);
   const ticker = useMarket((s) => s.tickers[market.id]);
   const book = useMarket((s) => s.books[market.id]);
@@ -133,8 +137,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const reason = blockReason();
 
   function blockReason(): string | null {
-    if (!wallet) return "Connect a wallet to trade";
-    if (wallet.mode === "watch") return "Watch-only wallet can't sign";
+    if (wallet.kind === "none") return "Connect a wallet to trade";
+    if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
     if (isPrediction && geoBlocked) return "Jupiter Predict blocks buys from US/KR/AU";
     if (isLimit && limitPrice <= 0) return "Enter a limit price";
@@ -159,22 +163,46 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       return;
     }
     setPending(true);
-    const order: OrderRequest = {
-      market,
-      side: quote.side,
-      type: isLimit ? "limit" : "market",
-      price: quote.price,
-      size: quote.size,
+    try {
+      const result = await source.placeOrder(market.venue, buildOrder());
+      const price = result.avgPrice ?? quote.price;
+      const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
+      if (result.status === "rejected") toast.error(`Order rejected: ${result.message ?? "venue rejected"}`, { duration: Infinity });
+      else if (result.status === "open" || result.status === "pending") toast.info(`Resting ${describe} @ ${at}`);
+      else toast.success(`Filled ${describe} @ ${at}`);
+    } catch (e) {
+      toast.error(`Order failed: ${toErrorDto(e).message}`, { duration: Infinity });
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+
+  /** Wire order (crates/model OrderRequest): decimal strings, one clientId per submit. */
+  function buildOrder(): OrderRequest {
+    const kind: OrderRequest["kind"] = isLimit
+      ? { type: "limit", price: decimal(limitPrice, market.decimals), tif: "gtc" }
+      : { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS };
+    if (isPrediction) {
+      return {
+        clientId: crypto.randomUUID(),
+        symbol: market.symbol,
+        side: "buy",
+        outcome: quote.side,
+        kind,
+        size: { unit: "usd", value: decimal(Number(amountInput) || 0, 2) },
+        reduceOnly: false,
+      };
+    }
+    return {
+      clientId: crypto.randomUUID(),
+      symbol: market.symbol,
+      side: quote.side === "long" ? "buy" : "sell",
+      kind,
+      size: { unit: "base", value: decimal(quote.size, stepDecimals(market.lot, 6)) },
+      reduceOnly,
       leverage,
-      reduceOnly: !isPrediction && reduceOnly,
     };
-    const result = await submitOrder(order);
-    busy.current = false;
-    setPending(false);
-    const at = isPrediction ? formatCents(order.price) : formatNumber(order.price, market.decimals);
-    if (result.status === "failed") toast.error(`Order failed: ${result.reason}`, { duration: Infinity });
-    else if (result.status === "resting") toast.info(`Resting ${describe} @ ${at}`);
-    else toast.success(`Filled ${describe} @ ${at}`);
   }
 
   function submit() {
@@ -215,7 +243,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   };
   const addAmount = (usd: number) => setAmountInput(trim((Number(amountInput) || 0) + usd, 2));
   const maxAmount = () => setAmountInput(trim(Math.max(0, available / (1 + PREDICT_FEE)), 2));
-  const canTrade = wallet?.mode === "keypair";
+  const canTrade = wallet.kind === "key";
 
   return (
     <div
@@ -347,7 +375,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       </dl>
 
       <div className="mt-auto">
-        {!wallet ? (
+        {wallet.kind === "none" ? (
           <Button
             variant="secondary"
             className="h-11 w-full rounded-control text-[13px] font-semibold"

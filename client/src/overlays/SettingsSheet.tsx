@@ -11,15 +11,28 @@ import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Venue } from "@/model";
-import { reconnectVenue } from "@/mock/feed";
-import { useAccount, useDesk } from "@/store/account";
-import { useMarket } from "@/store/market";
+import { VENUE_LABEL } from "@/model";
+import { source, toErrorDto, type DevVenueState } from "@/data/source";
+import { setWallet, useAccount, useDesk } from "@/store/account";
+import { VENUES, useMarket } from "@/store/market";
 import { useSettings, type TouchIdFrequency } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { WalletSetup } from "@/overlays/WalletSetup";
 
-const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+/** Runs a source command, toasting its ErrorDto on failure. */
+async function attempt<T>(run: () => Promise<T>): Promise<T | undefined> {
+  try {
+    return await run();
+  } catch (e) {
+    toast.error(toErrorDto(e).message);
+  }
+}
+
+const removeWallet = async () => {
+  const status = await attempt(() => source.walletDelete());
+  if (status) setWallet(status);
+  return !!status;
+};
 
 export function SettingsSheet() {
   const open = useUi((s) => s.settingsOpen);
@@ -63,30 +76,34 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
 
 function WalletTab() {
   const wallet = useAccount((s) => s.wallet);
-  const setWallet = useAccount((s) => s.setWallet);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  if (!wallet) return <WalletSetup />;
+  if (wallet.kind === "none") return <WalletSetup />;
+  const pubkey = wallet.pubkey ?? "";
 
   const copy = async () => {
-    await navigator.clipboard.writeText(wallet.pubkey);
+    await navigator.clipboard.writeText(pubkey);
     toast.success("Public key copied");
   };
+  // ponytail: copies to clipboard; step B gives export its own reveal sheet
   const exportKey = async () => {
-    if (await authorize("Export secret key")) toast.info("Secret key export is mocked in this build");
+    if (!(await authorize("Export secret key"))) return;
+    const secret = await attempt(() => source.walletExport());
+    if (!secret) return;
+    await navigator.clipboard.writeText(secret);
+    toast.success("Secret key copied. Clear your clipboard after saving it.");
   };
-  const remove = () => {
-    setWallet(null);
-    toast.info("Wallet removed");
+  const remove = async () => {
+    if (await removeWallet()) toast.info("Wallet removed");
   };
 
   return (
     <div className="flex flex-col gap-1">
-      <Row label={wallet.mode === "watch" ? "Watch-only wallet" : "Local keypair"} hint="Stored in macOS Keychain">
+      <Row label={wallet.kind === "watch_only" ? "Watch-only wallet" : "Local keypair"} hint="Stored in macOS Keychain">
         <Button variant="secondary" size="sm" onClick={copy} aria-label="Copy public key">
-          <span className="font-mono">{shortKey(wallet.pubkey)}</span> <IconCopy aria-hidden />
+          <span className="font-mono">{shortKey(pubkey)}</span> <IconCopy aria-hidden />
         </Button>
       </Row>
-      {wallet.mode === "keypair" && (
+      {wallet.kind === "key" && (
         <Row label="Export secret key" hint="Requires Touch ID">
           <Button variant="secondary" size="sm" onClick={exportKey}>Export</Button>
         </Row>
@@ -131,8 +148,9 @@ function SecurityTab() {
 function VenuesTab() {
   const desk = useDesk();
   const geoBlocked = useSettings((s) => s.geoBlocked);
-  const approve = async (what: string) => {
-    if (await authorize(what)) toast.success(`${what}: done (mock)`);
+  const approve = async (what: string, run: () => Promise<void>) => {
+    if (!(await authorize(what))) return;
+    if ((await attempt(async () => (await run(), true))) === true) toast.success(`${what}: done`);
   };
   return (
     <div className="flex flex-col gap-1">
@@ -145,10 +163,10 @@ function VenuesTab() {
         </Row>
       ))}
       <Row label="Pacifica agent key" hint="Lets Desk sign Pacifica orders">
-        <Button variant="secondary" size="sm" onClick={() => approve("Approve Pacifica agent key")}>Approve</Button>
+        <Button variant="secondary" size="sm" onClick={() => approve("Approve Pacifica agent key", () => source.pacificaBindAgent())}>Approve</Button>
       </Row>
       <Row label="Phoenix" hint="Sign in with your wallet">
-        <Button variant="secondary" size="sm" onClick={() => approve("Sign in to Phoenix")}>Log in</Button>
+        <Button variant="secondary" size="sm" onClick={() => approve("Activate Phoenix", () => source.phoenixRegister())}>Activate</Button>
       </Row>
       <Row label="Jupiter Predict region" hint="Buys are blocked from the US, South Korea and Australia">
         <Switch
@@ -172,24 +190,46 @@ function AppearanceTab() {
 
 function DeveloperTab() {
   const feeds = useMarket((s) => s.feeds);
-  const setFeed = useMarket((s) => s.setFeed);
   const wallet = useAccount((s) => s.wallet);
+  const dataSource = useSettings((s) => s.dataSource);
+  const dev = source?.dev;
+  const [forced, setForced] = useState<Partial<Record<(typeof VENUES)[number], DevVenueState>>>({});
+  const force = (venue: (typeof VENUES)[number], state: DevVenueState) => {
+    dev?.setVenue(venue, state);
+    setForced((f) => ({ ...f, [venue]: state }));
+  };
+  const switchSource = (v: string) => {
+    useSettings.getState().set({ dataSource: v as "mock" | "rust" });
+    // stores hold the old source's data; a fresh start is the honest switch
+    setTimeout(() => location.reload(), 300);
+  };
   return (
     <div className="flex flex-col gap-1">
-      <p className="pb-2 text-[11px] text-muted-foreground">Simulate feed states to check every widget state.</p>
-      {VENUES.map((venue) => (
-        <Row key={venue} label={VENUE_LABEL[venue]} hint={feeds[venue].frozen ? "Frozen (goes stale after 10s)" : feeds[venue].status}>
-          <div className="flex gap-1">
-            <Button variant="secondary" size="xs" onClick={() => setFeed(venue, { frozen: !feeds[venue].frozen })}>
-              {feeds[venue].frozen ? "Unfreeze" : "Freeze"}
-            </Button>
-            <Button variant="secondary" size="xs" onClick={() => setFeed(venue, { status: "error" })}>Break</Button>
-            <Button variant="secondary" size="xs" onClick={() => reconnectVenue(venue)}>Reconnect</Button>
-          </div>
-        </Row>
-      ))}
-      <Row label="Wallet" hint={wallet ? "Connected" : "None (account widgets ask to connect)"}>
-        <Button variant="secondary" size="xs" disabled={!wallet} onClick={() => useAccount.getState().setWallet(null)}>
+      <Row label="Data source" hint="Mock runs in the browser; Rust needs the desktop app">
+        <Select value={dataSource} onValueChange={switchSource}>
+          <SelectTrigger className="w-28" aria-label="Data source"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="mock">Mock</SelectItem>
+            <SelectItem value="rust">Rust</SelectItem>
+          </SelectContent>
+        </Select>
+      </Row>
+      {dev && (
+        <>
+          <p className="py-2 text-[11px] text-muted-foreground">Simulate feed states to check every widget state.</p>
+          {VENUES.map((venue) => (
+            <Row key={venue} label={VENUE_LABEL[venue]} hint={forced[venue] === "frozen" ? "Frozen (goes stale after 10s)" : feeds[venue].status}>
+              <div className="flex gap-1">
+                <Button variant="secondary" size="xs" onClick={() => force(venue, "frozen")}>Freeze</Button>
+                <Button variant="secondary" size="xs" onClick={() => force(venue, "error")}>Break</Button>
+                <Button variant="secondary" size="xs" onClick={() => force(venue, "live")}>Reconnect</Button>
+              </div>
+            </Row>
+          ))}
+        </>
+      )}
+      <Row label="Wallet" hint={wallet.kind !== "none" ? "Connected" : "None (account widgets ask to connect)"}>
+        <Button variant="secondary" size="xs" disabled={wallet.kind === "none"} onClick={() => void removeWallet()}>
           Disconnect
         </Button>
       </Row>

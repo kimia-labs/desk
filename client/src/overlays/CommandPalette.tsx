@@ -9,9 +9,9 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { VenueLogo } from "@/components/market";
-import { VENUE_LABEL } from "@/model";
-import { MARKETS } from "@/mock/catalog";
+import { VENUE_LABEL, type Venue } from "@/model";
 import { useBoards } from "@/store/boards";
+import { useMarket } from "@/store/market";
 import { useUi } from "@/store/ui";
 import { CATALOG, REGISTRY } from "@/widgets/registry";
 import { addWidgetToBoard } from "@/overlays/WidgetPalette";
@@ -20,13 +20,14 @@ import { addWidgetToBoard } from "@/overlays/WidgetPalette";
 export function CommandPalette() {
   const open = useUi((s) => s.commandOpen);
   const boards = useBoards((s) => s.boards);
+  const markets = useMarket((s) => s.markets);
   const close = () => useUi.getState().set({ commandOpen: false });
   const run = (fn: () => void) => () => {
     fn();
     close();
   };
 
-  const jumpTo = (symbol: string, venue: (typeof MARKETS)[number]["venue"]) => {
+  const jumpTo = (symbol: string, venue: Venue) => {
     const { boards, activeBoardId, focusedWidgetId, setLinkMarket } = useBoards.getState();
     const focused = boards.find((b) => b.id === activeBoardId)?.widgets.find((w) => w.id === focusedWidgetId);
     setLinkMarket(focused && focused.link !== "none" ? focused.link : "red", { symbol, venue });
@@ -39,7 +40,7 @@ export function CommandPalette() {
       <CommandList>
         <CommandEmpty>Nothing matches.</CommandEmpty>
         <CommandGroup heading="Markets">
-          {MARKETS.map((m) => (
+          {markets.map((m) => (
             <CommandItem key={m.id} value={`market ${m.name} ${m.symbol} ${VENUE_LABEL[m.venue]}`} onSelect={run(() => jumpTo(m.symbol, m.venue))}>
               <VenueLogo venue={m.venue} />
               <span className="truncate">{m.name}</span>

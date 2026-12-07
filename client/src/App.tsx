@@ -5,8 +5,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Board } from "@/board/Board";
 import { createDefaultBoard } from "@/board/defaultBoard";
-import { startMockFeed } from "@/mock/feed";
+import { startData } from "@/data/connect";
 import { useBoards } from "@/store/boards";
+import { useSettings } from "@/store/settings";
 import { DeskSidebar } from "@/shell/Sidebar";
 import { TopNav } from "@/shell/TopNav";
 import { TabStrip } from "@/shell/TabStrip";
@@ -29,7 +30,25 @@ export default function App() {
   const requestCloseBoard = useCallback((id: string) => setClosingBoardId(id), []);
   useShortcuts(requestCloseBoard);
 
-  useEffect(() => startMockFeed(), []);
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let alive = true;
+    let started = false;
+    // once per run: hasHydrated() and onFinishHydration can both fire
+    const start = () => {
+      if (started) return;
+      started = true;
+      void startData(useSettings.getState().dataSource).then((s) => (alive ? (stop = s) : s()));
+    };
+    // dataSource is persisted (async in Tauri): read it only after hydration
+    if (useSettings.persist.hasHydrated()) start();
+    const off = useSettings.persist.onFinishHydration(start);
+    return () => {
+      alive = false;
+      off();
+      stop?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (useBoards.persist.hasHydrated()) seedDefaultBoard();
