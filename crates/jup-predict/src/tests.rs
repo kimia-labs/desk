@@ -30,12 +30,33 @@ struct Sc {
     usdc: u64,
     /// USDC the simulated tx takes from the wallet.
     take_usdc: u64,
+    /// Token-2022 balance of some other mint, and what the simulated tx takes from it.
+    take_other: u64,
     height: u64,
+    /// Post-simulation tampering.
+    wallet_owner_after: &'static str,
+    token_owner_after: Option<&'static str>,
+    delegate_after: Option<&'static str>,
+    close_authority_after: Option<&'static str>,
 }
+
+const OTHER_MINT: &str = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
+const ATTACKER: &str = "AttackerAttackerAttackerAttackerAttacker111";
 
 impl Sc {
     fn new(user: Pubkey) -> Self {
-        Self { user: user.0, lamports: 1_000_000_000, usdc: 100_000_000, take_usdc: 10_000_000, height: 100 }
+        Self {
+            user: user.0,
+            lamports: 1_000_000_000,
+            usdc: 100_000_000,
+            take_usdc: 10_000_000,
+            take_other: 0,
+            height: 100,
+            wallet_owner_after: crate::tx::SYSTEM_PROGRAM,
+            token_owner_after: None,
+            delegate_after: None,
+            close_authority_after: None,
+        }
     }
 }
 
@@ -51,18 +72,40 @@ fn built(user: [u8; 32], with_context: bool) -> Value {
     v
 }
 
+fn token(mint: &str, owner: &str, amount: u64, delegate: Option<&str>, close: Option<&str>) -> Value {
+    let mut info = json!({"mint": mint, "owner": owner, "state": "initialized",
+        "tokenAmount": {"amount": amount.to_string(), "decimals": 6}});
+    if let Some(d) = delegate {
+        info["delegate"] = json!(d);
+        info["delegatedAmount"] = json!({"amount": amount.to_string(), "decimals": 6});
+    }
+    if let Some(c) = close {
+        info["closeAuthority"] = json!(c);
+    }
+    json!({"lamports": 2_039_280, "owner": crate::tx::TOKEN_PROGRAM, "data": {"parsed": {"info": info, "type": "account"}}})
+}
+
 fn rpc(sc: &Sc, b: &Value) -> Value {
-    let token = |amount: u64| json!({"lamports": 2_039_280, "data": {"parsed": {"info": {"tokenAmount": {"amount": amount.to_string()}}}}});
+    let user = Pubkey(sc.user).to_string();
     match b["method"].as_str().unwrap() {
         "getBalance" => json!({"value": sc.lamports}),
-        "getTokenAccountsByOwner" if b["params"][1]["mint"] == USDC_MINT => {
-            json!({"value": [{"pubkey": "UsdcAta", "account": token(sc.usdc)}]})
+        "getTokenAccountsByOwner" if b["params"][1]["programId"] == crate::tx::TOKEN_PROGRAM => {
+            json!({"value": [{"pubkey": "UsdcAta", "account": token(USDC_MINT, &user, sc.usdc, None, None)}]})
         }
-        "getTokenAccountsByOwner" => json!({"value": []}),
+        "getTokenAccountsByOwner" => {
+            json!({"value": [{"pubkey": "OtherAta", "account": token(OTHER_MINT, &user, 1_000_000, None, None)}]})
+        }
         "simulateTransaction" => {
             let addrs = b["params"][1]["accounts"]["addresses"].as_array().unwrap();
-            let accts: Vec<Value> = (0..addrs.len())
-                .map(|i| if i == 0 { json!({"lamports": sc.lamports - 5_000_000, "data": ["", "base64"]}) } else { token(sc.usdc - sc.take_usdc) })
+            let towner = sc.token_owner_after.unwrap_or(&user);
+            let (d, c) = (sc.delegate_after, sc.close_authority_after);
+            let accts: Vec<Value> = addrs
+                .iter()
+                .map(|a| match a.as_str().unwrap() {
+                    "UsdcAta" => token(USDC_MINT, towner, sc.usdc - sc.take_usdc, d, c),
+                    "OtherAta" => token(OTHER_MINT, &user, 1_000_000 - sc.take_other, None, None),
+                    _ => json!({"lamports": sc.lamports - 5_000_000, "owner": sc.wallet_owner_after, "data": ["", "base64"]}),
+                })
                 .collect();
             json!({"value": {"err": null, "logs": [], "accounts": accts}})
         }
@@ -157,6 +200,29 @@ async fn guard_blocks_tx_taking_more_than_deposit() {
     let e = venue(&f).place_order(&buy("10"), &signer).await.unwrap_err();
     assert!(matches!(&e, Error::Rejected { code, .. } if code == "tx_guard"), "{e:?}");
     assert!(f.calls("/execute").is_empty());
+}
+
+#[tokio::test]
+async fn guard_blocks_authority_and_other_mint_drains() {
+    let signer = FakeSigner::new(1);
+    let cases: Vec<(&str, Box<dyn Fn(&mut Sc)>)> = vec![
+        ("other mint drained", Box::new(|s| s.take_other = 1)),
+        ("wallet reassigned", Box::new(|s| s.wallet_owner_after = "AssignedProgram1111111111111111111111111111")),
+        ("token owner changed", Box::new(|s| s.token_owner_after = Some(ATTACKER))),
+        ("delegate approved", Box::new(|s| s.delegate_after = Some(ATTACKER))),
+        ("close authority set", Box::new(|s| s.close_authority_after = Some(ATTACKER))),
+    ];
+    for (name, tamper) in cases {
+        let mut sc = Sc::new(signer.pubkey());
+        tamper(&mut sc);
+        let f = serve(handler(sc)).await;
+        let e = venue(&f).place_order(&buy("10"), &signer).await.unwrap_err();
+        assert!(matches!(&e, Error::Rejected { code, .. } if code == "tx_guard"), "{name}: {e:?}");
+        assert!(f.calls("/execute").is_empty(), "{name}");
+        // both token programs were enumerated
+        let progs: Vec<Value> = f.calls("/rpc").iter().filter(|b| b["method"] == "getTokenAccountsByOwner").map(|b| b["params"][1]["programId"].clone()).collect();
+        assert_eq!(progs, vec![json!(crate::tx::TOKEN_PROGRAM), json!(crate::tx::TOKEN_2022_PROGRAM)], "{name}");
+    }
 }
 
 #[tokio::test]

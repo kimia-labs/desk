@@ -32,7 +32,7 @@ use tokio::time::Instant;
 pub use api::{PendingOrder, PredictPosition, gamma_id};
 use api::{Built, ParsedEvent, s};
 use http::{Http, Prio, now_ms};
-use rpc::Rpc;
+use rpc::{Rpc, TokenState};
 use tx::Tx;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.jup.ag/prediction/v1";
@@ -105,6 +105,49 @@ pub struct JupPredict {
 
 fn rejected(code: &str, message: impl Into<String>) -> Error {
     Error::Rejected { code: code.into(), message: message.into() }
+}
+
+/// See `JupPredict::guard`. `post[0]` = wallet, `post[1..]` pair with `pre`.
+fn check_post_state(owner: &str, pre_lamports: u64, pre: &[TokenState], post: &[Value], max_stable_out: u64) -> Result<()> {
+    let fail = |m: String| Err(rejected("tx_guard", m));
+    let wallet = &post[0];
+    let data_empty = match &wallet["data"] {
+        Value::Null => true,
+        Value::Array(a) => a.first().and_then(Value::as_str).is_some_and(str::is_empty),
+        _ => false,
+    };
+    if wallet["owner"].as_str() != Some(tx::SYSTEM_PROGRAM) || !data_empty {
+        return fail(format!("tx would reassign the wallet (owner {})", wallet["owner"]));
+    }
+    let sol_out = pre_lamports.saturating_sub(rpc::lamports_of(wallet));
+    if sol_out > MAX_LAMPORTS_OUT {
+        return fail(format!("tx would take {} SOL", sol_out as f64 / 1e9));
+    }
+    let mut out_by_mint: HashMap<&str, i128> = HashMap::new();
+    for (before, after) in pre.iter().zip(&post[1..]) {
+        let after = TokenState::parse(after); // None = closed
+        if let Some(a) = &after
+            && (a.owner != owner
+                || a.delegate != before.delegate
+                || a.delegated_amount > before.delegated_amount
+                || a.close_authority != before.close_authority)
+        {
+            return fail(format!("tx would change authority of a {} token account", before.mint));
+        }
+        *out_by_mint.entry(&before.mint).or_default() += before.amount as i128 - after.map_or(0, |a| a.amount) as i128;
+    }
+    let mut stable_out = 0i128;
+    for (mint, out) in out_by_mint {
+        if mint == USDC_MINT || mint == JUPUSD_MINT {
+            stable_out += out;
+        } else if out > 0 {
+            return fail(format!("tx would take {out} raw units of mint {mint}"));
+        }
+    }
+    if stable_out > max_stable_out as i128 {
+        return fail(format!("tx would take {} USD; allowed {} USD", stable_out as f64 / 1e6, max_stable_out as f64 / 1e6));
+    }
+    Ok(())
 }
 
 impl JupPredict {
@@ -288,8 +331,13 @@ impl JupPredict {
         }
     }
 
-    /// Pre-sign safety net (research checklist 5 + 7): enough SOL, simulation succeeds, and the
-    /// tx moves at most `max_stable_out` USDC+JupUSD and `MAX_LAMPORTS_OUT` SOL out of the wallet.
+    /// Pre-sign safety net (research checklist 5 + 7). Simulates the tx against EVERY token
+    /// account the wallet holds (Token + Token-2022) and rejects unless, afterwards:
+    /// - the wallet is still a plain System-owned account with no data (no Assign);
+    /// - every token account is still owned by the user with the same delegate, no larger
+    ///   delegated amount and the same close authority (no Approve / SetAuthority, even via CPI);
+    /// - USDC+JupUSD fell by at most `max_stable_out`, every other mint did not fall at all;
+    /// - at most `MAX_LAMPORTS_OUT` SOL left the wallet.
     async fn guard(&self, tx: &Tx, owner: &Pubkey, g: &Guard) -> Result<()> {
         let owner_s = owner.to_string();
         let lamports = self.rpc.lamports(&owner_s).await?;
@@ -297,26 +345,15 @@ impl JupPredict {
             return Err(rejected("insufficient_sol", format!("need at least {} SOL for fees and rent", g.min_lamports as f64 / 1e9)));
         }
         let mut addrs = vec![owner_s.clone()];
-        let mut pre_stable = 0u64;
-        for mint in [USDC_MINT, JUPUSD_MINT] {
-            for (a, amt) in self.rpc.token_accounts(&owner_s, mint).await? {
+        let mut pre = vec![];
+        for program in [tx::TOKEN_PROGRAM, tx::TOKEN_2022_PROGRAM] {
+            for (a, st) in self.rpc.token_accounts(&owner_s, program).await? {
                 addrs.push(a);
-                pre_stable += amt;
+                pre.push(st);
             }
         }
         let post = self.rpc.simulate(&tx.to_b64(), &addrs).await?;
-        if post.len() != addrs.len() {
-            return Err(Error::Decode("simulate: account count mismatch".into()));
-        }
-        let sol_out = lamports.saturating_sub(post[0].0);
-        let stable_out = pre_stable.saturating_sub(post[1..].iter().map(|p| p.1).sum());
-        if sol_out > MAX_LAMPORTS_OUT || stable_out > g.max_stable_out {
-            return Err(rejected(
-                "tx_guard",
-                format!("tx would take {} SOL and {} USD; allowed {} USD", sol_out as f64 / 1e9, stable_out as f64 / 1e6, g.max_stable_out as f64 / 1e6),
-            ));
-        }
-        Ok(())
+        check_post_state(&owner_s, lamports, &pre, &post, g.max_stable_out)
     }
 
     /// `/execute` when the build carries an execution context, else own RPC + confirm.

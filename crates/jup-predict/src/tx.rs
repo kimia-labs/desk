@@ -14,12 +14,35 @@ pub const PREDICTION_PROGRAM: &str = "3ZZuTbwC6aJbvteyVxXUS7gtFYdf7AuXeitx6Vyvjv
 const ALLOWED_PROGRAMS: &[&str] = &[
     PREDICTION_PROGRAM,
     "ComputeBudget111111111111111111111111111111",
-    "11111111111111111111111111111111",
+    SYSTEM_PROGRAM,
     "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-    "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    TOKEN_PROGRAM,
+    TOKEN_2022_PROGRAM,
     "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
 ];
+
+pub(crate) const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
+pub(crate) const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+pub(crate) const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+/// Top-level instructions that hand control of the wallet or a token account to someone else.
+/// (CPI variants are caught by the post-simulation state check in `JupPredict::guard`.)
+fn forbidden_ix(program: &str, data: &[u8]) -> Option<&'static str> {
+    match program {
+        SYSTEM_PROGRAM => match data.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())) {
+            Some(1) => Some("System Assign"),
+            Some(10) => Some("System AssignWithSeed"),
+            _ => None,
+        },
+        TOKEN_PROGRAM | TOKEN_2022_PROGRAM => match data.first() {
+            Some(4) => Some("Token Approve"),
+            Some(6) => Some("Token SetAuthority"),
+            Some(13) => Some("Token ApproveChecked"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tx {
@@ -33,7 +56,8 @@ pub(crate) struct MessageInfo {
     pub num_signers: usize,
     /// Static account keys (v0 lookup-table keys excluded; programs can't come from ALTs).
     pub keys: Vec<[u8; 32]>,
-    pub program_ids: Vec<[u8; 32]>,
+    /// (program id, instruction data) per top-level instruction.
+    pub ixs: Vec<([u8; 32], Vec<u8>)>,
 }
 
 fn bad(what: &str) -> Error {
@@ -118,16 +142,16 @@ impl Tx {
             .collect::<Result<_>>()?;
         take(m, &mut pos, 32)?; // recent blockhash
         let nix = shortvec(m, &mut pos)?;
-        let mut program_ids = vec![];
+        let mut ixs = vec![];
         for _ in 0..nix {
             let idx = take(m, &mut pos, 1)?[0] as usize;
-            program_ids.push(*keys.get(idx).ok_or_else(|| bad("program id not in static keys"))?);
+            let program = *keys.get(idx).ok_or_else(|| bad("program id not in static keys"))?;
             let na = shortvec(m, &mut pos)?;
             take(m, &mut pos, na)?;
             let nd = shortvec(m, &mut pos)?;
-            take(m, &mut pos, nd)?;
+            ixs.push((program, take(m, &mut pos, nd)?.to_vec()));
         }
-        Ok(MessageInfo { num_signers, keys, program_ids })
+        Ok(MessageInfo { num_signers, keys, ixs })
     }
 
     /// Reject anything that isn't a Jupiter Prediction tx for `user`: fee payer (slot 0) = user,
@@ -147,10 +171,13 @@ impl Tx {
                 return reject(format!("unexpected signer {}", Pubkey(*k)));
             }
         }
-        for p in &info.program_ids {
+        for (p, data) in &info.ixs {
             let p = Pubkey(*p).to_string();
             if !ALLOWED_PROGRAMS.contains(&p.as_str()) {
                 return reject(format!("unexpected program {p}"));
+            }
+            if let Some(what) = forbidden_ix(&p, data) {
+                return reject(format!("forbidden instruction {what}"));
             }
         }
         Ok(())
@@ -200,16 +227,31 @@ pub(crate) mod tests {
     /// v0 tx shaped like the PROBED Jupiter build: 2 signers (user empty, co-signer filled),
     /// ComputeBudget + JUP6 + prediction program ixs, one address lookup table.
     pub fn build_tx(user: [u8; 32], extra_program: Option<[u8; 32]>) -> Tx {
-        let mut keys = vec![user, pk(COSIGNER), pk("ComputeBudget111111111111111111111111111111"),
-            pk("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"), pk(PREDICTION_PROGRAM)];
-        keys.extend(extra_program);
+        build_tx_ixs(user, extra_program.map(|p| (p, vec![0xde, 0xad, 0xbe])).into_iter().collect())
+    }
+
+    /// Same, plus `extra` top-level instructions (program, data).
+    pub fn build_tx_ixs(user: [u8; 32], extra: Vec<([u8; 32], Vec<u8>)>) -> Tx {
+        let mut ixs = vec![
+            (pk("ComputeBudget111111111111111111111111111111"), vec![0xde, 0xad, 0xbe]),
+            (pk("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"), vec![0xde, 0xad, 0xbe]),
+            (pk(PREDICTION_PROGRAM), vec![0xde, 0xad, 0xbe]),
+        ];
+        ixs.extend(extra);
+        let mut keys = vec![user, pk(COSIGNER)];
+        for (p, _) in &ixs {
+            if !keys.contains(p) {
+                keys.push(*p);
+            }
+        }
         let mut m = vec![0x80, 2, 0, 3, keys.len() as u8];
         keys.iter().for_each(|k| m.extend_from_slice(k));
         m.extend_from_slice(&[7u8; 32]); // blockhash
-        let progs: Vec<u8> = (2..keys.len() as u8).collect();
-        m.push(progs.len() as u8);
-        for p in progs {
-            m.extend_from_slice(&[p, 2, 0, 1, 3, 0xde, 0xad, 0xbe]);
+        m.push(ixs.len() as u8);
+        for (p, data) in &ixs {
+            let idx = keys.iter().position(|k| k == p).unwrap() as u8;
+            m.extend_from_slice(&[idx, 2, 0, 1, data.len() as u8]);
+            m.extend_from_slice(data);
         }
         m.push(1); // one ALT
         m.extend_from_slice(&[9u8; 32]);
@@ -225,8 +267,9 @@ pub(crate) mod tests {
         assert_eq!(back, tx);
         let info = tx.info().unwrap();
         assert_eq!(info.num_signers, 2);
-        assert_eq!(info.program_ids.len(), 3);
-        assert_eq!(Pubkey(info.program_ids[2]).to_string(), PREDICTION_PROGRAM);
+        assert_eq!(info.ixs.len(), 3);
+        assert_eq!(Pubkey(info.ixs[2].0).to_string(), PREDICTION_PROGRAM);
+        assert_eq!(info.ixs[2].1, vec![0xde, 0xad, 0xbe]);
         assert!(Tx::from_bytes(&[2, 0, 0]).is_err());
     }
 
@@ -249,6 +292,29 @@ pub(crate) mod tests {
         let mut t = build_tx(user.0, None);
         t.signatures.pop();
         assert!(t.verify(&user).is_err());
+    }
+
+    #[test]
+    fn verify_rejects_authority_ixs() {
+        let user = FakeSigner::new(1).pubkey();
+        let reject = |prog: &str, data: Vec<u8>| {
+            let t = build_tx_ixs(user.0, vec![(pk(prog), data)]);
+            t.verify(&user).unwrap_err().to_string()
+        };
+        assert!(reject(SYSTEM_PROGRAM, vec![1, 0, 0, 0, 9]).contains("System Assign"));
+        assert!(reject(SYSTEM_PROGRAM, vec![10, 0, 0, 0]).contains("AssignWithSeed"));
+        for prog in [TOKEN_PROGRAM, TOKEN_2022_PROGRAM] {
+            assert!(reject(prog, vec![4, 1, 0, 0, 0, 0, 0, 0, 0]).contains("Approve"));
+            assert!(reject(prog, vec![13, 1]).contains("ApproveChecked"));
+            assert!(reject(prog, vec![6, 2, 1]).contains("SetAuthority"));
+        }
+        // benign System Transfer (2), CreateAccount (0) and Token TransferChecked (12) still pass
+        let ok = build_tx_ixs(user.0, vec![
+            (pk(SYSTEM_PROGRAM), vec![2, 0, 0, 0, 1]),
+            (pk(SYSTEM_PROGRAM), vec![0, 0, 0, 0]),
+            (pk(TOKEN_PROGRAM), vec![12, 1]),
+        ]);
+        ok.verify(&user).unwrap();
     }
 
     #[tokio::test]

@@ -42,18 +42,22 @@ impl Rpc {
         num(&r["value"]).map(|x| x as u64).ok_or_else(|| Error::Decode("getBalance".into()))
     }
 
-    /// (token account address, raw amount) for every account of `owner` holding `mint`.
-    pub async fn token_accounts(&self, owner: &str, mint: &str) -> Result<Vec<(String, u64)>> {
+    /// (address, state) of every token account of `owner` under `program` (Token or Token-2022).
+    pub async fn token_accounts(&self, owner: &str, program: &str) -> Result<Vec<(String, TokenState)>> {
         let r = self
-            .call("getTokenAccountsByOwner", json!([owner, {"mint": mint}, {"encoding":"jsonParsed","commitment":"confirmed"}]))
+            .call("getTokenAccountsByOwner", json!([owner, {"programId": program}, {"encoding":"jsonParsed","commitment":"confirmed"}]))
             .await?;
-        Ok(r["value"]
+        r["value"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default()
             .iter()
-            .filter_map(|a| Some((a["pubkey"].as_str()?.to_string(), token_amount(&a["account"]))))
-            .collect())
+            .map(|a| {
+                let addr = a["pubkey"].as_str().ok_or_else(|| Error::Decode("token account pubkey".into()))?;
+                let st = TokenState::parse(&a["account"]).ok_or_else(|| Error::Decode(format!("token account {addr}")))?;
+                Ok((addr.to_string(), st))
+            })
+            .collect()
     }
 
     pub async fn block_height(&self) -> Result<u64> {
@@ -61,9 +65,9 @@ impl Rpc {
         num(&r).map(|x| x as u64).ok_or_else(|| Error::Decode("getBlockHeight".into()))
     }
 
-    /// Simulates without sig verify (user slot still empty) and returns the post-state of
-    /// `addresses`: (lamports, token amount) per address; a closed account reads as (0, 0).
-    pub async fn simulate(&self, tx_b64: &str, addresses: &[String]) -> Result<Vec<(u64, u64)>> {
+    /// Simulates without sig verify (user slot still empty) and returns the jsonParsed
+    /// post-state of `addresses`, in order (`null` = account closed).
+    pub async fn simulate(&self, tx_b64: &str, addresses: &[String]) -> Result<Vec<Value>> {
         let r = self
             .call(
                 "simulateTransaction",
@@ -78,7 +82,10 @@ impl Rpc {
             return Err(Error::Rejected { code: "simulation_failed".into(), message: format!("{err} {tail}") });
         }
         let accts = r["value"]["accounts"].as_array().ok_or_else(|| Error::Decode("simulate: no accounts".into()))?;
-        Ok(accts.iter().map(|a| (num(&a["lamports"]).unwrap_or(0.0) as u64, token_amount(a))).collect())
+        if accts.len() != addresses.len() {
+            return Err(Error::Decode("simulate: account count mismatch".into()));
+        }
+        Ok(accts.clone())
     }
 
     pub async fn send(&self, tx_b64: &str) -> Result<String> {
@@ -103,6 +110,34 @@ impl Rpc {
     }
 }
 
-fn token_amount(account: &Value) -> u64 {
-    num(&account["data"]["parsed"]["info"]["tokenAmount"]["amount"]).unwrap_or(0.0) as u64
+/// The fields of an SPL token account the guard cares about (jsonParsed `info`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TokenState {
+    pub mint: String,
+    pub owner: String,
+    pub amount: u64,
+    pub delegate: Option<String>,
+    pub delegated_amount: u64,
+    pub close_authority: Option<String>,
+}
+
+impl TokenState {
+    /// `None` for a closed (`null`) or non-token account.
+    pub fn parse(account: &Value) -> Option<Self> {
+        let info = &account["data"]["parsed"]["info"];
+        let amount = |v: &Value| v["amount"].as_str().and_then(|s| s.parse().ok());
+        Some(Self {
+            mint: info["mint"].as_str()?.into(),
+            owner: info["owner"].as_str()?.into(),
+            amount: amount(&info["tokenAmount"])?,
+            delegate: info["delegate"].as_str().map(str::to_owned),
+            delegated_amount: amount(&info["delegatedAmount"]).unwrap_or(0),
+            close_authority: info["closeAuthority"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+/// Lamports of a jsonParsed account (0 when closed).
+pub(crate) fn lamports_of(account: &Value) -> u64 {
+    account["lamports"].as_u64().unwrap_or(0)
 }
