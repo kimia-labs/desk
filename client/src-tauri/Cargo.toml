@@ -17,4 +17,12 @@ tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-store = "2"
 
-# release profile lives in the workspace root Cargo.toml (main/Cargo.toml)
+# Standalone workspace: backend crates in main/crates must not break the app build.
+[workspace]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["client/src-tauri", "crates/*"]
+# client/src-tauri is its own workspace so backend crates can't break the app build
+members = ["crates/*"]
 
 [workspace.package]
 edition = "2024"
