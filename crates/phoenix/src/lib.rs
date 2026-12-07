@@ -9,12 +9,14 @@
 //! - Cross-margin subaccount 0 of trader PDA index 0 only (the only activatable one while gated).
 
 pub mod auth;
+pub mod journal;
 pub mod rest;
 pub mod tx;
 pub mod units;
 pub mod ws;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +48,8 @@ pub struct Config {
     pub confirm_timeout: Duration,
     /// Market/IOC orders carry `last_valid_slot = current slot + this` (~60 s at 150).
     pub order_slot_window: u64,
+    /// Where the client-id -> tx journal lives (app data dir). None = memory only.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -58,6 +62,7 @@ impl Default for Config {
             priority_fee_cap: 200_000,
             confirm_timeout: Duration::from_secs(60),
             order_slot_window: 150,
+            state_dir: None,
         }
     }
 }
@@ -67,14 +72,8 @@ struct Meta {
     keys: Keys,
 }
 
-/// What we sent per client id, for `order_status`.
-#[derive(Debug, Clone)]
-struct Sent {
-    sig: String,
-    symbol: String,
-    last_valid: u64,
-    lots: u64,
-}
+/// How many recent trader-PDA txs `order_status` scans for an id missing from the journal.
+const RECONCILE_SCAN: usize = 50;
 
 pub struct Phoenix {
     pub cfg: Config,
@@ -82,7 +81,7 @@ pub struct Phoenix {
     rpc: Rpc,
     pub auth: auth::Auth,
     meta: Mutex<Option<Arc<Meta>>>,
-    sent: Mutex<HashMap<String, Sent>>,
+    journal: journal::Journal,
 }
 
 /// Unsigned register tx: payer = authority, plus Phoenix's onboarder signature slot (left empty).
@@ -99,7 +98,7 @@ impl Phoenix {
             rpc: Rpc::new(&cfg.rpc_url),
             auth: auth::Auth::default(),
             meta: Mutex::new(None),
-            sent: Mutex::new(HashMap::new()),
+            journal: journal::Journal::open(cfg.state_dir.as_deref()),
             cfg,
         }
     }
@@ -152,13 +151,14 @@ impl Phoenix {
     }
 
     /// Simulate (CU + early program-error check, before any Touch ID), sign, send, confirm.
-    /// `on_signed(sig, last_valid_block_height)` runs before the first send.
+    /// `on_signed(sig, last_valid_block_height)` runs before the first send; an error from it
+    /// aborts without sending.
     pub async fn submit(
         &self,
         ixs: &[Instruction],
         signer: &dyn Signer,
         purpose: SignPurpose,
-        on_signed: impl AsyncFnOnce(&str, u64),
+        on_signed: impl AsyncFnOnce(&str, u64) -> Result<()>,
     ) -> Result<(String, Landed)> {
         let pk = signer.pubkey();
         let payer = tx::spk(&pk);
@@ -168,7 +168,7 @@ impl Phoenix {
         let full = tx::with_budget(tx::cu_limit(units), fee, ixs);
         let m = tx::compile(&payer, &full, bh)?;
         let (wire, sig) = tx::sign_message(&m, signer, purpose).await?;
-        on_signed(&sig, last_valid).await;
+        on_signed(&sig, last_valid).await?;
         match tx::send_and_confirm(&self.rpc, &wire, &sig, last_valid, self.cfg.confirm_timeout).await? {
             Landed::Failed(e) => Err(tx::map_tx_error(&e, &full)),
             Landed::Expired => Err(reject("expired", format!("{sig} never landed (blockhash expired)"))),
@@ -219,22 +219,67 @@ impl Phoenix {
 
     /// Fill/rest outcome from the confirmed tx's Phoenix events. getTransaction can lag
     /// confirmation briefly, so retry a few times before giving up.
-    async fn result_from_chain(&self, s: &Sent, client_id: &str) -> Result<OrderResult> {
-        let u = self.units(&s.symbol).await.ok_or_else(|| reject("unknown_symbol", &s.symbol))?;
+    /// `lots` = requested size if known (None when reconciled from history: then whatever
+    /// filled without resting counts as filled).
+    async fn result_from_chain(&self, sig: &str, symbol: &str, lots: Option<u64>, client_id: &str) -> Result<OrderResult> {
         for _ in 0..5 {
-            match self.rpc.transaction(&s.sig).await {
-                Ok(v) if !v.is_null() => {
-                    if let Some(err) = v["meta"]["err"].as_object() {
-                        return Ok(rejected(client_id, &s.sig, &serde_json::Value::Object(err.clone()).to_string()));
-                    }
-                    let f = tx::parse_fills(&v, tx::client_order_id(client_id))
-                        .map_err(|e| Error::Unknown(format!("{} landed, events unreadable: {e}", s.sig)))?;
-                    return Ok(tx::fills_to_result(&f, &u, s.lots, client_id, &s.sig));
-                }
+            match self.rpc.transaction(sig).await {
+                Ok(v) if !v.is_null() => return self.result_from_tx(&v, sig, symbol, lots, client_id).await,
                 _ => tokio::time::sleep(Duration::from_secs(1)).await,
             }
         }
-        Err(Error::Unknown(format!("{}: landed but tx not readable yet", s.sig)))
+        Err(Error::Unknown(format!("{sig}: landed but tx not readable yet")))
+    }
+
+    async fn result_from_tx(&self, v: &serde_json::Value, sig: &str, symbol: &str, lots: Option<u64>, client_id: &str) -> Result<OrderResult> {
+        let u = self.units(symbol).await.ok_or_else(|| reject("unknown_symbol", symbol))?;
+        if !v["meta"]["err"].is_null() {
+            return Ok(rejected(client_id, sig, &v["meta"]["err"].to_string()));
+        }
+        let f = tx::parse_fills(v, tx::client_order_id(client_id))
+            .map_err(|e| Error::Unknown(format!("{sig} landed, events unreadable: {e}")))?;
+        Ok(tx::fills_to_result(&f, &u, lots.unwrap_or(f.base_lots), client_id, sig))
+    }
+
+    /// Id not in the journal (restart without state_dir, other process): scan recent trader-PDA
+    /// txs for the client order id. Not found proves nothing -> Unknown.
+    async fn reconcile_from_history(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+        let coid = tx::client_order_id(client_id);
+        let meta = self.meta().await?;
+        let sigs = self.rpc.signatures_for(&tx::trader_pda(&tx::spk(owner)), RECONCILE_SCAN).await?;
+        for sig in sigs {
+            let v = self.rpc.transaction(&sig).await?;
+            if v.is_null() || !tx::tx_has_client_order_id(&v, coid) {
+                continue;
+            }
+            let keys = tx::tx_account_keys(&v);
+            let symbol = meta
+                .markets
+                .values()
+                .find(|m| keys.contains(&m.market_pubkey))
+                .map(|m| m.symbol.clone())
+                .ok_or_else(|| Error::Unknown(format!("{sig}: market not recognised")))?;
+            return self.result_from_tx(&v, &sig, &symbol, None, client_id).await.map(Some);
+        }
+        Err(Error::Unknown(format!("{client_id}: not in journal or last {RECONCILE_SCAN} trader txs")))
+    }
+
+    async fn order_status_inner(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+        let Some(s) = self.journal.get(client_id).await else {
+            return self.reconcile_from_history(owner, client_id).await;
+        };
+        let Some(sig) = s.sig else {
+            return Err(Error::Unknown(format!("{client_id}: being signed")));
+        };
+        let landed = match self.rpc.status(&sig).await? {
+            Some(_) => Landed::Ok,
+            None if self.rpc.block_height().await? > s.last_valid => tx::after_expiry(&self.rpc, &sig).await?,
+            None => return Err(Error::Unknown(format!("{sig} still pending"))),
+        };
+        match landed {
+            Landed::Expired => Ok(None),
+            _ => self.result_from_chain(&sig, &s.symbol, Some(s.lots), client_id).await.map(Some),
+        }
     }
 
     // ---------- onboarding (no-referral path) ----------
@@ -345,34 +390,94 @@ impl Venue for Phoenix {
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
-        if self.sent.lock().await.contains_key(&req.client_id) {
-            return Err(reject("duplicate_client_id", &req.client_id));
+        // Claim the id atomically; a concurrent duplicate is rejected before anything is built.
+        self.journal.claim(&req.client_id, &req.symbol).await?;
+        let r = async {
+            let plan = self.build_order(req, &signer.pubkey()).await?;
+            let lots = plan.lots;
+            let (sig, _) = self
+                .submit(&[plan.ix], signer, SignPurpose::Trade, async |sig: &str, last_valid: u64| {
+                    self.journal.record(&req.client_id, sig, last_valid, lots).await
+                })
+                .await?;
+            self.result_from_chain(&sig, &req.symbol, Some(lots), &req.client_id).await
         }
-        let plan = self.build_order(req, &signer.pubkey()).await?;
-        let (sig, _) = self
-            .submit(&[plan.ix], signer, SignPurpose::Trade, async |sig: &str, last_valid: u64| {
-                let s = Sent { sig: sig.into(), symbol: req.symbol.clone(), last_valid, lots: plan.lots };
-                self.sent.lock().await.insert(req.client_id.clone(), s);
-            })
-            .await?;
-        let s = Sent { sig, symbol: req.symbol.clone(), last_valid: 0, lots: plan.lots };
-        self.result_from_chain(&s, &req.client_id).await
+        .await;
+        if r.is_err() {
+            self.journal.release_unsigned(&req.client_id).await;
+        }
+        r
     }
 
     async fn cancel_order(&self, symbol: &str, venue_order_id: &str, signer: &dyn Signer) -> Result<()> {
         let (m, keys) = self.market(symbol).await?;
         let ix = tx::cancel_ix(&m, &keys, tx::spk(&signer.pubkey()), venue_order_id)?;
-        self.submit(&[ix], signer, SignPurpose::Trade, async |_: &str, _: u64| {}).await.map(|_| ())
+        self.submit(&[ix], signer, SignPurpose::Trade, async |_: &str, _: u64| Ok(())).await.map(|_| ())
     }
 
-    /// Client ids are not in trader state; we map client id -> tx signature locally and read the
-    /// outcome from the tx's events. Unknown here = this process never sent it.
-    async fn order_status(&self, _owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
-        let Some(s) = self.sent.lock().await.get(client_id).cloned() else { return Ok(None) };
-        match self.rpc.status(&s.sig).await? {
-            Some(_) => self.result_from_chain(&s, client_id).await.map(Some),
-            None if self.rpc.block_height().await? > s.last_valid => Ok(None),
-            None => Err(Error::Unknown(format!("{} still pending", s.sig))),
+    /// Journal (persisted before send) -> signature status; ids missing from the journal are
+    /// looked up in recent trader-PDA history. `Ok(None)` only when the blockhash expired and
+    /// repeated status checks show no trace; anything uncheckable is `Error::Unknown`.
+    async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+        self.order_status_inner(owner, client_id).await.map_err(|e| match e {
+            Error::Unknown(_) => e,
+            e => Error::Unknown(e.to_string()),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::tests::FakeSigner;
+    use desk_model::{Decimal, Size, TimeInForce};
+
+    /// Nothing reachable: every check must come back Unknown, never Ok(None).
+    fn offline() -> Phoenix {
+        Phoenix::new(Config {
+            api_url: "http://127.0.0.1:9".into(),
+            rpc_url: "http://127.0.0.1:9".into(),
+            rest_rps: 100.0,
+            ..Default::default()
+        })
+    }
+
+    fn req(id: &str) -> OrderRequest {
+        OrderRequest {
+            client_id: id.into(),
+            symbol: "SOL".into(),
+            side: OrderSide::Buy,
+            outcome: None,
+            kind: OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc },
+            size: Size::Base(Decimal::ONE),
+            reduce_only: false,
+            leverage: None,
         }
+    }
+
+    #[tokio::test]
+    async fn order_status_never_says_dead_without_proof() {
+        let p = offline();
+        let owner = Pubkey([3; 32]);
+        // Unknown id (e.g. after restart without journal): chain unreachable -> Unknown.
+        assert!(matches!(p.order_status(&owner, "x").await, Err(Error::Unknown(_))));
+        // Claimed but not yet signed (Touch ID pending) -> Unknown.
+        p.journal.claim("y", "SOL").await.unwrap();
+        assert!(matches!(p.order_status(&owner, "y").await, Err(Error::Unknown(_))));
+        // Signed + journaled, RPC down -> Unknown.
+        p.journal.record("y", "sig", 1, 1).await.unwrap();
+        assert!(matches!(p.order_status(&owner, "y").await, Err(Error::Unknown(_))));
+    }
+
+    #[tokio::test]
+    async fn in_flight_client_id_blocks_second_place() {
+        let p = offline();
+        let s = FakeSigner::new();
+        p.journal.claim("dup", "SOL").await.unwrap(); // first place_order is mid-signing
+        let e = p.place_order(&req("dup"), &s).await.unwrap_err();
+        assert!(matches!(e, Error::Rejected { ref code, .. } if code == "duplicate_client_id"), "{e:?}");
+        // A place that fails before signing frees its id for a retry.
+        assert!(p.place_order(&req("fresh"), &s).await.is_err());
+        assert!(p.journal.get("fresh").await.is_none());
     }
 }

@@ -595,6 +595,16 @@ impl Rpc {
         Ok(Some((s.get("err").cloned().unwrap_or(Value::Null), conf)))
     }
 
+    /// Newest first.
+    pub async fn signatures_for(&self, address: &SPubkey, limit: usize) -> Result<Vec<String>> {
+        let r = self
+            .call("getSignaturesForAddress", json!([address.to_string(), {"limit": limit, "commitment": "confirmed"}]))
+            .await?;
+        Ok(r.as_array()
+            .map(|a| a.iter().filter_map(|x| x["signature"].as_str().map(String::from)).collect())
+            .unwrap_or_default())
+    }
+
     pub async fn transaction(&self, sig: &str) -> Result<Value> {
         self.call("getTransaction", json!([sig, {"encoding": "json", "maxSupportedTransactionVersion": 0, "commitment": "confirmed"}]))
             .await
@@ -709,6 +719,36 @@ pub fn expiry_verdict(sig: &str, polls: Vec<Result<Option<(Value, String)>>>) ->
         None => Ok(Landed::Expired),
         Some(why) => Err(Error::Unknown(format!("{sig}: after expiry, {why}"))),
     }
+}
+
+// ---------- reconcile by client order id ----------
+
+/// Account keys of a `getTransaction` (json) result, static then loaded.
+pub fn tx_account_keys(tx: &Value) -> Vec<String> {
+    let mut v: Vec<String> = tx["transaction"]["message"]["accountKeys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.as_str().map(String::from))
+        .collect();
+    for part in ["writable", "readonly"] {
+        v.extend(tx["meta"]["loadedAddresses"][part].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(String::from)));
+    }
+    v
+}
+
+/// True if a top-level Phoenix instruction in `tx` carries `coid` (LE u128 in the order packet).
+pub fn tx_has_client_order_id(tx: &Value, coid: u128) -> bool {
+    let keys = tx_account_keys(tx);
+    let needle = coid.to_le_bytes();
+    let px = PHOENIX_PROGRAM_ID.to_string();
+    tx["transaction"]["message"]["instructions"].as_array().into_iter().flatten().any(|ix| {
+        let is_px = ix["programIdIndex"].as_u64().and_then(|i| keys.get(i as usize)).is_some_and(|k| *k == px);
+        is_px
+            && bs58::decode(ix["data"].as_str().unwrap_or(""))
+                .into_vec()
+                .is_ok_and(|d| d.windows(16).any(|w| w == needle))
+    })
 }
 
 // ---------- fill parsing ----------
@@ -1018,6 +1058,29 @@ pub(crate) mod tests {
         }
         assert!(matches!(map_tx_error(&json!("BlockhashNotFound"), &ixs), Error::Rejected { code, .. } if code == "BlockhashNotFound"));
         assert!(matches!(map_tx_error(&json!({"InsufficientFundsForRent": {"account_index": 0}}), &ixs), Error::Rejected { code, .. } if code == "InsufficientFundsForRent"));
+    }
+
+    /// Our signed order, shaped like getTransaction output, is found by its client id.
+    #[tokio::test]
+    async fn finds_client_order_id_in_tx() {
+        let s = FakeSigner::new();
+        let auth = spk(&s.pubkey());
+        let r = req(OrderKind::Limit { price: Decimal::from(61), tif: TimeInForce::Gtc }, OrderSide::Buy, "1", false);
+        let p = order_ix(&r, &sol_market(), &keys(), auth, None, None).unwrap();
+        let m = compile(&auth, &with_budget(200_000, 1_000, &[p.ix]), Hash::default()).unwrap();
+        let tx = json!({
+            "transaction": {"message": {
+                "accountKeys": m.account_keys.iter().map(|k| k.to_string()).collect::<Vec<_>>(),
+                "instructions": m.instructions.iter().map(|i| json!({"programIdIndex": i.program_id_index, "data": bs58::encode(&i.data).into_string()})).collect::<Vec<_>>(),
+            }},
+            "meta": {"err": null},
+        });
+        let coid = client_order_id(&r.client_id);
+        assert!(tx_has_client_order_id(&tx, coid));
+        assert!(!tx_has_client_order_id(&tx, coid ^ 1));
+        assert!(tx_account_keys(&tx).contains(&sol_market().market_pubkey));
+        let real: Value = serde_json::from_str(include_str!("../fixtures/fill_tx.json")).unwrap();
+        assert!(!tx_has_client_order_id(&real["result"], coid));
     }
 
     #[test]
