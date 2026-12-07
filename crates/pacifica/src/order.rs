@@ -38,6 +38,11 @@ pub(crate) fn slippage_percent(bps: u32) -> Result<String> {
     Ok(Decimal::new(bps as i64, 2).normalize().to_string())
 }
 
+/// The account's leverage on `m` from `/account/settings` (omitted = venue default = max).
+pub(crate) fn current_leverage(settings: &serde_json::Value, m: &MarketMeta) -> u32 {
+    crate::parse::leverages(settings).get(&m.symbol).map_or(m.max_leverage, |l| *l as u32)
+}
+
 /// `ref_price`: current mark for market orders (sizing USD + notional check); ignored for limits.
 pub(crate) fn build(req: &OrderRequest, m: &MarketMeta, ref_price: Decimal, builder_code: Option<&str>) -> Result<Built> {
     if !valid_cloid(&req.client_id) {
@@ -156,6 +161,13 @@ mod tests {
             assert_eq!(floor_to(d(x), d(step)).to_string(), f, "{x}/{step}");
             assert_eq!(ceil_to(d(x), d(step)).to_string(), c, "{x}/{step}");
         }
+    }
+
+    #[test]
+    fn current_leverage_defaults_to_max() {
+        let s = json!({"margin_settings":[{"symbol":"SOL","isolated":false,"leverage":"5"},{"symbol":"BTC","leverage":10}]});
+        assert_eq!(current_leverage(&s, &sol()), 5);
+        assert_eq!(current_leverage(&json!({"margin_settings":[]}), &sol()), 20);
     }
 
     #[test]

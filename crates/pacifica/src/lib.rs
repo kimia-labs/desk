@@ -182,11 +182,17 @@ impl Pacifica {
             if lev == 0 || lev > m.max_leverage {
                 return Err(Error::Rejected { code: "local_leverage".into(), message: format!("leverage {lev} outside 1..={}", m.max_leverage) });
             }
-            let mut d = Map::new();
-            d.insert("symbol".into(), m.symbol.clone().into());
-            d.insert("leverage".into(), lev.into());
-            let op = Built { path: "/account/leverage", op: "update_leverage", data: d };
-            self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Write).await?;
+            // Leverage is per symbol and applies to the open position too: only send a change,
+            // and say plainly that the order was not sent if it fails (lowering with a position open is refused).
+            let settings = self.rest.get("/account/settings", &[("account", account.to_string())]).await?;
+            let cur = order::current_leverage(&settings, &m);
+            if cur != lev {
+                let mut d = Map::new();
+                d.insert("symbol".into(), m.symbol.clone().into());
+                d.insert("leverage".into(), lev.into());
+                let op = Built { path: "/account/leverage", op: "update_leverage", data: d };
+                self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Write).await.map_err(|e| leverage_error(e, cur, lev))?;
+            }
         }
         let prio = if req.reduce_only { Prio::Critical } else { Prio::Write };
         self.signed_post(built, account, signer, SignPurpose::Trade, prio).await
@@ -217,6 +223,16 @@ impl Pacifica {
             cursor = next;
         }
         Ok(None)
+    }
+}
+
+/// A failed leverage change means the order was never sent; never let it look like an order `Unknown`.
+fn leverage_error(e: Error, cur: u32, want: u32) -> Error {
+    let what = format!("leverage {cur}x → {want}x");
+    match e {
+        Error::Rejected { code, message } => Error::Rejected { code, message: format!("{what} refused, order not sent: {message}") },
+        Error::Unknown(m) => Error::Other(format!("{what} outcome unknown (check settings), order not sent: {m}")),
+        e => e,
     }
 }
 
@@ -321,6 +337,19 @@ impl Venue for Pacifica {
 
     async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
         self.lookup(owner, client_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leverage_failure_never_looks_like_order_unknown() {
+        let e = leverage_error(Error::Unknown("timeout".into()), 20, 5);
+        assert!(matches!(&e, Error::Other(m) if m.contains("order not sent")));
+        let e = leverage_error(Error::Rejected { code: "422".into(), message: "cannot lower".into() }, 20, 5);
+        assert!(matches!(&e, Error::Rejected { message, .. } if message.contains("20x → 5x") && message.contains("order not sent")));
     }
 }
 
