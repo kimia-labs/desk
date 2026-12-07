@@ -559,7 +559,7 @@ function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
   return <p className="text-center text-[12px] text-muted-foreground">{VENUE_LABEL[venue]} account isn't set up yet.</p>;
 }
 
-/** Applies orderbook / event-card prefill sent on this ticket's link group (or to every ticket). */
+/** Applies orderbook / event-card prefill sent on this ticket's link group ("none" = unlinked tickets). */
 function useTicketIntent(p: {
   id: string;
   config: Config;
@@ -576,7 +576,8 @@ function useTicketIntent(p: {
   useEffect(() => {
     if (!intent || intent.nonce === seen.current) return;
     seen.current = intent.nonce;
-    if (intent.link !== link && intent.link !== "none") return;
+    // unlinked sender reaches only unlinked tickets; colour groups stay untouched
+    if (intent.link !== link) return;
     if (intent.market) {
       if (link === "none") useBoards.getState().updateWidget(id, { config: { ...config, market: intent.market } });
       else useBoards.getState().setLinkMarket(link, intent.market);
