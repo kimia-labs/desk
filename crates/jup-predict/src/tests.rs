@@ -426,6 +426,7 @@ async fn reads_via_fake() {
     let a = v.account(&Pubkey([0; 32])).await.unwrap();
     assert_eq!(a.positions.len(), 3);
     assert_eq!(a.status, VenueStatus::Ok);
+    assert_eq!(a.available_usd, Some(100.0), "USDC only, other mints ignored");
     assert_eq!(a.open_orders.len(), 1);
     let o = &a.open_orders[0];
     assert_eq!((o.symbol.as_str(), o.venue_order_id.as_str()), ("POLY-1", "OrdPk1"));
