@@ -26,6 +26,7 @@ import {
   decimal,
   estLiq,
   findReducible,
+  insufficient,
   marginFor,
   orderOutcome,
   stepDecimals,
@@ -72,7 +73,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const isPrediction = market.kind === "prediction";
   const link = useWidgetLink(id);
   const wallet = useAccount((s) => s.wallet);
-  const available = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd ?? 0);
+  const availableUsd = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd);
+  const available = availableUsd ?? 0;
   const positions = usePositions();
   useSubs([tickerSub(market), { type: "book", venue: market.venue, symbol: market.symbol, depth: 1 }]);
   const feed = useMarket((s) => s.feeds[market.venue]);
@@ -167,7 +169,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (isPrediction && Number(amountInput) < PREDICT_MIN_USD) return `Minimum ${formatUsd(PREDICT_MIN_USD, 0)}`;
     if (reduceOnly && reducible < 0) return "No position to reduce";
     if (reduceOnly && quote.size > positions[reducible].size) return "Size exceeds position";
-    if (quote.cost > available) return isPrediction ? "Insufficient balance" : "Insufficient margin";
+    if (insufficient(quote.cost, availableUsd)) return isPrediction ? "Insufficient balance" : "Insufficient margin";
     return null;
   }
 
@@ -363,7 +365,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         <AmountField
           id={`${id}-amount`}
           label="Amount"
-          aside={canTrade ? `Available ${formatUsd(available)}` : undefined}
+          aside={canTrade && availableUsd !== undefined ? `Available ${formatUsd(available)}` : undefined}
           value={amountInput}
           placeholder="0.00"
           onChange={setAmountInput}
@@ -378,7 +380,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           <AmountField
             id={`${id}-size`}
             label="Size"
-            aside={canTrade ? `Available ${formatUsd(available)}` : undefined}
+            aside={canTrade && availableUsd !== undefined ? `Available ${formatUsd(available)}` : undefined}
             value={sizeInput}
             placeholder="0"
             onChange={setSizeInput}

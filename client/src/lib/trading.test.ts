@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { OrderResult } from "@/model";
-import { decimal, estLiq, marginFor, orderOutcome, stepDecimals } from "./trading";
+import { decimal, estLiq, insufficient, marginFor, orderOutcome, stepDecimals } from "./trading";
 
 test("order outcome mapping", () => {
   const r = (status: OrderResult["status"], extra: Partial<OrderResult> = {}): OrderResult => ({
@@ -27,4 +27,10 @@ test("wire decimals", () => {
   expect(stepDecimals(0.001, 6)).toBe(3);
   expect(stepDecimals(1e-7, 6)).toBe(7);
   expect(stepDecimals(undefined, 6)).toBe(6);
+});
+
+test("unknown balance is not zero", () => {
+  expect(insufficient(10, undefined)).toBe(false);
+  expect(insufficient(10, 0)).toBe(true);
+  expect(insufficient(10, 10)).toBe(false);
 });

@@ -28,6 +28,11 @@ export function decimal(n: number, decimals: number) {
   return String(Number(n.toFixed(decimals)));
 }
 
+/** Unknown balance (venue didn't report) never blocks; the venue rejects if short. */
+export function insufficient(cost: number, available: number | undefined) {
+  return available !== undefined && cost > available;
+}
+
 /** Decimals of a step like 0.001 → 3. */
 export function stepDecimals(step: number | undefined, fallback: number) {
   if (!step) return fallback;

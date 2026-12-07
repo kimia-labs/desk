@@ -479,6 +479,14 @@ impl Venue for JupPredict {
                 created_at: o.created_at.map(|s| s * 1000),
             })
             .collect();
+        // Buys deposit USDC (classic Token program); RPC failure = unknown, not 0.
+        let available_usd = match self.rpc.token_accounts(&owner.to_string(), tx::TOKEN_PROGRAM).await {
+            Ok(accts) => Some(accts.iter().filter(|(_, t)| t.mint == USDC_MINT).map(|(_, t)| t.amount as f64 / 1e6).sum()),
+            Err(e) => {
+                tracing::warn!("jup-predict usdc balance: {e}");
+                None
+            }
+        };
         Ok(VenueAccount {
             venue: VenueId::JupiterPredict,
             status: VenueStatus::Ok,
@@ -487,7 +495,7 @@ impl Venue for JupPredict {
             positions,
             open_orders,
             collateral_usd: None,
-            available_usd: None,
+            available_usd,
             margin_used_usd: None,
         })
     }
