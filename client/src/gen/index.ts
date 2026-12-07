@@ -131,7 +131,7 @@ export type OrderSide = "buy" | "sell";
 
 export type TimeInForce = "gtc" | "ioc" | "post_only";
 
-export type OrderKind = { "type": "market", slippage_bps?: number | null, } | { "type": "limit", price: string, tif: TimeInForce, };
+export type OrderKind = { "type": "market", slippageBps?: number | null, } | { "type": "limit", price: string, tif: TimeInForce, };
 
 export type Size = { "unit": "base", "value": string } | { "unit": "usd", "value": string };
 
