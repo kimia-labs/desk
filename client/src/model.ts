@@ -5,6 +5,8 @@ import type { VenueId } from "@/gen";
 export type {
   Book,
   BookUpdate,
+  CalendarEvent,
+  CalendarKind,
   Candle,
   CandleUpdate,
   Desk,
@@ -13,6 +15,7 @@ export type {
   Level,
   Market,
   MarketKind,
+  NewsItem,
   OpenOrder,
   OrderKind,
   OrderRequest,
@@ -39,15 +42,6 @@ export type {
 export type Venue = VenueId;
 
 // ---- UI-side ----
-
-export type NewsItem = {
-  id: string;
-  source: string;
-  title: string;
-  url: string;
-  coins: string[];
-  publishedAt: number;
-};
 
 /** What a widget points at. venue "merged" only for Orderbook. */
 export type MarketRef = { symbol: string; venue: Venue | "merged" };

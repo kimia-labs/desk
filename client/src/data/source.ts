@@ -1,5 +1,6 @@
 import type {
   Book,
+  CalendarEvent,
   Candle,
   Desk,
   ErrorDto,
@@ -46,6 +47,8 @@ export interface DataSource {
   /** from/to: unix seconds */
   candles(venue: Venue, symbol: string, interval: Interval, from: number, to: number): Promise<Candle[]>;
   news(): Promise<NewsItem[]>;
+  /** from/to: unix ms; soonest first */
+  calendar(from: number, to: number): Promise<CalendarEvent[]>;
   // account
   account(venue: Venue): Promise<VenueAccount>;
   desk(): Promise<Desk>;

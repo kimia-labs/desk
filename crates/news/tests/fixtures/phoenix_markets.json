@@ -1,0 +1,42 @@
+[
+ {
+  "symbol": "PANW",
+  "metadata": {
+   "earningsDatesV2": [
+    {
+     "date": "2027-02-16",
+     "time": "amc"
+    }
+   ],
+   "name": "Palo Alto Networks Inc",
+   "calendar": {
+    "id": "us_equities_extended",
+    "description": "us_equities_extended",
+    "calendarUri": "https://phoenixcdn.trade/calendars/us_equities_extended.json",
+    "contentSha256": "8d308a62612513793d193699742ae06d90bb8ccda487f7f1e9f535f419c3768e",
+    "nextMarketTransitionUtc": "2026-12-12T01:00:00Z"
+   }
+  }
+ },
+ {
+  "symbol": "GOLD",
+  "metadata": {
+   "earningsDatesV2": [],
+   "name": "Gold",
+   "calendar": {
+    "id": "cme_commodities",
+    "description": "cme_commodities",
+    "calendarUri": "https://phoenixcdn.trade/calendars/cme_commodities.json",
+    "contentSha256": "8ae2de7be9ecf3fdecc3f8e0fde6f8cfb5c7accf49768d64e29f26cb2c902288",
+    "nextMarketTransitionUtc": "2026-12-07T22:00:00Z"
+   }
+  }
+ },
+ {
+  "symbol": "SOL",
+  "metadata": {
+   "earningsDatesV2": [],
+   "name": "Solana"
+  }
+ }
+]

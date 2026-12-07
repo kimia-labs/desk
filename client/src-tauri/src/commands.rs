@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use desk_model::{
-    Book, Candle, Desk, Market, OrderRequest, OrderResult, PredictionEvent, Ticker, VenueAccount,
-    VenueId,
+    Book, CalendarEvent, Candle, Desk, Market, NewsItem, OrderRequest, OrderResult,
+    PredictionEvent, Ticker, VenueAccount, VenueId,
 };
+use desk_news::News;
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -59,6 +60,26 @@ pub async fn candles(
     to: i64,
 ) -> R<Vec<Candle>> {
     Ok(app.candles(venue, &symbol, &interval, from, to).await?)
+}
+
+#[tauri::command]
+pub fn news(news: State<'_, Arc<News>>, coin: Option<String>) -> Vec<NewsItem> {
+    news.news(coin.as_deref())
+}
+
+/// `from`/`to`: unix ms.
+#[tauri::command]
+pub async fn calendar(
+    app: S<'_>,
+    news: State<'_, Arc<News>>,
+    from: i64,
+    to: i64,
+) -> R<Vec<CalendarEvent>> {
+    let predictions = app.events().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "calendar: prediction events failed");
+        vec![]
+    });
+    Ok(news.calendar(from, to, &predictions).await)
 }
 
 #[tauri::command]

@@ -23,6 +23,7 @@ desk-signer = { path = "../../crates/signer" }
 desk-pacifica = { path = "../../crates/pacifica" }
 desk-phoenix = { path = "../../crates/phoenix" }
 desk-jup-predict = { path = "../../crates/jup-predict" }
+desk-news = { path = "../../crates/news" }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
