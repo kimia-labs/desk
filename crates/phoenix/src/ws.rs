@@ -5,13 +5,15 @@
 //!   Funding fields are in percent (live), so /100 -> fraction.
 //! - `traderState`: used only as a trigger; the account is re-read over REST (margin numbers are
 //!   HTTP-only), throttled, so delta gaps cannot drift the UI.
+//! - `trades`: one message per taker order (`numFills` aggregated), price = quote / base.
 //! - Acks arrive as `subscriptionStatus` (docs say `subscriptionConfirmed`).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use desk_model::{
-    Error, Event, Market, Pubkey, Result, Subscription, Ticker, VenueId, VenueStatus,
+    Error, Event, Market, OrderSide, Pubkey, Result, Subscription, Ticker, Trade, VenueId,
+    VenueStatus,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -85,6 +87,9 @@ pub fn desired(subs: &[Subscription]) -> Desired {
             Subscription::Book { symbol } => add(json!({"channel": "l2Book", "coin": symbol})),
             Subscription::Candles { symbol, interval } => {
                 add(json!({"channel": "candles", "symbol": symbol, "timeframe": interval}))
+            }
+            Subscription::Trades { symbol } => {
+                add(json!({"channel": "trades", "marketSymbol": symbol}))
             }
             Subscription::Account { owner } => {
                 d.owners.insert(*owner);
@@ -176,6 +181,33 @@ impl StatsRow {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TradeRow {
+    /// Unix seconds, as a string.
+    pub timestamp: String,
+    /// Taker: "bid" | "ask".
+    pub side: String,
+    pub base_amount: f64,
+    pub quote_amount: f64,
+}
+
+impl TradeRow {
+    pub fn to_model(&self) -> Option<Trade> {
+        (self.base_amount > 0.0).then(|| Trade {
+            price: self.quote_amount / self.base_amount,
+            size: self.base_amount,
+            side: if self.side == "bid" {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            },
+            time: self.timestamp.parse::<i64>().unwrap_or(0) * 1000,
+            liquidation: false,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "channel")]
 pub enum WsMsg {
     #[serde(rename = "l2Book", rename_all = "camelCase")]
@@ -195,6 +227,11 @@ pub enum WsMsg {
     },
     #[serde(rename = "marketStatsV2")]
     Stats { stats: Vec<StatsRow> },
+    #[serde(rename = "trades")]
+    Trades {
+        symbol: String,
+        trades: Vec<TradeRow>,
+    },
     #[serde(rename = "traderState")]
     Trader { authority: String },
     #[serde(rename = "subscriptionStatus")]
@@ -473,6 +510,17 @@ fn handle(
                 Event::Ticker(t)
             })
             .collect(),
+        WsMsg::Trades { symbol, trades } => {
+            let key = json!({"channel": "trades", "marketSymbol": symbol}).to_string();
+            let trades: Vec<_> = trades.iter().filter_map(TradeRow::to_model).collect();
+            if !want.wire.contains_key(&key) || trades.is_empty() {
+                return vec![];
+            }
+            vec![Event::Trades {
+                market_id: Market::make_id(VenueId::Phoenix, &symbol),
+                trades,
+            }]
+        }
         WsMsg::Trader { authority } => {
             if let Ok(pk) = Pubkey::from_base58(&authority) {
                 dirty.insert(pk);
@@ -799,6 +847,17 @@ mod tests {
             }) => {
                 assert_eq!(timeframe, "1m");
                 assert_eq!(candle.to_model(1).time, 1796653020);
+            }
+            m => panic!("{m:?}"),
+        }
+        let trades = r#"{"channel":"trades","symbol":"SOL","trades":[{"slot":"478674048","slotIndex":144,"timestamp":"1796665073","symbol":"SOL","taker":"4GV5","tradeSequenceNumber":"2484058","side":"bid","baseLotsFilled":"946","quoteLotsFilled":"566843200","feeInQuoteLots":"198396","baseAmount":9.46,"quoteAmount":566.8432,"numFills":1}]}"#;
+        match parse(trades) {
+            Some(WsMsg::Trades { symbol, trades }) => {
+                assert_eq!(symbol, "SOL");
+                let t = trades[0].to_model().unwrap();
+                assert_eq!(t.side, OrderSide::Buy);
+                assert_eq!(t.time, 1796665073000);
+                assert!((t.price - 59.92).abs() < 1e-9);
             }
             m => panic!("{m:?}"),
         }

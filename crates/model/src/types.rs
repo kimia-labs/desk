@@ -223,6 +223,22 @@ pub struct Candle {
     pub volume: f64,
 }
 
+/// One public print (tape row).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Trade {
+    pub price: f64,
+    /// Base units.
+    pub size: f64,
+    /// Taker side.
+    pub side: crate::OrderSide,
+    /// Unix ms.
+    pub time: i64,
+    /// Venue flagged it a liquidation (Pacifica only; others always false).
+    pub liquidation: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

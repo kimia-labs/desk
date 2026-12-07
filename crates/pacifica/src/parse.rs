@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use desk_model::{
     Book, Candle, Decimal, Error, Level, Market, MarketKind, OpenOrder, OrderResult, OrderSide,
-    OrderStatus, Position, Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
+    OrderStatus, Position, Result, Side, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -183,6 +183,22 @@ pub(crate) fn candle(r: &Value) -> Result<Candle> {
         low: g("l")?,
         close: g("c")?,
         volume: g("v")?,
+    })
+}
+
+/// WS `trades` row. `d`: open_long | close_short = taker buy. `tc` != normal = liquidation.
+pub(crate) fn trade(r: &Value) -> Option<Trade> {
+    let d = str_of(r, "d")?;
+    Some(Trade {
+        price: num(r, "p")?,
+        size: num(r, "a")?,
+        side: if d == "open_long" || d == "close_short" {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        },
+        time: r.get("t")?.as_i64()?,
+        liquidation: str_of(r, "tc").is_some_and(|c| c != "normal"),
     })
 }
 

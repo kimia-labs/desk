@@ -29,6 +29,7 @@ export type {
   Side,
   Size,
   StatusUpdate,
+  Trade,
   StreamEvent,
   Sub,
   Ticker,

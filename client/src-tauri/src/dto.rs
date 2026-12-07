@@ -1,6 +1,8 @@
 //! Shapes that cross the IPC boundary and are not in desk-model.
 
-use desk_model::{Book, Candle, Desk, Error, Event, Ticker, VenueAccount, VenueId, VenueStatus};
+use desk_model::{
+    Book, Candle, Desk, Error, Event, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
+};
 use desk_signer::TouchIdMode;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -158,6 +160,11 @@ pub enum Sub {
         symbol: String,
         interval: String,
     },
+    /// Public prints. Perp venues only.
+    Trades {
+        venue: VenueId,
+        symbol: String,
+    },
 }
 
 /// Stream message. JSON: `{"type": "...", "data": ...}`.
@@ -168,6 +175,8 @@ pub enum StreamEvent {
     /// Full snapshot. `marketId` = "{venue}:{symbol}" or "merged:{symbol}".
     Book(BookUpdate),
     Candle(CandleUpdate),
+    /// New prints, oldest first.
+    Trades(TradesUpdate),
     Account(VenueAccount),
     Status(StatusUpdate),
     /// Sent on `stream_open` and whenever any venue's account or status changes.
@@ -191,6 +200,13 @@ pub struct CandleUpdate {
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct TradesUpdate {
+    pub market_id: String,
+    pub trades: Vec<Trade>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct StatusUpdate {
     pub venue: VenueId,
     pub status: VenueStatus,
@@ -210,6 +226,7 @@ impl From<Event> for StreamEvent {
                 interval,
                 candle,
             }),
+            Event::Trades { market_id, trades } => Self::Trades(TradesUpdate { market_id, trades }),
             Event::Account(a) => Self::Account(a),
             Event::Status { venue, status } => Self::Status(StatusUpdate { venue, status }),
         }

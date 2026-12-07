@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import type { Candle, Desk, Market, StreamEvent, Sub, Venue, VenueAccount } from "@/model";
 import { initSource, source, type DataSourceKind } from "@/data/source";
 import { setWallet, useAccount } from "@/store/account";
-import { STALE_AFTER_MS, VENUES, useMarket, type Feed } from "@/store/market";
+import { STALE_AFTER_MS, TRADES_KEPT, VENUES, useMarket, type Feed } from "@/store/market";
 
 // Starts the active DataSource and pipes its stream into the stores.
 
@@ -34,6 +34,8 @@ function flush() {
   const m = useMarket.getState();
   const tickers = { ...m.tickers };
   const books = { ...m.books };
+  const trades = { ...m.trades };
+  const liquidations = { ...m.liquidations };
   let feeds = m.feeds;
   let desk = useAccount.getState().desk;
 
@@ -55,6 +57,13 @@ function flush() {
       heard(venueOf(e.data.marketId));
     } else if (e.type === "book") {
       books[e.data.marketId] = e.data.book;
+    } else if (e.type === "trades") {
+      const { marketId, trades: fresh } = e.data;
+      const newest = [...fresh].reverse();
+      trades[marketId] = [...newest, ...(trades[marketId] ?? [])].slice(0, TRADES_KEPT);
+      const liqs = newest.filter((t) => t.liquidation);
+      if (liqs.length) liquidations[marketId] = [...liqs, ...(liquidations[marketId] ?? [])].slice(0, TRADES_KEPT);
+      heard(venueOf(marketId));
     } else if (e.type === "status") {
       if (e.data.status === "disconnected") touch(e.data.venue, { status: "error" });
       else if (e.data.status === "ok") touch(e.data.venue, { status: "live", updatedAt: now });
@@ -71,7 +80,7 @@ function flush() {
     }
   }
 
-  useMarket.setState({ tickers, books, feeds });
+  useMarket.setState({ tickers, books, trades, liquidations, feeds });
   // a desk arriving after the wallet was removed is stale
   if (desk !== useAccount.getState().desk && useAccount.getState().wallet.kind !== "none") useAccount.setState({ desk });
 }
