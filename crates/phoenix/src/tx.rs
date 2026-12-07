@@ -387,6 +387,48 @@ pub fn api_ix(i: &ApiIx) -> Result<Instruction> {
     })
 }
 
+/// Most a register tx may take from the user (rent for trader accounts is ~0.04 SOL).
+pub const MAX_REGISTER_LAMPORTS: u64 = 100_000_000;
+const COMPUTE_BUDGET_ID: &str = "ComputeBudget111111111111111111111111111111";
+
+/// Phoenix's API builds the register ixs and we sign them, so check them first: only Phoenix,
+/// System CreateAccount (Phoenix-owned, bounded rent) and Compute Budget; signers exactly
+/// {authority (payer), onboarder}.
+pub fn verify_register(m: &v0::Message, authority: &SPubkey, onboarder: &SPubkey) -> Result<()> {
+    let bad = |why: String| Err(reject("register_unsafe", why));
+    if !m.address_table_lookups.is_empty() {
+        return bad("address lookup tables".into());
+    }
+    let n = m.header.num_required_signatures as usize;
+    let signers = &m.account_keys[..n.min(m.account_keys.len())];
+    if signers.first() != Some(authority) || signers.len() != 2 || signers[1] != *onboarder {
+        return bad(format!("unexpected signers {signers:?}"));
+    }
+    let budget = parse_pk(COMPUTE_BUDGET_ID)?;
+    let system = SPubkey::default();
+    for ix in &m.instructions {
+        let Some(prog) = m.account_keys.get(ix.program_id_index as usize) else {
+            return bad("bad program index".into());
+        };
+        if prog == &*PHOENIX_PROGRAM_ID || *prog == budget {
+            continue;
+        }
+        if *prog != system {
+            return bad(format!("program {prog} not allowed"));
+        }
+        // CreateAccount = [0u32 LE][lamports u64][space u64][owner 32].
+        let d = &ix.data;
+        if d.len() != 52 || d[..4] != [0, 0, 0, 0] {
+            return bad("system ix other than CreateAccount".into());
+        }
+        let lamports = u64::from_le_bytes(d[4..12].try_into().expect("len checked"));
+        if d[20..52] != PHOENIX_PROGRAM_ID.to_bytes() || lamports > MAX_REGISTER_LAMPORTS {
+            return bad(format!("CreateAccount owner/lamports out of bounds ({lamports})"));
+        }
+    }
+    Ok(())
+}
+
 // ---------- tx assembly ----------
 
 pub fn compile(payer: &SPubkey, ixs: &[Instruction], blockhash: Hash) -> Result<v0::Message> {
@@ -564,6 +606,27 @@ impl Rpc {
     }
 
     /// Returns (err, unitsConsumed). Unsigned tx is fine: sigVerify off, blockhash replaced.
+    pub async fn balance(&self, addr: &SPubkey) -> Result<u64> {
+        self.call("getBalance", json!([addr.to_string(), {"commitment": "confirmed"}]))
+            .await?["value"]
+            .as_u64()
+            .ok_or_else(|| Error::Decode("balance".into()))
+    }
+
+    /// Simulate and return `addr`'s lamports after the tx (None if the simulation failed).
+    pub async fn simulate_lamports_after(&self, tx: &[u8], addr: &SPubkey) -> Result<(Option<Value>, Option<u64>)> {
+        let r = self
+            .call(
+                "simulateTransaction",
+                json!([B64.encode(tx), {"encoding": "base64", "sigVerify": false, "replaceRecentBlockhash": true,
+                    "commitment": "confirmed", "accounts": {"encoding": "base64", "addresses": [addr.to_string()]}}]),
+            )
+            .await?;
+        let v = &r["value"];
+        let err = v.get("err").filter(|e| !e.is_null()).cloned();
+        Ok((err, v["accounts"][0]["lamports"].as_u64()))
+    }
+
     pub async fn simulate(&self, tx: &[u8]) -> Result<(Option<Value>, Option<u64>, Vec<String>)> {
         let r = self
             .call(
@@ -1134,6 +1197,51 @@ pub(crate) mod tests {
         assert_eq!(m.header.num_required_signatures, 2, "payer + onboarder");
         assert_eq!(m.account_keys[0], payer);
         assert!(m.account_keys[..2].contains(&parse_pk(&resp.trader_onboarder).unwrap()));
+    }
+
+    #[test]
+    fn register_tx_allow_list() {
+        let resp: BuildRegisterResp = serde_json::from_str(include_str!("../fixtures/build_register.json")).unwrap();
+        let ixs: Vec<Instruction> = resp.instructions.iter().map(api_ix).collect::<Result<_>>().unwrap();
+        let payer = parse_pk("9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM").unwrap();
+        let onb = parse_pk(&resp.trader_onboarder).unwrap();
+        let check = |extra: Vec<Instruction>| {
+            let mut all = with_budget(200_000, 1_000, &ixs);
+            all.extend(extra);
+            verify_register(&compile(&payer, &all, Hash::default()).unwrap(), &payer, &onb)
+        };
+        check(vec![]).unwrap();
+        let unsafe_ = |r: Result<()>| matches!(r, Err(Error::Rejected { code, .. }) if code == "register_unsafe");
+        let create = |lamports: u64, owner: SPubkey| {
+            let mut d = vec![0u8; 4];
+            d.extend(lamports.to_le_bytes());
+            d.extend(100u64.to_le_bytes());
+            d.extend(owner.to_bytes());
+            Instruction {
+                program_id: SPubkey::default(),
+                accounts: vec![AccountMeta::new(payer, true), AccountMeta::new(onb, true)],
+                data: d,
+            }
+        };
+        check(vec![create(5_000_000, *PHOENIX_PROGRAM_ID)]).unwrap();
+        assert!(unsafe_(check(vec![create(MAX_REGISTER_LAMPORTS + 1, *PHOENIX_PROGRAM_ID)])));
+        assert!(unsafe_(check(vec![create(5_000_000, SPubkey::new_from_array([9; 32]))])));
+        // System Transfer to an attacker.
+        let mut t = vec![2u8, 0, 0, 0];
+        t.extend(1_000_000_000u64.to_le_bytes());
+        let attacker = SPubkey::new_from_array([6; 32]);
+        let transfer = Instruction { program_id: SPubkey::default(), accounts: vec![AccountMeta::new(payer, true), AccountMeta::new(attacker, false)], data: t };
+        assert!(unsafe_(check(vec![transfer])));
+        // Unknown program (e.g. token approve).
+        let other = Instruction { program_id: SPubkey::new_from_array([5; 32]), accounts: vec![AccountMeta::new(payer, true)], data: vec![4] };
+        assert!(unsafe_(check(vec![other])));
+        // Extra signer.
+        let mut px = ixs[0].clone();
+        px.accounts.push(AccountMeta::new_readonly(attacker, true));
+        assert!(unsafe_(check(vec![px])));
+        // Wrong onboarder expected.
+        let m = compile(&payer, &ixs, Hash::default()).unwrap();
+        assert!(unsafe_(verify_register(&m, &payer, &attacker)));
     }
 
     /// Real mainnet PlaceMarketOrder (0.04 + 0.01 SOL @ 61.11) from getTransaction.

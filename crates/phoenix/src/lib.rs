@@ -294,7 +294,24 @@ impl Phoenix {
             .await?;
         let ixs = resp.instructions.iter().map(tx::api_ix).collect::<Result<Vec<_>>>()?;
         let (bh, last_valid) = self.rpc.latest_blockhash().await?;
-        Ok(RegisterTx { message: tx::compile(&tx::spk(authority), &ixs, bh)?, trader_pda: resp.trader_pda, last_valid })
+        let message = tx::compile(&tx::spk(authority), &ixs, bh)?;
+        tx::verify_register(&message, &tx::spk(authority), &tx::parse_pk(&resp.trader_onboarder)?)?;
+        Ok(RegisterTx { message, trader_pda: resp.trader_pda, last_valid })
+    }
+
+    /// Simulate the register tx and bound what it takes from `authority` (fee + rent).
+    async fn check_register_cost(&self, m: &solana_message::v0::Message, authority: &solana_pubkey::Pubkey) -> Result<()> {
+        let before = self.rpc.balance(authority).await?;
+        let unsigned = tx::wire(&vec![[0u8; 64]; m.header.num_required_signatures as usize], &tx::message_bytes(m));
+        let (err, after) = self.rpc.simulate_lamports_after(&unsigned, authority).await?;
+        if let Some(e) = err {
+            return Err(tx::map_tx_error(&e, &[]));
+        }
+        let spent = before.saturating_sub(after.unwrap_or(0));
+        if spent > tx::MAX_REGISTER_LAMPORTS {
+            return Err(reject("register_unsafe", format!("register would cost {spent} lamports")));
+        }
+        Ok(())
     }
 
     /// STATE-CHANGING (user pays ~0.04 SOL rent): sign (Approve), hand to Phoenix which adds the
@@ -302,6 +319,7 @@ impl Phoenix {
     pub async fn register(&self, signer: &dyn Signer) -> Result<String> {
         let pk = signer.pubkey();
         let r = self.build_register_tx(&pk).await?;
+        self.check_register_cost(&r.message, &tx::spk(&pk)).await?;
         let (wire, _) = tx::sign_message(&r.message, signer, SignPurpose::Approve).await?;
         #[derive(serde::Deserialize)]
         struct Resp {
