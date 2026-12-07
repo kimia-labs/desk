@@ -30,6 +30,11 @@ const ACCOUNT_MIN_GAP: Duration = Duration::from_secs(3);
 const ACCOUNT_RECONCILE: Duration = Duration::from_secs(60);
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
+const HEALTHY_FOR: Duration = Duration::from_secs(30);
+/// Upper bound on one account refresh (REST 429 retries included).
+const ACCOUNT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+
+type AccountFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Result<desk_model::VenueAccount>>> + Send + 'a>>;
 
 /// Full-jitter exponential backoff. `jitter` in [0, 1).
 pub fn backoff(attempt: u32, jitter: f64) -> Duration {
@@ -205,12 +210,14 @@ pub async fn run(
 ) -> Result<()> {
     let mut attempt = 0u32;
     loop {
-        match session(px, &mut subs, &tx, &mut attempt).await {
+        let started = Instant::now();
+        match session(px, &mut subs, &tx).await {
             Exit::Done => return Ok(()),
             Exit::Reconnect => {
                 if tx.send(status(VenueStatus::Disconnected)).await.is_err() {
                     return Ok(());
                 }
+                attempt = reset_attempt(attempt, started.elapsed());
                 let wait = backoff(attempt, jitter());
                 attempt = attempt.saturating_add(1);
                 tracing::info!(?wait, attempt, "phoenix ws reconnecting");
@@ -223,6 +230,12 @@ pub async fn run(
     }
 }
 
+/// Backoff only resets after a session that stayed up a while; a server that sends one
+/// message and drops must not cause a tight reconnect loop.
+pub fn reset_attempt(attempt: u32, lived: Duration) -> u32 {
+    if lived >= HEALTHY_FOR { 0 } else { attempt }
+}
+
 fn status(s: VenueStatus) -> Event {
     Event::Status { venue: VenueId::Phoenix, status: s }
 }
@@ -231,7 +244,6 @@ async fn session(
     px: &Phoenix,
     subs: &mut watch::Receiver<Vec<Subscription>>,
     tx: &mpsc::Sender<Event>,
-    attempt: &mut u32,
 ) -> Exit {
     let (ws, _) = match tokio_tungstenite::connect_async(&px.cfg.ws_url).await {
         Ok(c) => c,
@@ -250,6 +262,8 @@ async fn session(
     // Account refresh bookkeeping: owners needing a REST re-read, and when we last read.
     let mut dirty: HashSet<Pubkey> = want.owners.clone();
     let mut last_account = Instant::now() - ACCOUNT_RECONCILE;
+    // Runs concurrently with the socket so slow/429'd REST never stalls WS reads.
+    let mut fetching: Option<AccountFetch<'_>> = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -298,16 +312,25 @@ async fn session(
                 if last_account.elapsed() >= ACCOUNT_RECONCILE {
                     dirty.extend(want.owners.iter().copied());
                 }
-                if !dirty.is_empty() && last_account.elapsed() >= ACCOUNT_MIN_GAP {
+                if fetching.is_none() && !dirty.is_empty() && last_account.elapsed() >= ACCOUNT_MIN_GAP {
                     last_account = Instant::now();
-                    // ponytail: inline REST read pauses WS reads ~0.5 s; move to a task if books lag.
-                    for owner in std::mem::take(&mut dirty) {
-                        if !want.owners.contains(&owner) { continue; }
-                        match px.fetch_account(&owner).await {
-                            Ok(a) => emit!(Event::Account(a)),
-                            Err(Error::NotOnboarded) => {}
-                            Err(e) => tracing::warn!(%e, "phoenix account refresh failed"),
+                    let owners: Vec<Pubkey> = std::mem::take(&mut dirty).into_iter().filter(|o| want.owners.contains(o)).collect();
+                    fetching = Some(Box::pin(async move {
+                        let mut out = Vec::with_capacity(owners.len());
+                        for o in owners {
+                            out.push(tokio::time::timeout(ACCOUNT_FETCH_TIMEOUT, px.fetch_account(&o)).await.unwrap_or(Err(Error::Timeout)));
                         }
+                        out
+                    }));
+                }
+            }
+            accounts = async { fetching.as_mut().expect("guarded").await }, if fetching.is_some() => {
+                fetching = None;
+                for r in accounts {
+                    match r {
+                        Ok(a) => emit!(Event::Account(a)),
+                        Err(Error::NotOnboarded) => {}
+                        Err(e) => tracing::warn!(%e, "phoenix account refresh failed"),
                     }
                 }
             }
@@ -317,7 +340,6 @@ async fn session(
                 if !healthy || stale {
                     healthy = true;
                     stale = false;
-                    *attempt = 0;
                     emit!(status(VenueStatus::Ok));
                 }
                 let text = match m {
@@ -479,6 +501,61 @@ mod tests {
         assert_eq!(seen, ["Ok", "phoenix:SOL", "Disconnected", "Ok", "phoenix:SOL", "Disconnected"]);
         for _ in 0..2 {
             assert_eq!(sub_rx.recv().await.unwrap(), r#"{"subscription":{"channel":"marketStatsV2"},"type":"subscribe"}"#);
+        }
+    }
+
+    #[test]
+    fn attempt_resets_only_after_long_session() {
+        assert_eq!(reset_attempt(5, Duration::from_millis(50)), 5);
+        assert_eq!(reset_attempt(5, Duration::from_secs(29)), 5);
+        assert_eq!(reset_attempt(5, HEALTHY_FOR), 0);
+    }
+
+    /// Account REST hangs (server accepts, never answers); tickers must keep flowing.
+    #[tokio::test]
+    async fn slow_account_refresh_does_not_stall_socket() {
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = hang.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(hang.accept().await.unwrap().0);
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let stats = r#"{"channel":"marketStatsV2","stats":[{"symbol":"SOL","timestamp":1,"markPrice":60.0,"prevDayMarkPrice":50.0,"dayVolumeUsd":1.0,"currentFundingRate":0.001,"eightHourFundingRate":0.008}]}"#;
+            loop {
+                if ws.send(Message::Text(stats.into())).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let px = Phoenix::new(crate::Config {
+            ws_url: format!("ws://{addr}"),
+            api_url: format!("http://{api}"),
+            ..Default::default()
+        });
+        let (_keep, srx) = watch::channel(vec![
+            Subscription::Ticker { symbol: "SOL".into() },
+            Subscription::Account { owner: Pubkey([2; 32]) },
+        ]);
+        let (tx, mut rx) = mpsc::channel(64);
+        let count = async {
+            let mut n = 0;
+            while n < 15 {
+                if let Some(Event::Ticker(_)) = rx.recv().await {
+                    n += 1;
+                }
+            }
+        };
+        tokio::select! {
+            _ = run(&px, srx, tx) => panic!("run exited"),
+            r = tokio::time::timeout(Duration::from_secs(4), count) => r.expect("ticker stream stalled behind account REST"),
         }
     }
 
