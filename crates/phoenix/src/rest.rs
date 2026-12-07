@@ -107,8 +107,9 @@ impl Http {
     }
 }
 
+/// Strips the URL: RPC URLs carry API keys (Helius `?api-key=`) and must never reach errors/logs.
 pub fn net_err(e: reqwest::Error) -> Error {
-    if e.is_timeout() { Error::Timeout } else { Error::Network(e.to_string()) }
+    if e.is_timeout() { Error::Timeout } else { Error::Network(e.without_url().to_string()) }
 }
 
 fn http_err(status: u16, body: String) -> Error {

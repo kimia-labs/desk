@@ -602,8 +602,9 @@ pub fn percentile_fee(r: &Value, pct: usize) -> u64 {
     fees[((fees.len() - 1) * pct).div_ceil(100)]
 }
 
+/// Floor at MIN_PRIORITY_FEE unless the user's cap is lower; the cap always wins.
 pub fn clamp_fee(fee: u64, cap: u64) -> u64 {
-    fee.max(MIN_PRIORITY_FEE).min(cap.max(MIN_PRIORITY_FEE))
+    fee.clamp(MIN_PRIORITY_FEE.min(cap), cap)
 }
 
 /// Outcome of a confirm loop.
@@ -963,6 +964,18 @@ pub(crate) mod tests {
         assert!(matches!(map_tx_error(&json!({"InsufficientFundsForRent": {"account_index": 0}}), &ixs), Error::Rejected { code, .. } if code == "InsufficientFundsForRent"));
     }
 
+    /// Keyed RPC URLs must never surface in errors (they end up in toasts and logs).
+    #[tokio::test]
+    async fn rpc_errors_never_leak_api_key() {
+        let rpc = Rpc::new("http://127.0.0.1:9/?api-key=SECRET123");
+        let e = rpc.call("getSlot", json!([])).await.unwrap_err();
+        let s = format!("{e} {e:?}");
+        assert!(!s.contains("SECRET123"), "{s}");
+        let http = crate::rest::Http::new("http://127.0.0.1:9/?api-key=SECRET123&x=", 100.0);
+        let e = http.get::<Value>("y").await.unwrap_err();
+        assert!(!format!("{e} {e:?}").contains("SECRET123"));
+    }
+
     #[test]
     fn priority_fee_parsing() {
         assert_eq!(parse_helius_fee(&json!({"priorityFeeEstimate": 12345.6})), Some(12346));
@@ -972,6 +985,10 @@ pub(crate) mod tests {
         assert_eq!(percentile_fee(&json!([]), 75), MIN_PRIORITY_FEE);
         assert_eq!(clamp_fee(10, 50_000), MIN_PRIORITY_FEE);
         assert_eq!(clamp_fee(1_000_000, 50_000), 50_000);
+        // User cap below the floor (or 0) is honored.
+        assert_eq!(clamp_fee(10, 500), 500);
+        assert_eq!(clamp_fee(9_000, 500), 500);
+        assert_eq!(clamp_fee(9_000, 0), 0);
         assert_eq!(cu_limit(389_505), 467_406);
         assert_eq!(cu_limit(5_000_000), MAX_CU);
     }
