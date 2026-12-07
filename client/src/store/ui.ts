@@ -4,7 +4,7 @@ import type { LinkColor } from "@/store/boards";
 
 /** Something asked an Order ticket to prefill (orderbook price click, event card Buy). */
 export type TicketIntent = {
-  /** tickets on this link group apply it; "none" = every ticket */
+  /** tickets on this link group apply it; "none" = unlinked tickets only */
   link: LinkColor;
   market?: MarketRef;
   price?: number;

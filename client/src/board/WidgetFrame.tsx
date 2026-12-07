@@ -15,7 +15,7 @@ import { VenueLogo } from "@/components/market";
 import { cn } from "@/lib/utils";
 import { formatTimeAgo } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
-import type { MarketRef } from "@/model";
+import type { MarketRef, Venue } from "@/model";
 import { MarketPicker } from "@/board/MarketPicker";
 import { WidgetEmpty, WidgetLoading, useStaleSince } from "@/board/WidgetStates";
 import { LINK_COLORS, useBoards, useWidgetMarket, type LinkColor, type WidgetInstance } from "@/store/boards";
@@ -36,18 +36,31 @@ export function LinkDot({ link, className }: { link: LinkColor; className?: stri
   return <span aria-hidden className={cn("inline-block h-2.5 w-2.5 shrink-0 rounded-full", LINK_DOT[link], className)} />;
 }
 
+/** Own component so only the dot ticks each second, not the whole widget. */
+function StaleDot({ venues }: { venues: Venue[] }) {
+  const now = useNow();
+  const staleSince = useStaleSince(venues, now);
+  if (staleSince === null) return null;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span role="status" aria-label="Stale data" className="h-2 w-2 shrink-0 rounded-full bg-warn" />
+      </TooltipTrigger>
+      <TooltipContent>Last update {formatTimeAgo(staleSince, now)} ago</TooltipContent>
+    </Tooltip>
+  );
+}
+
 type Props = { widget: WidgetInstance; module: AnyWidgetModule };
 
 export function WidgetFrame({ widget, module }: Props) {
   const editMode = useBoards((s) => s.editMode);
   const { updateWidget, removeWidget, setLinkMarket, focusWidget } = useBoards.getState();
   const market = useWidgetMarket(widget);
-  const now = useNow();
   // re-renders every widget once markets arrive (findMarket reads the store non-reactively)
   const ready = useMarket((s) => s.ready);
 
   const venues = module.usesMarket && market ? resolveMarkets(market).map((m) => m.venue) : ALL_VENUES;
-  const staleSince = useStaleSince(venues, now);
 
   const selectMarket = (ref: MarketRef) => {
     if (widget.link === "none") updateWidget(widget.id, { config: { ...widget.config, market: ref } });
@@ -89,14 +102,7 @@ export function WidgetFrame({ widget, module }: Props) {
 
         <span className="truncate text-[12px] text-muted-foreground">{module.title}</span>
 
-        {staleSince !== null && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span role="status" aria-label="Stale data" className="h-2 w-2 shrink-0 rounded-full bg-warn" />
-            </TooltipTrigger>
-            <TooltipContent>Last update {formatTimeAgo(staleSince, now)} ago</TooltipContent>
-          </Tooltip>
-        )}
+        <StaleDot venues={venues} />
 
         <div className="ml-auto flex items-center gap-0.5">
           <Popover>

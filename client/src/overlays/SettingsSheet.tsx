@@ -99,7 +99,10 @@ function WalletTab() {
 
   return (
     <div className="flex flex-col gap-1">
-      <Row label={wallet.kind === "watch_only" ? "Watch-only wallet" : "Local keypair"} hint="Stored in macOS Keychain">
+      <Row
+        label={wallet.kind === "watch_only" ? "Watch-only wallet" : "Local keypair"}
+        hint={wallet.kind === "watch_only" ? "Public key only, can't sign" : "Stored in macOS Keychain"}
+      >
         <Button variant="secondary" size="sm" onClick={copy} aria-label="Copy public key">
           <span className="font-mono">{shortKey(pubkey)}</span> <IconCopy aria-hidden />
         </Button>

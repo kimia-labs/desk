@@ -37,8 +37,6 @@ export type GridItem = { i: string; x: number; y: number; w: number; h: number }
 
 export type Board = { id: string; name: string; widgets: WidgetInstance[]; layout: GridItem[] };
 
-export type Tab = { kind: "board"; id: string } | { kind: "coin"; id: string; market: MarketRef };
-
 type BoardsStore = {
   boards: Board[];
   activeBoardId: string | null;

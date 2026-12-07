@@ -168,11 +168,8 @@ const DEFAULT_CONFIG: WatchlistConfig = {
     { symbol: "ETH", venue: "phoenix" },
     { symbol: "HYPE", venue: "pacifica" },
   ],
-  predictions: [
-    { symbol: "sol-300-mar", venue: "jupiter_predict" },
-    { symbol: "fed-cut-jan", venue: "jupiter_predict" },
-    { symbol: "btc-120k", venue: "jupiter_predict" },
-  ],
+  // prediction ids differ per source; empty tab prompts "Add market"
+  predictions: [],
   tab: "perps",
 };
 
