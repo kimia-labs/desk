@@ -33,8 +33,11 @@ const BACKOFF_MAX_MS: u64 = 30_000;
 const HEALTHY_FOR: Duration = Duration::from_secs(30);
 /// Upper bound on one account refresh (REST 429 retries included).
 const ACCOUNT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// Min gap between market-meta loads kicked by books with unknown units.
+const META_MIN_GAP: Duration = Duration::from_secs(10);
 
 type AccountFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Result<desk_model::VenueAccount>>> + Send + 'a>>;
+type MetaFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 
 /// Full-jitter exponential backoff. `jitter` in [0, 1).
 pub fn backoff(attempt: u32, jitter: f64) -> Duration {
@@ -264,6 +267,10 @@ async fn session(
     let mut last_account = Instant::now() - ACCOUNT_RECONCILE;
     // Runs concurrently with the socket so slow/429'd REST never stalls WS reads.
     let mut fetching: Option<AccountFetch<'_>> = None;
+    // Single-flight meta load; books drop until units cached.
+    let mut meta_fetch: Option<MetaFetch<'_>> = None;
+    let mut need_meta = false;
+    let mut last_meta: Option<Instant> = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -324,6 +331,10 @@ async fn session(
                     }));
                 }
             }
+            r = async { meta_fetch.as_mut().expect("guarded").await }, if meta_fetch.is_some() => {
+                meta_fetch = None;
+                if let Err(e) = r { tracing::warn!(%e, "phoenix market meta load failed"); }
+            }
             accounts = async { fetching.as_mut().expect("guarded").await }, if fetching.is_some() => {
                 fetching = None;
                 for r in accounts {
@@ -348,20 +359,25 @@ async fn session(
                     Message::Close(_) => return Exit::Reconnect,
                     _ => continue,
                 };
-                for e in handle(px, &text, &want, &mut last_book, &mut dirty).await {
+                for e in handle(px, &text, &want, &mut last_book, &mut dirty, &mut need_meta) {
                     emit!(e);
+                }
+                if std::mem::take(&mut need_meta) && meta_fetch.is_none() && last_meta.is_none_or(|t| t.elapsed() >= META_MIN_GAP) {
+                    last_meta = Some(Instant::now());
+                    meta_fetch = Some(Box::pin(px.refresh_meta()));
                 }
             }
         }
     }
 }
 
-async fn handle(
+fn handle(
     px: &Phoenix,
     text: &str,
     want: &Desired,
     last_book: &mut HashMap<String, (u64, u32)>,
     dirty: &mut HashSet<Pubkey>,
+    need_meta: &mut bool,
 ) -> Vec<Event> {
     let Some(msg) = parse(text) else {
         tracing::debug!(len = text.len(), "phoenix ws: unparsed message");
@@ -369,10 +385,13 @@ async fn handle(
     };
     match msg {
         WsMsg::Book { coin, slot, slot_index, bids, asks } => {
+            let Some(u) = px.cached_units(&coin) else {
+                *need_meta = true;
+                return vec![];
+            };
             if !accept_book(last_book, &coin, slot, slot_index) {
                 return vec![];
             }
-            let Some(u) = px.units(&coin).await else { return vec![] };
             let book = book_to_model(&bids, &asks, &u, now_ms());
             vec![Event::Book { market_id: Market::make_id(VenueId::Phoenix, &coin), book }]
         }
@@ -557,6 +576,62 @@ mod tests {
             _ = run(&px, srx, tx) => panic!("run exited"),
             r = tokio::time::timeout(Duration::from_secs(4), count) => r.expect("ticker stream stalled behind account REST"),
         }
+    }
+
+    /// Meta REST hangs; a burst of books must start at most one load and not stall the socket.
+    #[tokio::test]
+    async fn books_without_units_fetch_meta_once() {
+        let hang = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = hang.local_addr().unwrap();
+        let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                held.push(hang.accept().await.unwrap().0);
+                conn_tx.send(()).unwrap();
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            for i in 0..20 {
+                let book = format!(r#"{{"channel":"l2Book","coin":"SOL","timestamp":1,"slot":{i},"slotIndex":0,"bids":[[61.0,1.0]],"asks":[[61.1,1.0]]}}"#);
+                ws.send(Message::Text(book.into())).await.unwrap();
+            }
+            let stats = r#"{"channel":"marketStatsV2","stats":[{"symbol":"SOL","timestamp":1,"markPrice":60.0,"prevDayMarkPrice":50.0,"dayVolumeUsd":1.0,"currentFundingRate":0.001,"eightHourFundingRate":0.008}]}"#;
+            ws.send(Message::Text(stats.into())).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let px = Phoenix::new(crate::Config {
+            ws_url: format!("ws://{addr}"),
+            api_url: format!("http://{api}"),
+            ..Default::default()
+        });
+        let (_keep, srx) = watch::channel(vec![
+            Subscription::Ticker { symbol: "SOL".into() },
+            Subscription::Book { symbol: "SOL".into() },
+        ]);
+        let (tx, mut rx) = mpsc::channel(64);
+        let until_ticker = async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    Event::Ticker(_) => return,
+                    Event::Book { .. } => panic!("book emitted without units"),
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! {
+            _ = run(&px, srx, tx) => panic!("run exited"),
+            r = tokio::time::timeout(Duration::from_secs(4), until_ticker) => r.expect("socket stalled behind meta REST"),
+        }
+        let mut conns = 0;
+        while conn_rx.try_recv().is_ok() {
+            conns += 1;
+        }
+        assert!(conns <= 1, "{conns} meta fetches");
     }
 
     #[tokio::test]

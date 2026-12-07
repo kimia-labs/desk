@@ -135,6 +135,16 @@ impl Phoenix {
         self.meta().await.ok()?.markets.get(symbol).map(ApiMarket::units)
     }
 
+    /// Cached units only; never hits REST (WS hot path).
+    pub(crate) fn cached_units(&self, symbol: &str) -> Option<Units> {
+        self.meta.try_lock().ok()?.as_ref()?.markets.get(symbol).map(ApiMarket::units)
+    }
+
+    /// Loads market metadata into the cache.
+    pub(crate) async fn refresh_meta(&self) -> Result<()> {
+        self.load_meta().await.map(drop)
+    }
+
     /// Exchange account keys, for the collateral builders in [`tx`].
     pub async fn keys(&self) -> Result<Keys> {
         Ok(self.meta().await?.keys.clone())
