@@ -343,18 +343,21 @@ pub(crate) fn open_order(data: &Value, client_id: &str) -> Option<OrderResult> {
 /// Finds `client_id` in `/orders/history` rows.
 pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult> {
     let r = data.as_array()?.iter().find(|r| str_of(r, "client_order_id") == Some(client_id))?;
+    let filled = num(r, "filled_amount").unwrap_or(0.0);
+    // Any fill wins over the terminal state: a partial fill then cancel is still a fill.
     let status = match str_of(r, "order_status") {
         Some("filled") => OrderStatus::Filled,
-        Some("partially_filled") => OrderStatus::PartiallyFilled,
+        _ if filled > 0.0 => OrderStatus::PartiallyFilled,
         Some("cancelled") => OrderStatus::Cancelled,
         Some("rejected") => OrderStatus::Rejected,
-        _ => OrderStatus::Open,
+        Some("open") => OrderStatus::Open,
+        _ => OrderStatus::Pending,
     };
     Some(OrderResult {
         client_id: client_id.to_string(),
         venue_order_id: r.get("order_id").map(id_string),
         status,
-        filled_size: num(r, "filled_amount").unwrap_or(0.0),
+        filled_size: filled,
         avg_price: num(r, "average_filled_price").filter(|p| *p > 0.0),
         tx_signature: None,
         message: str_of(r, "reason").map(str::to_string),
@@ -479,5 +482,13 @@ mod tests {
         assert_eq!(b.status, OrderStatus::Rejected);
         assert_eq!(b.avg_price, None);
         assert_eq!(b.message.as_deref(), Some("self_trade_prevented"));
+        let st = |s: &str, f: &str| {
+            history_order(&json!([{"order_id":1,"client_order_id":"c","order_status":s,"filled_amount":f}]), "c").unwrap().status
+        };
+        assert_eq!(st("cancelled", "0.3"), OrderStatus::PartiallyFilled);
+        assert_eq!(st("open", "0.3"), OrderStatus::PartiallyFilled);
+        assert_eq!(st("cancelled", "0"), OrderStatus::Cancelled);
+        assert_eq!(st("open", "0"), OrderStatus::Open);
+        assert_eq!(st("weird_new_state", "0"), OrderStatus::Pending);
     }
 }
