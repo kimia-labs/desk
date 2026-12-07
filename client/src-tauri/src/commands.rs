@@ -157,6 +157,17 @@ pub async fn phoenix_register(app: S<'_>) -> R<String> {
     Ok(app.phoenix_register().await?)
 }
 
+/// `asset` = "USDC" | "SOL"; `amount` is a decimal string. Returns the tx signature.
+#[tauri::command]
+pub async fn phoenix_deposit(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+    Ok(app.phoenix_funds(true, &asset, amount).await?)
+}
+
+#[tauri::command]
+pub async fn phoenix_withdraw(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+    Ok(app.phoenix_funds(false, &asset, amount).await?)
+}
+
 #[tauri::command]
 pub async fn pacifica_bind_agent(app: S<'_>) -> R<WalletStatus> {
     Ok(app.pacifica_bind_agent().await?)

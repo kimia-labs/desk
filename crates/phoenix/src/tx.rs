@@ -37,7 +37,7 @@ use solana_message::{VersionedMessage, v0};
 use solana_pubkey::Pubkey as SPubkey;
 
 use crate::rest::{ApiMarket, ExchangeKeys, net_err};
-use crate::units::{Round, Units, reject};
+use crate::units::{Round, Units, reject, sol_to_lamports, usdc_to_micro};
 
 pub const MAX_CU: u32 = 1_400_000;
 /// Floor from research §11 (observed fills paid 855–46,794 µlamports/CU).
@@ -381,6 +381,35 @@ pub fn withdraw_sol_ixs(
     Ok(vec![
         create_withdraw_native_sol_ix(p).map_err(ix_err)?.into(),
     ])
+}
+
+/// Collateral ixs for `asset` ("USDC" | "SOL") plus lamports leaving the wallet as the amount.
+pub fn funds_ixs(
+    keys: &Keys,
+    authority: SPubkey,
+    deposit: bool,
+    asset: &str,
+    amount: Decimal,
+) -> Result<(Vec<Instruction>, u64)> {
+    match (asset, deposit) {
+        ("USDC", true) => Ok((
+            deposit_usdc_ixs(keys, authority, usdc_to_micro(amount)?)?,
+            0,
+        )),
+        ("USDC", false) => Ok((
+            withdraw_usdc_ixs(keys, authority, usdc_to_micro(amount)?)?,
+            0,
+        )),
+        ("SOL", true) => {
+            let l = sol_to_lamports(amount)?;
+            Ok((deposit_sol_ixs(keys, authority, l)?, l))
+        }
+        ("SOL", false) => Ok((
+            withdraw_sol_ixs(keys, authority, sol_to_lamports(amount)?)?,
+            0,
+        )),
+        _ => Err(reject("unsupported_asset", asset)),
+    }
 }
 
 // ---------- register (no-referral path) ----------
