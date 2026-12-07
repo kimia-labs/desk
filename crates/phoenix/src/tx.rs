@@ -649,16 +649,50 @@ async fn confirm(rpc: &Rpc, tx: Option<&[u8]>, sig: &str, last_valid: u64, timeo
         if let Ok(h) = rpc.block_height().await
             && h > last_valid
         {
-            // One last look: it may have landed in the final blocks.
-            return match rpc.status(sig).await {
-                Ok(Some((err, _))) => Ok(if err.is_null() { Landed::Ok } else { Landed::Failed(err) }),
-                Ok(None) => Ok(Landed::Expired),
-                Err(e) => Err(Error::Unknown(format!("{sig}: {e}"))),
-            };
+            return after_expiry(rpc, sig).await;
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(Error::Unknown(format!("{sig}: not confirmed in {timeout:?}")));
         }
+    }
+}
+
+const EXPIRY_POLLS: usize = 3;
+
+/// Block height passed `last_valid`. Load-balanced RPC nodes can lag, so look several times
+/// before declaring the tx dead.
+pub async fn after_expiry(rpc: &Rpc, sig: &str) -> Result<Landed> {
+    let mut polls = Vec::with_capacity(EXPIRY_POLLS);
+    for i in 0..EXPIRY_POLLS {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let p = rpc.status(sig).await;
+        let landed = matches!(&p, Ok(Some((_, c))) if c != "processed");
+        polls.push(p);
+        if landed {
+            break;
+        }
+    }
+    expiry_verdict(sig, polls)
+}
+
+/// Any confirmed sighting wins; all clean "not found" = Expired; anything else = Unknown.
+pub fn expiry_verdict(sig: &str, polls: Vec<Result<Option<(Value, String)>>>) -> Result<Landed> {
+    let mut ambiguous = None;
+    for p in polls {
+        match p {
+            Ok(Some((err, conf))) if conf != "processed" => {
+                return Ok(if err.is_null() { Landed::Ok } else { Landed::Failed(err) });
+            }
+            Ok(Some(_)) => ambiguous = Some("seen at processed only".to_string()),
+            Ok(None) => {}
+            Err(e) => ambiguous = Some(e.to_string()),
+        }
+    }
+    match ambiguous {
+        None => Ok(Landed::Expired),
+        Some(why) => Err(Error::Unknown(format!("{sig}: after expiry, {why}"))),
     }
 }
 
@@ -962,6 +996,19 @@ pub(crate) mod tests {
         }
         assert!(matches!(map_tx_error(&json!("BlockhashNotFound"), &ixs), Error::Rejected { code, .. } if code == "BlockhashNotFound"));
         assert!(matches!(map_tx_error(&json!({"InsufficientFundsForRent": {"account_index": 0}}), &ixs), Error::Rejected { code, .. } if code == "InsufficientFundsForRent"));
+    }
+
+    #[test]
+    fn expiry_needs_clean_repeated_not_found() {
+        let none = || Ok(None);
+        assert_eq!(expiry_verdict("s", vec![none(), none(), none()]).unwrap(), Landed::Expired);
+        // A lagging node first, then a node that saw it confirmed.
+        assert_eq!(
+            expiry_verdict("s", vec![none(), Ok(Some((Value::Null, "confirmed".into())))]).unwrap(),
+            Landed::Ok
+        );
+        assert!(matches!(expiry_verdict("s", vec![none(), Err(Error::Timeout), none()]), Err(Error::Unknown(_))));
+        assert!(matches!(expiry_verdict("s", vec![Ok(Some((Value::Null, "processed".into()))), none(), none()]), Err(Error::Unknown(_))));
     }
 
     /// Keyed RPC URLs must never surface in errors (they end up in toasts and logs).
