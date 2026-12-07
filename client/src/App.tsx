@@ -29,8 +29,9 @@ export default function App() {
   const requestCloseBoard = useCallback((id: string) => setClosingBoardId(id), []);
   useShortcuts(requestCloseBoard);
 
+  useEffect(() => startMockFeed(), []);
+
   useEffect(() => {
-    startMockFeed();
     if (useBoards.persist.hasHydrated()) seedDefaultBoard();
     return useBoards.persist.onFinishHydration(seedDefaultBoard);
   }, []);

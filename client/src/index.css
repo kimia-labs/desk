@@ -214,7 +214,19 @@
 }
 
 /* Drop target while dragging/resizing. */
+/* Calmer drag: neighbours glide aside (RGL default is 200ms ease); held widget lifts. */
+.react-grid-layout .react-grid-item.cssTransforms {
+  transition-duration: 320ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+.react-grid-layout .react-grid-item.react-draggable-dragging {
+  z-index: 30;
+  opacity: 0.92;
+  box-shadow: 0 18px 40px -12px rgb(0 0 0 / 0.6);
+  border-radius: var(--radius-panel);
+}
 .react-grid-item.react-grid-placeholder {
+  transition-duration: 180ms;
   background: var(--color-up);
   opacity: 0.15;
   border-radius: var(--radius-panel);

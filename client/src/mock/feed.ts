@@ -100,12 +100,10 @@ export function reconnectVenue(venue: Venue) {
   setTimeout(() => setFeed(venue, { status: "live", updatedAt: Date.now() }), FIRST_DATA_MS);
 }
 
-let started = false;
-
-export function startMockFeed() {
-  if (started) return;
-  started = true;
-  setTimeout(() => {
+/** Starts the feed; returns stop(). App runs it in an effect so hot reload / StrictMode restart it cleanly. */
+export function startMockFeed(): () => void {
+  let interval: ReturnType<typeof setInterval> | undefined;
+  const boot = setTimeout(() => {
     const now = Date.now();
     useMarket.setState({
       tickers: Object.fromEntries(MARKETS.map((m) => [m.id, initialTicker(m)])),
@@ -118,6 +116,10 @@ export function startMockFeed() {
       },
     });
     let count = 1;
-    setInterval(() => tick(count++), TICK_MS);
+    interval = setInterval(() => tick(count++), TICK_MS);
   }, FIRST_DATA_MS);
+  return () => {
+    clearTimeout(boot);
+    clearInterval(interval);
+  };
 }

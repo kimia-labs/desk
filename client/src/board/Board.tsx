@@ -1,4 +1,4 @@
-import ReactGridLayout, { noCompactor, useContainerWidth } from "react-grid-layout";
+import ReactGridLayout, { useContainerWidth, type Compactor, type LayoutItem } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
 import { AnimatePresence, motion } from "motion/react";
@@ -15,7 +15,43 @@ const GRID = { cols: 12, margin: [8, 8] as [number, number], containerPadding: [
 const ROW_HEIGHT = 32;
 const ROW_HEIGHT_COMPACT = 28;
 
-const RESIZE_HANDLES = ["s", "e", "w", "n", "se", "sw", "ne", "nw"] as const;
+const overlaps = (a: LayoutItem, b: LayoutItem) =>
+  a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+/**
+ * Stored layout = each widget's home spot (where the user last put it), ordered last-placed first.
+ * Homes may overlap; what's shown is resolved here. RGL calls compact() mid-gesture with
+ * already-shifted positions, so it reads homes from this map, not from its argument.
+ */
+let homes = new Map<string, LayoutItem>();
+let activeId: string | null = null;
+
+/**
+ * Free placement without overlap: widgets stay where put (no pull-up into gaps).
+ * The widget being dragged/resized wins, then the most recently placed; anything it would cover
+ * is pushed down only for as long as it's covered, then returns to its home.
+ * (RGL's noCompactor skips collision resolution entirely → widgets stacked on each other.)
+ */
+const pushDownCompactor: Compactor = {
+  type: null,
+  allowOverlap: false,
+  compact(layout) {
+    const rank = (l: LayoutItem) => (l.i === activeId ? -1 : [...homes.keys()].indexOf(l.i));
+    const order = [...layout].sort((a, b) => rank(a) - rank(b));
+    const placed: LayoutItem[] = [];
+    for (const item of order) {
+      const home = item.i === activeId ? item : { ...item, ...pick(homes.get(item.i) ?? item) };
+      const next = { ...home };
+      while (placed.some((p) => overlaps(p, next))) next.y += 1;
+      placed.push(next);
+    }
+    return layout.map((l) => placed.find((p) => p.i === l.i)!);
+  },
+};
+
+const pick = ({ i, x, y, w, h }: LayoutItem): GridItem => ({ i, x, y, w, h });
+
+const RESIZE_HANDLES =["s", "e", "w", "n", "se", "sw", "ne", "nw"] as const;
 
 export function Board() {
   const board = useActiveBoard();
@@ -36,9 +72,17 @@ function Grid({ board }: { board: BoardModel }) {
     return { ...item, minW: min?.w, minH: min?.h };
   });
 
-  // RGL reports extra keys (minW, moved…); store only position.
-  const saveLayout = (next: readonly GridItem[]) =>
-    useBoards.getState().setLayout(next.map(({ i, x, y, w, h }) => ({ i, x, y, w, h })));
+  homes = new Map(board.layout.map((l) => [l.i, l]));
+
+  const begin = (_: unknown, item: LayoutItem | null) => {
+    activeId = item?.i ?? null;
+  };
+  // Only the moved widget gets a new home (and top priority); others keep theirs.
+  const place = (_: unknown, __: unknown, item: LayoutItem | null) => {
+    activeId = null;
+    if (!item) return;
+    useBoards.getState().setLayout([pick(item), ...board.layout.filter((l) => l.i !== item.i)]);
+  };
 
   return (
     <div ref={containerRef} className="relative min-h-0 flex-1 overflow-y-auto pb-2">
@@ -49,9 +93,11 @@ function Grid({ board }: { board: BoardModel }) {
           gridConfig={{ ...GRID, rowHeight: compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT }}
           dragConfig={{ enabled: editMode, handle: ".widget-drag-handle", cancel: "button, input, [role=menuitem]" }}
           resizeConfig={{ enabled: editMode, handles: [...RESIZE_HANDLES] }}
-          // free placement: widgets stay where dropped (no pull-up into gaps), still never overlap
-          compactor={noCompactor}
-          onLayoutChange={saveLayout}
+          compactor={pushDownCompactor}
+          onDragStart={begin}
+          onResizeStart={begin}
+          onDragStop={place}
+          onResizeStop={place}
         >
           {board.widgets.map((widget) => {
             const module = REGISTRY[widget.type];
