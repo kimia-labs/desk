@@ -438,6 +438,58 @@ mod tests {
             r#"{"subscription":{"channel":"l2Book","coin":"SOL"},"type":"subscribe"}"#);
     }
 
+    /// Fake server: each connection reads the subscribe frame, sends one stats message, then
+    /// drops. `run` must report Ok -> Ticker -> Disconnected, reconnect, resubscribe, repeat.
+    #[tokio::test]
+    async fn reconnects_and_resubscribes_against_fake_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sub_tx, mut sub_rx) = mpsc::channel::<String>(8);
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+                if let Some(Ok(Message::Text(t))) = ws.next().await {
+                    sub_tx.send(t.to_string()).await.unwrap();
+                }
+                let stats = r#"{"channel":"marketStatsV2","stats":[{"symbol":"SOL","timestamp":1,"markPrice":60.0,"prevDayMarkPrice":50.0,"dayVolumeUsd":1.0,"currentFundingRate":0.001,"eightHourFundingRate":0.008}]}"#;
+                ws.send(Message::Text(stats.into())).await.unwrap();
+                drop(ws);
+            }
+        });
+        let px = Phoenix::new(crate::Config { ws_url: format!("ws://{addr}"), ..Default::default() });
+        let (_keep, srx) = watch::channel(vec![Subscription::Ticker { symbol: "SOL".into() }]);
+        let (tx, mut rx) = mpsc::channel(32);
+        let check = async {
+            let mut seen = Vec::new();
+            while seen.len() < 6 {
+                match rx.recv().await.unwrap() {
+                    Event::Status { status, .. } => seen.push(format!("{status:?}")),
+                    Event::Ticker(t) => seen.push(t.market_id),
+                    _ => {}
+                }
+            }
+            seen
+        };
+        let seen = tokio::select! {
+            _ = run(&px, srx, tx) => panic!("run exited"),
+            s = tokio::time::timeout(Duration::from_secs(10), check) => s.unwrap(),
+        };
+        assert_eq!(seen, ["Ok", "phoenix:SOL", "Disconnected", "Ok", "phoenix:SOL", "Disconnected"]);
+        for _ in 0..2 {
+            assert_eq!(sub_rx.recv().await.unwrap(), r#"{"subscription":{"channel":"marketStatsV2"},"type":"subscribe"}"#);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_returns_when_subs_sender_dropped() {
+        let px = Phoenix::new(crate::Config { ws_url: "ws://127.0.0.1:9".into(), ..Default::default() });
+        let (stx, srx) = watch::channel(vec![]);
+        let (tx, _rx) = mpsc::channel(8);
+        drop(stx);
+        tokio::time::timeout(Duration::from_secs(5), run(&px, srx, tx)).await.unwrap().unwrap();
+    }
+
     #[test]
     fn book_guard_drops_old_and_equal() {
         let mut m = HashMap::new();
