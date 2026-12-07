@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import { IconAlertTriangle, IconWallet } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { STATUS_DOT } from "@/components/market";
+import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type Venue } from "@/model";
 import { retryVenue } from "@/data/connect";
 import { hasWallet, useAccount } from "@/store/account";
@@ -58,9 +60,30 @@ export function NeedsWallet({ action = "see your account" }: { action?: string }
   );
 }
 
-/** Shows loading / error until every venue feed the widget needs is live. */
-export function FeedGate({ venues, children }: { venues: Venue[]; children: ReactNode }) {
+/**
+ * Shows loading / error until every venue feed the widget needs is live.
+ * `partial`: multi-venue widgets render as soon as one venue is live, flagging broken venues per row.
+ */
+export function FeedGate({ venues, partial, children }: { venues: Venue[]; partial?: boolean; children: ReactNode }) {
   const feeds = useMarket((s) => s.feeds);
+  if (partial) {
+    if (!venues.some((v) => feeds[v].status === "live") && venues.some((v) => feeds[v].status === "loading")) return <WidgetLoading />;
+    const down = venues.filter((v) => feeds[v].status === "error");
+    return (
+      <div className="flex h-full flex-col">
+        {down.map((v) => (
+          <div key={v} role="alert" className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-[12px] text-muted-foreground">
+            <span className={cn("h-2 w-2 rounded-full", STATUS_DOT.disconnected)} aria-hidden />
+            <span className="min-w-0 flex-1">{VENUE_LABEL[v]} feed disconnected.</span>
+            <Button size="xs" variant="secondary" onClick={() => retryVenue(v)}>
+              Retry
+            </Button>
+          </div>
+        ))}
+        <div className="min-h-0 flex-1">{children}</div>
+      </div>
+    );
+  }
   const broken = venues.find((v) => feeds[v].status === "error");
   if (broken) {
     return <WidgetError message={`${VENUE_LABEL[broken]} feed disconnected.`} onRetry={() => retryVenue(broken)} />;

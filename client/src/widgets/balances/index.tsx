@@ -1,4 +1,4 @@
-import { VenueLogo } from "@/components/market";
+import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { FeedGate, WalletGate } from "@/board/WidgetStates";
 import { formatSignedUsd, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -9,13 +9,6 @@ import type { WidgetModule } from "@/widgets/types";
 type Config = Record<string, never>;
 
 const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
-
-const STATUS_DOT: Record<VenueStatus, string> = {
-  ok: "bg-pos",
-  stale: "bg-warn",
-  disconnected: "bg-neutral-500",
-  needs_key: "bg-up",
-};
 
 const STATUS_LABEL: Record<VenueStatus, string> = {
   ok: "Connected",
@@ -109,7 +102,7 @@ const balances: WidgetModule<Config> = {
   Settings: () => <p className="text-[12px] text-muted-foreground">No options.</p>,
   View: () => (
     <WalletGate action="see balances">
-      <FeedGate venues={ALL_VENUES}>
+      <FeedGate venues={ALL_VENUES} partial>
         <Balances />
       </FeedGate>
     </WalletGate>
