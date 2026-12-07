@@ -5,7 +5,6 @@ import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
@@ -92,7 +91,6 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const [unit, setUnit] = useState<"base" | "usd">("base");
   const [leverage, setLeverage] = useState(5);
   const [reduceOnly, setReduceOnly] = useState(false);
-  const [tpsl, setTpsl] = useState(false);
   const [amountInput, setAmountInput] = useState("");
   const [reviewOpen, setReviewOpen] = useState(false);
   // One order at a time. "checking" = venue never confirmed (ErrorDto unknown): it may have
@@ -422,17 +420,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 </SelectContent>
               </Select>
             </div>
-            <div className="flex items-center gap-3">
-              <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
-              <CheckField id={`${id}-tpsl`} label="TP/SL" checked={tpsl} onChange={setTpsl} />
-            </div>
+            <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
           </div>
-          {tpsl && (
-            <div className="grid grid-cols-2 gap-2">
-              <Input aria-label="Take profit price" placeholder="TP price" inputMode="decimal" className="h-8 font-mono" />
-              <Input aria-label="Stop loss price" placeholder="SL price" inputMode="decimal" className="h-8 font-mono" />
-            </div>
-          )}
         </>
       )}
 
