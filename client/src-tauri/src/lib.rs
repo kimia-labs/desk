@@ -1,8 +1,130 @@
+mod app;
+mod commands;
+mod dto;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use desk_jup_predict::JupPredict;
+use desk_model::{Pubkey, Result, Signer, Venue};
+use desk_pacifica::Pacifica;
+use desk_phoenix::Phoenix;
+use tauri::Manager;
+
+use app::{App, Setup};
+
+const PUBLIC_RPC: &str = "https://api.mainnet-beta.solana.com";
+
+/// Helius URL baked in at build time (`HELIUS_RPC_URL`). Contains the key: never log it.
+fn rpc_url() -> String {
+    match option_env!("HELIUS_RPC_URL") {
+        Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
+        _ => {
+            tracing::warn!("HELIUS_RPC_URL not set at build time; using the public mainnet RPC (rate limited)");
+            PUBLIC_RPC.to_owned()
+        }
+    }
+}
+
+struct Live {
+    pacifica: Arc<Pacifica>,
+    phoenix: Arc<Phoenix>,
+    jupiter: Arc<JupPredict>,
+}
+
+#[async_trait]
+impl Setup for Live {
+    async fn phoenix_register(&self, main: &dyn Signer) -> Result<String> {
+        self.phoenix.register(main).await
+    }
+    async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
+        self.pacifica.bind_agent_wallet(main, agent).await
+    }
+    fn pacifica_main(&self, main: Option<Pubkey>) {
+        self.pacifica.set_main_account(main);
+    }
+    async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>> {
+        self.jupiter.claim(position, main).await
+    }
+}
+
+fn build_app(dir: PathBuf) -> Arc<App> {
+    let rpc = rpc_url();
+    let pacifica = Arc::new(Pacifica::new(desk_pacifica::Config {
+        rpc_url: Some(rpc.clone()),
+        state_dir: Some(dir.clone()),
+        ..Default::default()
+    }));
+    let phoenix = Arc::new(Phoenix::new(desk_phoenix::Config {
+        rpc_url: rpc.clone(),
+        state_dir: Some(dir.clone()),
+        ..Default::default()
+    }));
+    // Keyless: requests come from the user's IP.
+    let jupiter = Arc::new(JupPredict::new(desk_jup_predict::Config {
+        state_dir: Some(dir.clone()),
+        ..desk_jup_predict::Config::new(rpc)
+    }));
+    let venues: Vec<Arc<dyn Venue>> = vec![pacifica.clone(), phoenix.clone(), jupiter.clone()];
+    App::new(venues, Box::new(Live { pacifica, phoenix, jupiter }), desk_signer::Keystore::keychain(), dir)
+}
+
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    init_tracing();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::new().build())
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let core = build_app(dir);
+            let c = core.clone();
+            tauri::async_runtime::spawn(async move { c.start() });
+            app.manage(core);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::stream_open,
+            commands::stream_set,
+            commands::markets,
+            commands::tickers,
+            commands::events,
+            commands::book,
+            commands::candles,
+            commands::account,
+            commands::desk,
+            commands::place_order,
+            commands::cancel_order,
+            commands::order_status,
+            commands::wallet_status,
+            commands::wallet_create,
+            commands::wallet_import,
+            commands::wallet_watch,
+            commands::wallet_export,
+            commands::wallet_delete,
+            commands::security_get,
+            commands::security_set,
+            commands::phoenix_register,
+            commands::pacifica_bind_agent,
+            commands::jupiter_claim,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|handle, ev| {
+            if let tauri::RunEvent::Exit = ev
+                && let Some(app) = handle.try_state::<Arc<App>>()
+            {
+                app.lock();
+            }
+        });
 }
