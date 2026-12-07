@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Which venue. Serialized as "pacifica" | "phoenix" | "jupiter_predict".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum VenueId {
     Pacifica,
     Phoenix,
@@ -11,6 +12,7 @@ pub enum VenueId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum VenueStatus {
     Ok,
     Stale,
@@ -20,6 +22,7 @@ pub enum VenueStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum MarketKind {
     Perp,
     Prediction,
@@ -29,6 +32,7 @@ pub enum MarketKind {
 /// Perps: long | short. Predictions: the outcome held, yes | no.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Side {
     Long,
     Short,
@@ -38,6 +42,7 @@ pub enum Side {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Position {
     pub venue: VenueId,
     pub kind: MarketKind,
@@ -62,6 +67,7 @@ pub struct Position {
 /// A resting (perps) or pending (Jupiter Predict) order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct OpenOrder {
     pub venue: VenueId,
     pub symbol: String,
@@ -85,6 +91,7 @@ pub struct OpenOrder {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct VenueAccount {
     pub venue: VenueId,
     pub status: VenueStatus,
@@ -103,6 +110,7 @@ pub struct VenueAccount {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Desk {
     pub total_equity_usd: f64,
     pub u_pnl: f64,
@@ -111,6 +119,7 @@ pub struct Desk {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Market {
     /// Unique: "{venue}:{symbol}".
     pub id: String,
@@ -152,6 +161,7 @@ impl VenueId {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Ticker {
     pub market_id: String,
     /// Perps: USD. Predictions: Yes price 0–1.
@@ -178,6 +188,7 @@ pub struct Ticker {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Level {
     pub price: f64,
     pub size: f64,
@@ -186,6 +197,7 @@ pub struct Level {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Book {
     /// Best first.
     pub bids: Vec<Level>,
@@ -197,6 +209,7 @@ pub struct Book {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Candle {
     /// Unix seconds, bar open.
     pub time: i64,
@@ -209,6 +222,7 @@ pub struct Candle {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PredictionOutcome {
     pub market_id: String,
     pub label: String,
@@ -216,6 +230,7 @@ pub struct PredictionOutcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct PredictionEvent {
     pub id: String,
     pub title: String,
@@ -277,6 +292,7 @@ mod tests {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NewsItem {
     pub id: String,
     pub source: String,

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 /// Predictions: Buy / Sell shares of `OrderRequest::outcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OrderSide {
     Buy,
     Sell,
@@ -12,6 +13,7 @@ pub enum OrderSide {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum TimeInForce {
     Gtc,
     Ioc,
@@ -20,24 +22,34 @@ pub enum TimeInForce {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OrderKind {
     /// `slippage_bps` ignored where the venue sets price itself (Jupiter Predict).
-    Market { slippage_bps: Option<u32> },
-    Limit { price: Decimal, tif: TimeInForce },
+    Market {
+        #[cfg_attr(feature = "ts", ts(optional = nullable))]
+        slippage_bps: Option<u32>,
+    },
+    Limit {
+        #[cfg_attr(feature = "ts", ts(type = "string"))]
+        price: Decimal,
+        tif: TimeInForce,
+    },
 }
 
 /// Venues round to their tick/lot; a request that can't be rounded safely is rejected locally.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "unit", content = "value", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum Size {
     /// Perps: base units (SOL). Predictions: shares.
-    Base(Decimal),
+    Base(#[cfg_attr(feature = "ts", ts(type = "string"))] Decimal),
     /// Notional in USD (prediction buys).
-    Usd(Decimal),
+    Usd(#[cfg_attr(feature = "ts", ts(type = "string"))] Decimal),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields = nullable))]
 pub struct OrderRequest {
     /// Set by the app, unique per order. Used to reconcile after `Error::Unknown`.
     pub client_id: String,
@@ -55,6 +67,7 @@ pub struct OrderRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub enum OrderStatus {
     Filled,
     PartiallyFilled,
@@ -68,6 +81,7 @@ pub enum OrderStatus {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct OrderResult {
     pub client_id: String,
     pub venue_order_id: Option<String>,

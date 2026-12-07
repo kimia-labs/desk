@@ -5,6 +5,8 @@ mod dto;
 mod lifecycle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ts;
 
 use std::path::PathBuf;
 use std::sync::Arc;

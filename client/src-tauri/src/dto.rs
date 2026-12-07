@@ -3,8 +3,9 @@
 use desk_model::{Book, Candle, Desk, Error, Event, Ticker, VenueAccount, VenueId, VenueStatus};
 use desk_signer::TouchIdMode;
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
     Network,
@@ -23,8 +24,9 @@ pub enum ErrorKind {
 }
 
 /// Every command's error.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
 pub struct ErrorDto {
     pub kind: ErrorKind,
     pub message: String,
@@ -56,7 +58,7 @@ impl From<Error> for ErrorDto {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum WalletKind {
     None,
@@ -66,8 +68,9 @@ pub enum WalletKind {
     WatchOnly,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
 pub struct WalletStatus {
     pub kind: WalletKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +81,7 @@ pub struct WalletStatus {
 }
 
 /// Touch ID frequency. JSON: `{"mode":"every_trade"}` | `{"mode":"window","minutes":15}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SecurityMode {
     EveryTrade,
@@ -105,14 +108,14 @@ impl From<SecurityMode> for TouchIdMode {
 }
 
 /// `"merged"` in a book subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Merged {
     Merged,
 }
 
 /// A venue, or `"merged"` (all perp venues).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 pub enum BookVenue {
     Venue(VenueId),
@@ -121,7 +124,7 @@ pub enum BookVenue {
 
 /// One UI stream subscription. `stream_set` takes the full desired list.
 /// Accounts need no subscription: they stream for the current wallet on every venue.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Sub {
     Ticker { venue: VenueId, symbol: String },
@@ -131,8 +134,10 @@ pub enum Sub {
         venue: BookVenue,
         symbol: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         depth: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         venues: Option<Vec<VenueId>>,
     },
     /// `interval`: "1m" "5m" "15m" "1h" "4h" "1d".
@@ -140,7 +145,7 @@ pub enum Sub {
 }
 
 /// Stream message. JSON: `{"type": "...", "data": ...}`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum StreamEvent {
     Ticker(Ticker),
@@ -153,14 +158,14 @@ pub enum StreamEvent {
     Desk(Desk),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct BookUpdate {
     pub market_id: String,
     pub book: Book,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CandleUpdate {
     pub market_id: String,
@@ -168,7 +173,7 @@ pub struct CandleUpdate {
     pub candle: Candle,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusUpdate {
     pub venue: VenueId,
