@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use desk_model::{
-    Book, Candle, Error, Level, Market, MarketKind, Position, Result, Side, VenueAccount, VenueId,
-    VenueStatus,
+    Book, Candle, Error, Level, Market, MarketKind, OpenOrder, OrderSide, OrderStatus, Position,
+    Result, Side, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde::de::DeserializeOwned;
@@ -326,6 +326,9 @@ pub struct OrderGroup {
 #[serde(rename_all = "camelCase")]
 pub struct ApiOrder {
     pub order_sequence_number: String,
+    /// "bid" | "ask"; default so a shape change skips orders, not the whole account.
+    #[serde(default)]
+    pub side: String,
     pub price_ticks: String,
     pub size_remaining_lots: String,
     #[serde(default)]
@@ -380,7 +383,11 @@ pub fn account_to_model(
     }
     let (mut equity, mut upnl, mut collateral, mut avail, mut used) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let mut positions = Vec::new();
+    let mut open_orders = Vec::new();
     for sub in &snap.subaccounts {
+        if sub.subaccount_index == 0 {
+            open_orders.extend(sub_open_orders(sub, units));
+        }
         collateral += int(&sub.collateral)? as f64 / 1e6;
         if let Some(m) = &sub.margin {
             equity += m.portfolio_value.f();
@@ -436,33 +443,46 @@ pub fn account_to_model(
         equity_usd: equity,
         u_pnl: upnl,
         positions,
-        // ponytail: resting orders available via `open_orders()`, not mapped yet (widget post-v1).
-        open_orders: vec![],
+        open_orders,
         collateral_usd: Some(collateral),
         available_usd: Some(avail),
         margin_used_usd: Some(used),
     })
 }
 
-/// Resting orders of the cross subaccount: (symbol, price_ticks, sequence, remaining lots).
-pub fn open_orders(st: &TraderStateResponse) -> Vec<(String, u64, u64, u64)> {
+/// Resting orders; `venue_order_id` = "{priceTicks}:{seq}" (what `cancel_ix` parses).
+fn sub_open_orders(sub: &Subaccount, units: &HashMap<String, Units>) -> Vec<OpenOrder> {
     let mut out = Vec::new();
-    for sub in st
-        .snapshot
-        .subaccounts
-        .iter()
-        .filter(|s| s.subaccount_index == 0)
-    {
-        for g in &sub.orders {
-            for o in &g.orders {
-                if let (Ok(p), Ok(s), Ok(r)) = (
-                    o.price_ticks.parse(),
-                    o.order_sequence_number.parse(),
-                    o.size_remaining_lots.parse(),
-                ) {
-                    out.push((g.symbol.clone(), p, s, r));
-                }
-            }
+    for g in &sub.orders {
+        let Some(u) = units.get(&g.symbol) else {
+            tracing::warn!(symbol = %g.symbol, "order in unknown market");
+            continue;
+        };
+        for o in &g.orders {
+            let side = match o.side.as_str() {
+                "bid" => OrderSide::Buy,
+                "ask" => OrderSide::Sell,
+                _ => continue,
+            };
+            let (Ok(ticks), Ok(seq), Ok(lots)) = (
+                o.price_ticks.parse(),
+                o.order_sequence_number.parse::<u64>(),
+                o.size_remaining_lots.parse(),
+            ) else {
+                continue;
+            };
+            out.push(OpenOrder {
+                venue: VenueId::Phoenix,
+                symbol: g.symbol.clone(),
+                side,
+                outcome: None,
+                price: u.ticks_to_price(ticks).to_f64(),
+                size: u.lots_to_size(lots).to_f64().unwrap_or(0.0),
+                status: OrderStatus::Open,
+                venue_order_id: format!("{ticks}:{seq}"),
+                client_id: None,
+                created_at: None,
+            });
         }
     }
     out
@@ -575,7 +595,8 @@ mod tests {
             "orders":[{"symbol":"SOL","orders":[{"orderSequenceNumber":"42","side":"bid","orderType":"limit","priceTicks":"6000","priceUsd":"60","sizeRemainingLots":"5","initialSizeLots":"5","reduceOnly":false,"status":"open"}]}],
             "margin":{"effectiveCollateral":{"value":77139272,"decimals":6,"ui":"77.139272"},"unrealizedPnl":{"value":-123122,"decimals":6,"ui":"-0.123122"},"portfolioValue":{"value":77139272,"decimals":6,"ui":"77.139272"},"initialMargin":{"value":22011263,"decimals":6,"ui":"22.011263"},"riskState":"healthy","riskTier":"safe",
               "positions":{"AAPL":{"positionValue":{"value":-695640,"decimals":6,"ui":"-0.695640"},"positionInitialMargin":{"value":34782,"decimals":6,"ui":"0.034782"},"initialMargin":{"value":34782,"decimals":6,"ui":"0.034782"},"maintenanceMargin":{"value":17391,"decimals":6,"ui":"0.017391"},"backstopMargin":{"value":6956,"decimals":6,"ui":"0.006956"},"limitOrderMargin":{"value":0,"decimals":6,"ui":"0"},"liquidationPrice":{"value":32608140,"decimals":3,"ui":"32608.140"}}}}},
-           {"subaccountIndex":1,"sequence":0,"collateral":"1598304"}]}}"#;
+           {"subaccountIndex":1,"sequence":0,"collateral":"1598304",
+            "orders":[{"symbol":"SOL","orders":[{"orderSequenceNumber":"7","side":"ask","priceTicks":"7000","sizeRemainingLots":"1"}]}]}]}}"#;
         let st: TraderStateResponse = serde_json::from_str(j).unwrap();
         let a = account_to_model(&st, &units()).unwrap();
         assert!((a.collateral_usd.unwrap() - (77.262394 + 1.598304)).abs() < 1e-9);
@@ -588,6 +609,15 @@ mod tests {
         assert!((p.mark - 347.82).abs() < 1e-9);
         assert!((p.u_pnl + 0.0003).abs() < 1e-9);
         assert!((p.liq_px.unwrap() - 32608.14).abs() < 1e-9);
-        assert_eq!(open_orders(&st), vec![("SOL".to_string(), 6000, 42, 5)]);
+        let o = &a.open_orders[0];
+        assert_eq!(a.open_orders.len(), 1);
+        assert_eq!(
+            (o.side, o.price, o.size),
+            (OrderSide::Buy, Some(60.0), 0.05)
+        );
+        assert_eq!(
+            (o.status, o.venue_order_id.as_str()),
+            (OrderStatus::Open, "6000:42")
+        );
     }
 }
