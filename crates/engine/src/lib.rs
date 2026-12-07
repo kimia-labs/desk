@@ -35,11 +35,15 @@ impl Accounts {
         }
     }
 
-    /// Replace a venue's snapshot. Returns true if anything changed.
-    pub fn set_account(&mut self, acct: VenueAccount) -> bool {
+    /// Replace a venue's snapshot, keeping its status. Returns true if anything changed.
+    pub fn set_account(&mut self, mut acct: VenueAccount) -> bool {
         match self.venues.iter_mut().find(|a| a.venue == acct.venue) {
-            Some(a) if *a == acct => false,
             Some(a) => {
+                // snapshots always say Ok; status comes only from set_status
+                acct.status = a.status;
+                if *a == acct {
+                    return false;
+                }
                 *a = acct;
                 true
             }
@@ -117,6 +121,14 @@ mod tests {
         assert_eq!(d.u_pnl, 3.5);
         assert_eq!(d.venues.iter().map(|v| v.venue).collect::<Vec<_>>(), vec![Pacifica, Phoenix, JupiterPredict]);
         assert_eq!(d.venues[1].status, VenueStatus::Disconnected);
+    }
+
+    #[test]
+    fn snapshot_keeps_status() {
+        let mut a = Accounts::new(&[Pacifica], VenueStatus::Disconnected);
+        assert!(a.set_status(Pacifica, VenueStatus::Stale));
+        assert!(a.set_account(acct(Pacifica, 1.0, 0.0)));
+        assert_eq!(a.desk().venues[0].status, VenueStatus::Stale);
     }
 
     #[test]

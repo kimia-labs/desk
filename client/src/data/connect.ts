@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import type { Candle, Desk, Market, StreamEvent, Sub, Venue, VenueAccount } from "@/model";
 import { initSource, source, type DataSourceKind } from "@/data/source";
 import { setWallet, useAccount } from "@/store/account";
-import { VENUES, useMarket, type Feed } from "@/store/market";
+import { STALE_AFTER_MS, VENUES, useMarket, type Feed } from "@/store/market";
 
 // Starts the active DataSource and pipes its stream into the stores.
 
@@ -58,6 +58,11 @@ function flush() {
     } else if (e.type === "status") {
       if (e.data.status === "disconnected") touch(e.data.venue, { status: "error" });
       else if (e.data.status === "ok") touch(e.data.venue, { status: "live", updatedAt: now });
+      else if (e.data.status === "stale") {
+        // age feed past cutoff so it reads stale now; needs_key is wallet state, desk carries it
+        const f = feeds[e.data.venue];
+        if (f?.status === "live") touch(e.data.venue, { updatedAt: Math.min(f.updatedAt, now - STALE_AFTER_MS - 1) });
+      }
     } else if (e.type === "desk") {
       desk = e.data;
     } else if (e.type === "account") {
