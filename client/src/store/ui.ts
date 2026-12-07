@@ -15,7 +15,7 @@ export type TicketIntent = {
 type TouchIdRequest = { reason: string; resolve: (ok: boolean) => void };
 
 /** What a venue said it won't do for us this session (from order errors). */
-export type VenueGate = "geo_blocked" | "not_onboarded";
+export type VenueGate = "geo_blocked" | "not_onboarded" | "beta_required";
 
 type UiStore = {
   commandOpen: boolean;

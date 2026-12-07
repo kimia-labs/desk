@@ -9,6 +9,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
+import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
@@ -226,6 +227,12 @@ function VenuesTab() {
         <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={approvePacificaKey}>
           {wallet.pacificaAgent ? "Re-approve" : "Approve trading key"}
         </Button>
+      </Row>
+      <Row
+        label="Pacifica beta code"
+        hint={gates.pacifica === "beta_required" ? "Pacifica says this wallet needs beta access" : "Only if Pacifica asks for one"}
+      >
+        <PacificaBetaCode disabled={!canSign} />
       </Row>
       <Row label="Pacifica deposit" hint="USDC collateral for Pacifica perps">
         <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={depositPacifica}>

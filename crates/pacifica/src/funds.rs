@@ -178,6 +178,26 @@ impl Pacifica {
         .map(drop)
     }
 
+    /// Redeem a beta access code (`claim_access_code`); clears `beta_access_required`.
+    pub async fn claim_access_code(&self, main: &dyn Signer, code: &str) -> Result<()> {
+        let code = code.trim();
+        if code.is_empty() {
+            return Err(Error::Rejected {
+                code: "local_access_code".into(),
+                message: "empty access code".into(),
+            });
+        }
+        self.main_post(
+            main,
+            "/whitelist/claim",
+            "claim_access_code",
+            obj(json!({ "code": code })),
+            SignPurpose::Approve,
+        )
+        .await
+        .map(drop)
+    }
+
     /// Approve a builder code with a fee ceiling. `max_fee_rate` is a fraction: 0.001 = 0.1%.
     pub async fn approve_builder_code(
         &self,
@@ -409,6 +429,43 @@ mod tests {
         ));
         assert!(matches!(
             p.withdraw(&main, Decimal::from_str("0.5").unwrap()).await,
+            Err(Error::Rejected { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn claims_access_code_signed_by_main() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&req).contains("\"code\":") {
+                let n = s.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+            }
+            let ok = r#"{"success":true,"data":null}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{ok}",
+                ok.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8(req).unwrap()
+        });
+        let p = Pacifica::new(Config {
+            rest_url: url,
+            ..Config::default()
+        });
+        let main = FakeSigner::main();
+        p.claim_access_code(&main, " BETA1 ").await.unwrap();
+        let req = srv.await.unwrap();
+        assert!(req.starts_with("POST /whitelist/claim"), "{req}");
+        assert!(req.contains(r#""code":"BETA1""#), "{req}");
+        assert!(req.contains(r#""agent_wallet":null"#), "{req}");
+        assert!(matches!(
+            p.claim_access_code(&main, "  ").await,
             Err(Error::Rejected { .. })
         ));
     }

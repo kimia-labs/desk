@@ -535,6 +535,11 @@ export const mockSource: DataSource = {
     await sleep(800);
     setMockWallet({ ...wallet, pacificaAgent: randomBase58(44) });
   },
+  async pacificaClaimAccess(code) {
+    requireSigner();
+    await sleep(800);
+    if (!code.trim()) fail("rejected", "empty access code");
+  },
   async jupiterClaim(positionPubkey) {
     requireSigner();
     await sleep(800);

@@ -43,6 +43,7 @@ export const tauriSource: DataSource = {
 
   phoenixRegister: () => call("phoenix_register"),
   pacificaBindAgent: () => call("pacifica_bind_agent"),
+  pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
 
   openStream(onEvent) {

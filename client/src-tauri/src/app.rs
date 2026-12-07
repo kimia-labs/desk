@@ -24,6 +24,7 @@ pub type Sink = Box<dyn Fn(StreamEvent) + Send + Sync>;
 pub trait Setup: Send + Sync {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String>;
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()>;
+    async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()>;
     /// Main account Pacifica orders go out for when signed by the agent key. None = sign as main.
     fn pacifica_main(&self, main: Option<Pubkey>);
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>>;
@@ -581,6 +582,12 @@ impl App {
             return Err(e);
         }
         self.reload_wallet().await
+    }
+
+    /// Redeem a Pacifica beta code (venue said `beta_access_required`).
+    pub async fn pacifica_claim_access(&self, code: &str) -> Result<()> {
+        let s = self.signer(MAIN).await?;
+        self.setup.pacifica_claim_access(&s, code).await
     }
 
     /// Claim a resolved winning prediction position. `None` = nothing to claim.

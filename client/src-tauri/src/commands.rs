@@ -142,6 +142,11 @@ pub async fn pacifica_bind_agent(app: S<'_>) -> R<WalletStatus> {
 }
 
 #[tauri::command]
+pub async fn pacifica_claim_access(app: S<'_>, code: String) -> R<()> {
+    Ok(app.pacifica_claim_access(&code).await?)
+}
+
+#[tauri::command]
 pub async fn jupiter_claim(app: S<'_>, position_pubkey: String) -> R<Option<String>> {
     Ok(app.jupiter_claim(&position_pubkey).await?)
 }

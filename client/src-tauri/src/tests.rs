@@ -158,6 +158,9 @@ impl Setup for Arc<FakeSetup> {
         self.binds.lock().unwrap().push((main.pubkey(), *agent));
         Ok(())
     }
+    async fn pacifica_claim_access(&self, main: &dyn Signer, _: &str) -> Result<()> {
+        main.sign(b"claim", SignPurpose::Approve).await.map(drop)
+    }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         *self.main.lock().unwrap() = main;
     }
