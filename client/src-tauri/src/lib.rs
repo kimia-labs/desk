@@ -1,6 +1,8 @@
 mod app;
 mod commands;
 mod dto;
+#[cfg(target_os = "macos")]
+mod lifecycle;
 #[cfg(test)]
 mod tests;
 
@@ -90,6 +92,14 @@ pub fn run() {
             let core = build_app(dir);
             let c = core.clone();
             tauri::async_runtime::spawn(async move { c.start() });
+            #[cfg(target_os = "macos")]
+            {
+                let c = core.clone();
+                lifecycle::on_lock(move |why| {
+                    tracing::info!(why, "locking keys");
+                    c.lock();
+                });
+            }
             app.manage(core);
             Ok(())
         })
