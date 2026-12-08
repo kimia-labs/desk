@@ -1,6 +1,7 @@
 import { FOOTER_COLUMNS, X_URL } from "@/content/links";
 import { external } from "@/lib/external";
 import { Brand } from "../ui/Brand";
+import { DownloadButton } from "../ui/DownloadButton";
 import s from "./Footer.module.css";
 
 export function Footer() {
@@ -10,8 +11,8 @@ export function Footer() {
         <div className={s.left}>
           <Brand large className={s.mark} />
           <p className={s.desc}>
-            Every Solana venue on one board. Trade perps and prediction markets with keys sealed in your Keychain and
-            every order signed with Touch ID.
+            Every Solana venue on one board. Trade perps and prediction markets with keys encrypted on your Mac and
+            every order signed locally.
           </p>
         </div>
         <div className={s.right} />
@@ -20,7 +21,7 @@ export function Footer() {
         <div className={s.left}>
           <h4>Get Kimia Desk</h4>
           <ul>
-            <li><a href="#">Download for Mac</a></li>
+            <li><DownloadButton plain /></li>
             <li><a href="#">Read the docs</a></li>
             <li className={s.note}>macOS on Apple silicon.<br />Keys never leave your Mac.</li>
           </ul>

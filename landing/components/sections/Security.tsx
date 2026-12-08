@@ -17,9 +17,9 @@ export function Security() {
         From Enclave to order.
       </h2>
       <p className={s.sub}>
-        Your keys are sealed by the Secure Enclave, unlocked{" "}
+        Your keys are encrypted on your Mac, unlocked by Touch ID{" "}
         <br />
-        by Touch ID, and wiped from memory when your Mac{" "}
+        or your password, and wiped from memory when your Mac{" "}
         <br />
         sleeps or locks.
       </p>

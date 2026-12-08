@@ -15,7 +15,7 @@ export function Products() {
           </p>
           <div className={shared.buttons} style={{ marginTop: 22 }}>
             <a className={shared.pillLight} href="#">Learn more</a>
-            <a className={shared.pillDark} href="#">Widgets</a>
+            <a className={shared.pillDark} href="#">Browse widgets</a>
           </div>
         </div>
         <Bricks a="#16a34a" b="#bbf7a0" seed={3} />
@@ -30,7 +30,7 @@ export function Products() {
           </p>
           <div className={shared.buttons} style={{ marginTop: 22 }}>
             <a className={shared.pillLight} href="#">Learn more</a>
-            <a className={shared.pillDark} href="#">Reach out</a>
+            <a className={shared.pillDark} href="#">Security model</a>
           </div>
         </div>
         <Bricks a="#f97316" b="#f5a3f0" seed={5} />

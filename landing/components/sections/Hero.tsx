@@ -2,6 +2,7 @@ import Image from "next/image";
 import { VENUES } from "@/content/venues";
 import shared from "@/styles/shared.module.css";
 import { VenueLink } from "../ui/VenueLink";
+import { DownloadButton } from "../ui/DownloadButton";
 import s from "./Hero.module.css";
 
 export function Hero() {
@@ -17,10 +18,10 @@ export function Hero() {
           <p className={`${shared.sub} ${shared.center}`}>
             Perps and prediction markets on one board.
             <br />
-            Keys in your Keychain, signed with Touch ID.
+            Keys encrypted on your Mac, unlocked with Touch ID.
           </p>
           <div className={shared.buttons}>
-            <a className={shared.pillLight} href="#">Download for Mac</a>
+            <DownloadButton className={shared.pillLight} />
             <a className={shared.pillDark} href="#">Read the docs</a>
           </div>
         </div>

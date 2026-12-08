@@ -36,8 +36,8 @@ export function Features() {
         <article className={`${s.card} ${s.tall}`}>
           <h3>Low latency</h3>
           <p>
-            Live data streams over each venue&apos;s websocket, merged in Rust, so your board updates the moment the
-            book moves.
+            Live venue data streams to your board over one WebSocket, with books merged in Rust, so it updates the
+            moment the book moves.
           </p>
           {/* grained field in the trader cards' yellow (cyan and pink on the other cells) */}
           <div className={s.fieldBottom} style={{ background: "linear-gradient(135deg, #fcd116, #e0a800)" }}>

@@ -1,6 +1,7 @@
 import { NAV_LINKS } from "@/content/links";
 import shared from "@/styles/shared.module.css";
 import { Brand } from "../ui/Brand";
+import { DownloadButton } from "../ui/DownloadButton";
 import s from "./Navbar.module.css";
 
 export function Navbar() {
@@ -19,7 +20,7 @@ export function Navbar() {
         ))}
       </nav>
       <div className={s.right}>
-        <a className={shared.pillLight} href="#">Download for Mac</a>
+        <DownloadButton className={shared.pillLight} />
       </div>
     </header>
   );
