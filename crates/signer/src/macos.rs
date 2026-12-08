@@ -425,6 +425,18 @@ fn authenticate(reason: &str, ac: Option<&SecAccessControl>) -> Result<Retained<
     // SAFETY: plain ObjC calls; the reply block only holds an mpsc Sender. `ctx` stays alive
     // (owned here) until the reply arrives or we invalidate it.
     let ctx = unsafe { LAContext::new() };
+    // Touch ID only: hide the sheet's "Use Password" button. The login password is the fallback
+    // only when Touch ID can't be used at all (no sensor, lid closed, locked out).
+    unsafe { ctx.setLocalizedFallbackTitle(Some(&NSString::from_str(""))) };
+    let policy = if unsafe {
+        ctx.canEvaluatePolicy_error(LAPolicy::DeviceOwnerAuthenticationWithBiometrics)
+    }
+    .is_ok()
+    {
+        LAPolicy::DeviceOwnerAuthenticationWithBiometrics
+    } else {
+        LAPolicy::DeviceOwnerAuthentication
+    };
     unsafe {
         match ac {
             Some(ac) => {
@@ -437,11 +449,7 @@ fn authenticate(reason: &str, ac: Option<&SecAccessControl>) -> Result<Retained<
                     &reply,
                 );
             }
-            None => ctx.evaluatePolicy_localizedReason_reply(
-                LAPolicy::DeviceOwnerAuthentication,
-                &reason,
-                &reply,
-            ),
+            None => ctx.evaluatePolicy_localizedReason_reply(policy, &reason, &reply),
         }
     }
     match rx.recv_timeout(PROMPT_TIMEOUT) {

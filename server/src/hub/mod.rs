@@ -153,11 +153,16 @@ impl Hub {
                     {
                         out.extend(self.merge(&mut st, *venue, symbol, &b.book));
                     }
-                    // Not held (only merged, or a late event after release): don't route or keep.
-                    if st.refs.contains_key(&topic) {
-                        if !matches!(topic, Topic::Trades { .. }) {
-                            st.latest.insert(topic.clone(), event.clone());
-                        }
+                    let held = st.refs.contains_key(&topic);
+                    // Tickers are kept even unheld (Pacifica streams every market), so a new
+                    // holder gets one at once. Other unheld events (only merged, or late after
+                    // release) are neither routed nor kept.
+                    if (held || matches!(topic, Topic::Ticker { .. }))
+                        && !matches!(topic, Topic::Trades { .. })
+                    {
+                        st.latest.insert(topic.clone(), event.clone());
+                    }
+                    if held {
                         out.push(Published {
                             topic: Some(topic),
                             event,

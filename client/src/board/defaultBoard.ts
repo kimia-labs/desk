@@ -6,9 +6,9 @@ import { REGISTRY } from "@/widgets/registry";
 const LAYOUT: { type: WidgetType; link: LinkColor; x: number; y: number; w: number; h: number }[] = [
   { type: "watchlist", link: "red", x: 0, y: 0, w: 3, h: 15 },
   { type: "chart", link: "red", x: 3, y: 0, w: 6, h: 15 },
-  { type: "orderbook", link: "red", x: 9, y: 0, w: 3, h: 15 },
+  { type: "order-ticket", link: "red", x: 9, y: 0, w: 3, h: 15 },
   { type: "positions", link: "none", x: 0, y: 15, w: 8, h: 7 },
-  { type: "order-ticket", link: "red", x: 8, y: 15, w: 4, h: 14 },
+  { type: "orderbook", link: "red", x: 8, y: 15, w: 4, h: 15 },
   { type: "news", link: "red", x: 0, y: 22, w: 4, h: 8 },
   { type: "event-card", link: "none", x: 4, y: 22, w: 4, h: 8 },
 ];

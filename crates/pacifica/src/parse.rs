@@ -137,12 +137,6 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
     })
 }
 
-/// WS `bbo` data `{s, b, B, a, A, t, i, li}` → (symbol, exact decimal mid of best bid/ask).
-pub(crate) fn bbo_mid(d: &Value) -> Option<(&str, f64)> {
-    let mid = (dec(d, "b")? + dec(d, "a")?) / Decimal::TWO;
-    Some((str_of(d, "s")?, mid.to_f64()?))
-}
-
 /// `open_interest` is base units despite the docs saying USD (live + Kimia) → × mark.
 pub(crate) fn open_interest_usd(r: &Value) -> Option<f64> {
     Some(num(r, "open_interest")? * num(r, "mark")?)
@@ -703,14 +697,6 @@ mod tests {
         // Testnet sends yesterday_price "-1".
         let r = json!({"symbol":"X","mark":"1","yesterday_price":"-1"});
         assert_eq!(ticker(&r).unwrap().change24h, 0.0);
-    }
-
-    #[test]
-    fn parses_bbo_mid_exactly() {
-        // Shape captured live.
-        let d = json!({"s":"SOL","i":15566777386i64,"li":18116574727i64,"t":1796707203002i64,"b":"59.74","B":"81.09","a":"59.75","A":"653.52"});
-        assert_eq!(bbo_mid(&d), Some(("SOL", 59.745)));
-        assert_eq!(bbo_mid(&json!({"s":"SOL","b":"1"})), None);
     }
 
     #[test]

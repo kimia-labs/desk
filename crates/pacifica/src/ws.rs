@@ -5,11 +5,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
 
-use desk_model::{Event, Market, Pubkey, Result, Subscription, Ticker, VenueId, VenueStatus};
+use desk_model::{Event, Market, Pubkey, Result, Subscription, VenueId, VenueStatus};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, interval, sleep};
+use tokio::time::{Instant, interval, interval_at, sleep};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 use crate::Pacifica;
@@ -36,6 +36,12 @@ type HiLoFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(
 type AccountSeed<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = (Pubkey, Result<AccountState>)> + Send + 'a>,
 >;
+/// Pacifica: max 20 subscriptions per channel per connection.
+const MAX_PER_CHANNEL: usize = 20;
+/// Gap between subscribe/unsubscribe messages. A burst gets `429 Too many subscribe/unsubscribe
+/// messages` and the rejected subs are silently lost. Doubles on each 429, up to the max.
+const SUB_GAP: Duration = Duration::from_millis(100);
+const SUB_GAP_MAX: Duration = Duration::from_secs(2);
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_CAP_MS: u64 = 30_000;
 
@@ -54,6 +60,34 @@ fn random() -> u64 {
         .finish()
 }
 
+/// Drops wire subs past `MAX_PER_CHANNEL` per source (Pacifica rejects them anyway), with a warning.
+fn cap_per_channel(wire: BTreeSet<String>) -> BTreeSet<String> {
+    let mut per: HashMap<String, usize> = HashMap::new();
+    let mut dropped = 0;
+    let kept = wire
+        .into_iter()
+        .filter(|s| {
+            let source = serde_json::from_str::<Value>(s)
+                .ok()
+                .and_then(|v| v["source"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let n = per.entry(source).or_default();
+            *n += 1;
+            let keep = *n <= MAX_PER_CHANNEL;
+            dropped += usize::from(!keep);
+            keep
+        })
+        .collect();
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            max = MAX_PER_CHANNEL,
+            "pacifica ws: over the per-channel cap"
+        );
+    }
+    kept
+}
+
 /// What the desired subscriptions mean on the wire, plus routing for incoming data.
 #[derive(Default)]
 pub(crate) struct WsState {
@@ -69,10 +103,8 @@ pub(crate) struct WsState {
     /// The REST seed landed, so `acct.orders` is the real open-orders list. Until then no
     /// account goes out: an empty list would read as "every order filled".
     seeded: bool,
-    /// Latest `prices` ticker per wanted symbol, as parsed (last = mark).
-    priced: HashMap<String, Ticker>,
-    /// Latest `bbo` mid per wanted symbol: drives `Ticker.last`.
-    mids: HashMap<String, f64>,
+    /// Set by `handle` on a subscribe 429; the session takes it and resends slower.
+    pub rate_limited: bool,
 }
 
 impl WsState {
@@ -86,9 +118,9 @@ impl WsState {
         let mut wire = BTreeSet::new();
         for s in subs {
             match s {
+                // The shared `prices` channel already carries every symbol: no wire sub.
                 Subscription::Ticker { symbol } => {
                     self.tickers.insert(symbol.clone());
-                    wire.insert(json!({"source":"bbo","symbol":symbol}).to_string());
                 }
                 Subscription::Book { symbol } => {
                     self.books.insert(symbol.clone());
@@ -115,8 +147,6 @@ impl WsState {
                 }
             }
         }
-        self.priced.retain(|s, _| self.tickers.contains(s));
-        self.mids.retain(|s, _| self.tickers.contains(s));
         if let Some(owner) = account {
             let a = owner.to_string();
             wire.insert(json!({"source":"account_info","account":a}).to_string());
@@ -132,11 +162,10 @@ impl WsState {
             self.acct.positions.clear();
             self.acct.orders.clear();
         }
-        // Prices drive tickers and account marks (uPnL).
-        if !self.tickers.is_empty() || account.is_some() {
-            wire.insert(json!({"source":"prices"}).to_string());
-        }
-        wire
+        // Always on: one sub streams every symbol's ticker (so the server keeps them all) and the
+        // account marks (uPnL).
+        wire.insert(json!({"source":"prices"}).to_string());
+        cap_per_channel(wire)
     }
 
     /// REST snapshot under whatever the stream already delivered (the stream is newer).
@@ -157,28 +186,6 @@ impl WsState {
         self.have_info = true;
         self.have_positions = true;
         self.seeded = true;
-    }
-
-    /// Prices ticker with `last` from the live bbo mid when there is one.
-    fn on_prices_ticker(&mut self, symbol: &str, mut t: Ticker) -> Ticker {
-        self.priced.insert(symbol.to_string(), t.clone());
-        if let Some(mid) = self.mids.get(symbol) {
-            t.last = *mid;
-        }
-        t
-    }
-
-    /// A ticker only when a wanted symbol's mid moved and its prices row is known.
-    fn on_bbo(&mut self, d: &Value) -> Option<Ticker> {
-        let (symbol, mid) = parse::bbo_mid(d)?;
-        if !self.tickers.contains(symbol) || self.mids.insert(symbol.to_string(), mid) == Some(mid)
-        {
-            return None;
-        }
-        let mut t = self.priced.get(symbol)?.clone();
-        t.last = mid;
-        t.updated_at = d.get("t").and_then(Value::as_i64).unwrap_or(t.updated_at);
-        Some(t)
     }
 
     fn account_event(&self) -> Option<Event> {
@@ -220,23 +227,18 @@ impl WsState {
             }
             Some("prices") => {
                 let rows = d.as_array().map(Vec::as_slice).unwrap_or_default();
-                let mut out: Vec<Event> = vec![];
-                for r in rows {
-                    let wanted = r.get("symbol").and_then(Value::as_str);
-                    let Some(symbol) = wanted.filter(|s| self.tickers.contains(*s)) else {
-                        continue;
-                    };
-                    if let Some(t) = parse::ticker(r) {
-                        out.push(Event::Ticker(self.on_prices_ticker(symbol, t)));
-                    }
-                }
+                // Every symbol, wanted or not: the server hub keeps the latest of each.
+                let mut out: Vec<Event> = rows
+                    .iter()
+                    .filter_map(parse::ticker)
+                    .map(Event::Ticker)
+                    .collect();
                 if self.account.is_some() {
                     self.acct.marks.extend(parse::marks(d));
                     out.extend(self.account_event());
                 }
                 out
             }
-            Some("bbo") => self.on_bbo(d).map(Event::Ticker).into_iter().collect(),
             Some("candle") => {
                 let (Some(s), Some(i)) = (
                     d.get("s").and_then(Value::as_str),
@@ -305,8 +307,10 @@ impl WsState {
             }
             Some(_) => vec![], // subscribe acks, pong
             None => {
-                if v.get("code").is_some() {
-                    tracing::warn!(text, "pacifica ws: error");
+                match v.get("code").and_then(Value::as_i64) {
+                    Some(429) => self.rate_limited = true,
+                    Some(_) => tracing::warn!(text, "pacifica ws: error"),
+                    None => {}
                 }
                 vec![]
             }
@@ -382,12 +386,18 @@ async fn session(
     }
 
     let mut st = WsState::default();
-    let mut active: BTreeSet<String> = BTreeSet::new();
+    // `wire`: what we want upstream. `sent`: what we told Pacifica. One message per `gap`
+    // closes the difference.
+    let mut wire: BTreeSet<String> = BTreeSet::new();
+    let mut sent: BTreeSet<String> = BTreeSet::new();
+    let mut gap = SUB_GAP;
+    let mut next_send = Instant::now();
     let started = Instant::now();
     let mut last_msg = Instant::now();
     let mut stale = false;
     let mut got_any = false;
-    let mut ping = interval(PING_EVERY);
+    // First ping one period in, so it never races the first subscribe.
+    let mut ping = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut check = interval(Duration::from_secs(1));
     let mut changed = true; // apply the current set on connect
     // Single-flight 24h high/low refresh, one symbol at a time.
@@ -401,21 +411,7 @@ async fn session(
             changed = false;
             let desired = subs.borrow_and_update().clone();
             let prev_owner = st.account;
-            let wire = st.set_desired(&desired);
-            let mut msgs: Vec<String> = active
-                .difference(&wire)
-                .map(|s| format!(r#"{{"method":"unsubscribe","params":{s}}}"#))
-                .collect();
-            msgs.extend(
-                wire.difference(&active)
-                    .map(|s| format!(r#"{{"method":"subscribe","params":{s}}}"#)),
-            );
-            for m in msgs {
-                if w.send(Message::text(m)).await.is_err() {
-                    return Exit::Reconnect { healthy: got_any };
-                }
-            }
-            active = wire;
+            wire = st.set_desired(&desired);
             // Fresh REST snapshot for a new account stream (and on every reconnect, since state is per session).
             if st.account != prev_owner {
                 account_seed = st
@@ -424,6 +420,21 @@ async fn session(
             }
         }
         tokio::select! {
+            _ = tokio::time::sleep_until(next_send), if sent != wire => {
+                let m = if let Some(s) = sent.difference(&wire).next().cloned() {
+                    sent.remove(&s);
+                    format!(r#"{{"method":"unsubscribe","params":{s}}}"#)
+                } else {
+                    let s = wire.difference(&sent).next().cloned().expect("sets differ");
+                    let m = format!(r#"{{"method":"subscribe","params":{s}}}"#);
+                    sent.insert(s);
+                    m
+                };
+                if w.send(Message::text(m)).await.is_err() {
+                    return Exit::Reconnect { healthy: got_any };
+                }
+                next_send = Instant::now() + gap;
+            }
             m = r.next() => match m {
                 Some(Ok(Message::Text(t))) => {
                     last_msg = Instant::now();
@@ -435,6 +446,14 @@ async fn session(
                     for mut e in st.handle(t.as_str()) {
                         if let Event::Ticker(t) = &mut e { p.fill_hilo(t); }
                         if tx.send(e).await.is_err() { return Exit::Done; }
+                    }
+                    if std::mem::take(&mut st.rate_limited) {
+                        // The 429 doesn't say which sub it rejected: slow down and send them all
+                        // again (a repeat subscribe is harmless).
+                        gap = (gap * 2).min(SUB_GAP_MAX);
+                        sent.clear();
+                        next_send = Instant::now() + gap;
+                        tracing::warn!(?gap, "pacifica ws: subscribe rate limited; resending slower");
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Exit::Reconnect { healthy: got_any },
@@ -450,7 +469,7 @@ async fn session(
                 if quiet > DEAD_AFTER || started.elapsed() > MAX_LIFETIME {
                     return Exit::Reconnect { healthy: got_any };
                 }
-                if !stale && !active.is_empty() && quiet > STALE_AFTER {
+                if !stale && !sent.is_empty() && quiet > STALE_AFTER {
                     stale = true;
                     if status(tx, VenueStatus::Stale).await.is_err() { return Exit::Done; }
                 }
@@ -563,7 +582,7 @@ mod tests {
                 symbol: "SOL".into(),
             },
         ]);
-        assert_eq!(w1.len(), 4); // book SOL + one shared prices + bbo BTC/SOL
+        assert_eq!(w1.len(), 2); // book SOL + the shared prices (tickers need no own sub)
         let w2 = st.set_desired(&[
             Subscription::Candles {
                 symbol: "SOL".into(),
@@ -577,14 +596,38 @@ mod tests {
         assert_eq!(st.account, Some(owner));
         let added: Vec<_> = w2.difference(&w1).collect();
         let removed: Vec<_> = w1.difference(&w2).collect();
-        assert_eq!(removed.len(), 3);
-        assert!(removed.contains(&&json!({"source":"bbo","symbol":"BTC"}).to_string()));
-        assert!(
-            removed.contains(&&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string())
+        assert_eq!(
+            removed,
+            [&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
         );
         assert_eq!(added.len(), 4); // candle + account_info/positions/orders; prices kept
         assert!(w2.contains(&json!({"source":"prices"}).to_string()));
-        assert!(st.set_desired(&[]).is_empty());
+        assert_eq!(
+            st.set_desired(&[]),
+            BTreeSet::from([json!({"source":"prices"}).to_string()]),
+            "prices is always on"
+        );
+    }
+
+    #[test]
+    fn caps_each_channel_at_twenty() {
+        let mut st = WsState::default();
+        let books: Vec<_> = (0..25)
+            .map(|i| Subscription::Book {
+                symbol: format!("S{i}"),
+            })
+            .collect();
+        let wire = st.set_desired(&books);
+        assert_eq!(wire.len(), MAX_PER_CHANNEL + 1, "20 books + prices");
+    }
+
+    #[test]
+    fn flags_subscribe_rate_limit() {
+        let mut st = WsState::default();
+        st.handle(
+            r#"{"code":429,"err":"Too many subscribe/unsubscribe messages. Please slow down."}"#,
+        );
+        assert!(st.rate_limited);
     }
 
     #[test]
@@ -652,7 +695,10 @@ mod tests {
         let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"110","funding":"0.0000125","yesterday_price":"100","volume_24h":"5","timestamp":5},{"symbol":"BTC","mark":"50000"}]}"#;
         // No account event until both info and positions arrived.
         let ev = st.handle(prices);
-        assert!(matches!(&ev[..], [Event::Ticker(t)] if t.market_id == "pacifica:SOL"));
+        assert!(
+            matches!(&ev[..], [Event::Ticker(t), Event::Ticker(_)] if t.market_id == "pacifica:SOL"),
+            "every symbol, held or not"
+        );
         assert!(st.handle(r#"{"channel":"account_info","data":{"b":"1000","ae":"1010","as":"900","mu":"100"}}"#).is_empty());
         let positions = r#"{"channel":"account_positions","data":[{"s":"SOL","d":"bid","a":"1","p":"100","m":"0","i":false,"l":null,"li":3}]}"#;
         assert!(
@@ -671,7 +717,7 @@ mod tests {
         assert!(matches!(&ev[..], [Event::Account(a)] if a.open_orders[0].venue_order_id == "9"));
         // Price tick re-emits the account with the new mark.
         let ev = st.handle(&prices.replace("\"110\"", "\"120\""));
-        assert!(matches!(&ev[1], Event::Account(a) if a.positions[0].u_pnl == 20.0));
+        assert!(matches!(ev.last(), Some(Event::Account(a)) if a.positions[0].u_pnl == 20.0));
         let ev = st.handle(r#"{"channel":"candle","data":{"t":1796601600000,"T":1796601660000,"s":"SOL","i":"1m","o":"1","c":"2","h":"3","l":"0.5","v":"10","n":3}}"#);
         assert!(
             matches!(&ev[..], [Event::Candle { interval, candle, .. }] if interval == "1m" && candle.time == 1796601600)
@@ -686,37 +732,18 @@ mod tests {
     }
 
     #[test]
-    fn bbo_mid_drives_last_and_mark_stays() {
+    fn prices_emit_every_symbol_without_a_ticker_sub() {
         let mut st = WsState::default();
-        st.set_desired(&[Subscription::Ticker {
-            symbol: "SOL".into(),
-        }]);
-        let bbo = |b: &str, a: &str| {
-            format!(
-                r#"{{"channel":"bbo","data":{{"s":"SOL","i":1,"li":2,"t":9,"b":"{b}","B":"1","a":"{a}","A":"1"}}}}"#
-            )
-        };
-        assert!(
-            st.handle(&bbo("59.74", "59.75")).is_empty(),
-            "no prices row yet"
-        );
-        let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"59.7","yesterday_price":"50","timestamp":5}]}"#;
-        assert!(
-            matches!(&st.handle(prices)[..], [Event::Ticker(t)] if t.last == 59.745 && t.mark == Some(59.7))
+        let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"59.7","yesterday_price":"50","timestamp":5},{"symbol":"BTC","mark":"47000","yesterday_price":"46000","timestamp":5}]}"#;
+        let out = st.handle(prices);
+        assert_eq!(
+            out.len(),
+            2,
+            "nobody subscribed, both still come out for the hub"
         );
         assert!(
-            st.handle(&bbo("59.74", "59.75")).is_empty(),
-            "unchanged mid"
+            matches!(&out[0], Event::Ticker(t) if t.market_id == "pacifica:SOL" && t.mark == Some(59.7))
         );
-        match &st.handle(&bbo("59.75", "59.76"))[..] {
-            [Event::Ticker(t)] => {
-                assert_eq!((t.last, t.mark, t.updated_at), (59.755, Some(59.7), 9));
-            }
-            x => panic!("{x:?}"),
-        }
-        assert!(st.handle(&bbo("1", "2").replace("SOL", "BTC")).is_empty());
-        st.set_desired(&[]);
-        assert!(st.mids.is_empty() && st.priced.is_empty());
     }
 
     #[test]
@@ -813,7 +840,8 @@ mod tests {
         let subs = server.await.unwrap();
         assert!(
             subs.iter()
-                .all(|s| s.contains(r#""method":"subscribe""#) && s.contains(r#""source":"book""#))
+                .all(|s| s.contains(r#""method":"subscribe""#) && s.contains(r#""source":"book""#)),
+            "{subs:?}"
         );
     }
 }

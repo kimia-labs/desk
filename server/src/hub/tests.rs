@@ -111,10 +111,25 @@ fn new_holder_gets_the_latest_snapshot() {
 fn events_for_unheld_topics_are_dropped_and_not_kept() {
     let hub = Hub::new(&VENUES);
     let mut rx = hub.subscribe();
-    hub.publish(ticker(VenueId::Phoenix, "ETH", 1.0));
+    hub.publish(book(VenueId::Phoenix, "ETH", 1.0));
     assert!(drain(&mut rx).is_empty());
-    let eth = set(&[ticker_topic(VenueId::Phoenix, "ETH")]);
+    let eth = set(&[Topic::Book {
+        venue: VenueId::Phoenix,
+        symbol: "ETH".into(),
+    }]);
     assert!(hub.retopic(&set(&[]), &eth).is_empty(), "no stale snapshot");
+}
+
+/// Pacifica streams every market's ticker: the hub keeps them all, unheld, but routes none.
+#[test]
+fn unheld_tickers_are_kept_for_the_next_holder() {
+    let hub = Hub::new(&VENUES);
+    let mut rx = hub.subscribe();
+    hub.publish(ticker(VenueId::Pacifica, "ETH", 7.0));
+    assert!(drain(&mut rx).is_empty(), "nobody holds it: not routed");
+    let eth = set(&[ticker_topic(VenueId::Pacifica, "ETH")]);
+    let snaps = hub.retopic(&set(&[]), &eth);
+    assert!(matches!(&snaps[..], [StreamEvent::Ticker(t)] if t.last == 7.0));
 }
 
 #[test]
