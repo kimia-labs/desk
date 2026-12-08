@@ -15,7 +15,7 @@ export function Mission() {
           <br />
           markets on Jupiter Predict, all on one board,
           <br />
-          with keys sealed in your Keychain.
+          with keys encrypted on your Mac.
         </p>
       </div>
       <div className={s.art}>

@@ -51,7 +51,7 @@ export function Chip() {
   );
 }
 
-/** Fingerprint inside a timer ring: the Touch ID window. */
+/** Fingerprint inside a timer ring: the Touch ID session. */
 export function Fingerprint() {
   return (
     <svg viewBox="0 0 220 150" aria-hidden>

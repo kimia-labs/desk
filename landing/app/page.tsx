@@ -18,7 +18,7 @@ import shared from "@/styles/shared.module.css";
 
 export const metadata: Metadata = {
   title: "Kimia Desk · Trade every Solana venue from one desk",
-  description: "Perps and prediction markets on one board. Keys in your Keychain, signed with Touch ID.",
+  description: "Perps and prediction markets on one board. Keys encrypted on your Mac, unlocked with Touch ID.",
 };
 
 export default function Home() {
