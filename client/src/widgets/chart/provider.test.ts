@@ -1,5 +1,19 @@
 import { expect, test } from "bun:test";
-import { candleWins, gapFillers, tickBar } from "./provider";
+import { MAX_HISTORY_BARS, candleWins, deeperBars, gapFillers, tickBar } from "./provider";
+
+test("panning to the oldest bar deepens history until the venue runs out", () => {
+  const H = 3_600_000;
+  const now = 1_000 * H;
+  const h500 = { oldestMs: now - 500 * H, requestedFromMs: now - 500 * H };
+  const view = (fromBarsAgo: number) => ({ from: now - fromBarsAgo * H, to: now - (fromBarsAgo - 100) * H });
+  expect(deeperBars(view(200), h500, H, now)).toBeNull(); // far from the edge
+  expect(deeperBars(view(495), h500, H, now)).toBe(1000); // at the edge: double
+  // asked 1000 back, venue started 700 back: listing start, stop
+  expect(deeperBars(view(700), { oldestMs: now - 700 * H, requestedFromMs: now - 1000 * H }, H, now)).toBeNull();
+  const deep = { oldestMs: now - 6000 * H, requestedFromMs: now - 6000 * H };
+  expect(deeperBars(view(6000), deep, H, now)).toBe(MAX_HISTORY_BARS); // capped
+  expect(deeperBars(view(500), undefined, H, now)).toBeNull();
+});
 
 const MIN = 60_000;
 const bar = (time: number, o: number, h: number, l: number, c: number) => ({ time, open: o, high: h, low: l, close: c, volume: 5 });

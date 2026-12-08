@@ -61,6 +61,34 @@ export function gapFillers(prev: OHLCV | undefined, time: number, barMs: number)
   return fillers;
 }
 
+// ---- scroll-back history ----
+// Vela has no paging: deeper history = `setMarket({ bars })` reload. getBars records how far back
+// each series reaches so the chart knows when the user has panned to the edge.
+
+/** First load depth, and the cap (server allows 10k bars per request). */
+export const HISTORY_BARS = 500;
+export const MAX_HISTORY_BARS = 9_000;
+/** Deepen when the view's left edge is within this share of its width from the oldest bar. */
+const EDGE_SHARE = 0.1;
+
+export type LoadedHistory = { oldestMs: number; requestedFromMs: number };
+const loaded = new Map<string, LoadedHistory>();
+const historyKey = (marketId: string, timeframe: string) => `${marketId}|${timeframe}`;
+export const loadedHistory = (marketId: string, timeframe: string) => loaded.get(historyKey(marketId, timeframe));
+
+/** Next `bars` depth when the view `[fromMs, toMs]` nears the oldest loaded bar; null = stay. */
+export function deeperBars(view: { from: number; to: number }, h: LoadedHistory | undefined, barMs: number, nowMs: number): number | null {
+  if (!h || view.from > h.oldestMs + (view.to - view.from) * EDGE_SHARE) return null;
+  // asked for older than the venue gave: that's the market's start, nothing more to load
+  if (h.oldestMs - h.requestedFromMs > 2 * barMs) return null;
+  const loadedBars = Math.round((nowMs - h.oldestMs) / barMs);
+  if (loadedBars >= MAX_HISTORY_BARS) return null;
+  return Math.min(Math.max(loadedBars * 2, HISTORY_BARS * 2), MAX_HISTORY_BARS);
+}
+
+/** Timeframe code → bar length in ms (undefined for unknown codes). */
+export const timeframeMs = (timeframe: string) => (INTERVALS[timeframe] ? INTERVALS[timeframe].s * 1000 : undefined);
+
 /** A venue candle replaces the forming bar unless it is for an older bar (a late final update). */
 export const candleWins = (bar: OHLCV | undefined, candle: OHLCV) => !bar || candle.time >= bar.time;
 
@@ -84,6 +112,14 @@ export const deskProvider: DataProvider = {
     const from = range.from !== undefined ? Math.floor(range.from / 1000) : to - (range.limit ?? DEFAULT_BARS) * tf.s;
     const candles = await source.candles(market.venue, market.symbol, tf.interval, from, to).catch(() => []);
     const bars = candles.map((c) => toBar(c, scaleOf(market.id)));
+    if (bars[0]) {
+      // keep the deepest reach: tail refreshes (recent ranges) must not shrink it
+      const prev = loadedHistory(market.id, timeframe);
+      loaded.set(historyKey(market.id, timeframe), {
+        oldestMs: Math.min(prev?.oldestMs ?? Infinity, bars[0].time),
+        requestedFromMs: Math.min(prev?.requestedFromMs ?? Infinity, from * 1000),
+      });
+    }
     const newest = bars.at(-1);
     const key = barKey(ticker, timeframe);
     if (newest && candleWins(lastBars.get(key), newest)) lastBars.set(key, newest);
