@@ -57,6 +57,13 @@ pub enum Event {
     },
 }
 
+fn unsupported(what: &str) -> Error {
+    Error::Rejected {
+        code: "unsupported".into(),
+        message: format!("{what} not supported on this venue"),
+    }
+}
+
 /// One implementation per venue crate. All methods are safe to call concurrently.
 #[async_trait]
 pub trait Venue: Send + Sync {
@@ -104,6 +111,22 @@ pub trait Venue: Send + Sync {
         venue_order_id: &str,
         signer: &dyn Signer,
     ) -> Result<()>;
+    /// Set (or replace) TP and/or SL on an open perp position; `position_side` is Long/Short.
+    /// A `None` leg is left as is. To remove a leg, cancel its trigger row from `open_orders`.
+    async fn set_position_tpsl(
+        &self,
+        _symbol: &str,
+        _position_side: crate::Side,
+        _take_profit: Option<&crate::TpSl>,
+        _stop_loss: Option<&crate::TpSl>,
+        _signer: &dyn Signer,
+    ) -> Result<()> {
+        Err(unsupported("TP/SL"))
+    }
+    /// Cancel every open order, on one symbol or (None) all. Returns how many were cancelled.
+    async fn cancel_all(&self, _symbol: Option<&str>, _signer: &dyn Signer) -> Result<u32> {
+        Err(unsupported("cancel all"))
+    }
     /// Reconcile by client id after `Error::Unknown`.
     /// `Ok(None)` ONLY when it is proven the order can never execute (its signed expiry /
     /// blockhash has passed AND the venue shows no trace). While it still could land, or when

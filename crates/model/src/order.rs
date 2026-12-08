@@ -92,6 +92,24 @@ pub struct OrderRequest {
     pub reduce_only: bool,
     /// Perps only; venue default when None.
     pub leverage: Option<u32>,
+    /// Perps only. Attached to the position this order opens. Fires on last trade price
+    /// (Pacifica default) or mark price (Phoenix).
+    #[serde(default)]
+    pub take_profit: Option<TpSl>,
+    #[serde(default)]
+    pub stop_loss: Option<TpSl>,
+}
+
+/// One take-profit or stop-loss leg. Always closes the whole position (reduce-only).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields = nullable))]
+pub struct TpSl {
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub trigger_price: Decimal,
+    /// Limit price once triggered; None = market (venue slippage default).
+    #[cfg_attr(feature = "ts", ts(as = "Option<String>"))]
+    pub limit_price: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

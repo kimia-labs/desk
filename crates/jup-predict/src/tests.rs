@@ -189,6 +189,8 @@ fn buy(usd: &str) -> OrderRequest {
         size: Size::Usd(usd.parse().unwrap()),
         reduce_only: false,
         leverage: None,
+        take_profit: None,
+        stop_loss: None,
     }
 }
 

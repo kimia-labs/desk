@@ -1,21 +1,32 @@
-import type { Book, Level } from "@/model";
+import type { Book, Level, Venue } from "@/model";
 
-export type Row = Level & { total: number };
+/** One price level; merged books sum every venue quoting it. `venue` = largest contributor (ticket target). */
+export type BookLevel = Level & { venues: Venue[] };
+export type Row = BookLevel & { total: number };
 
-/** Buckets levels to `step`, per venue (merged books keep one row per venue). Bids round down, asks up. */
-export function groupLevels(levels: Level[], step: number, isAsk: boolean): Level[] {
-  const buckets = new Map<string, Level>();
+const BUCKET_EPSILON = 1e-9;
+
+/** Buckets levels to `step` across venues. Bids round down, asks up; sorted best first. */
+export function groupLevels(levels: Level[], step: number, isAsk: boolean): BookLevel[] {
+  const buckets = new Map<number, { size: number; byVenue: Map<Venue, number> }>();
   for (const l of levels) {
-    const n = isAsk ? Math.ceil(l.price / step - 1e-9) : Math.floor(l.price / step + 1e-9);
-    const key = `${n}:${l.venue}`;
-    const bucket = buckets.get(key);
-    if (bucket) bucket.size += l.size;
-    else buckets.set(key, { price: n * step, size: l.size, venue: l.venue });
+    const n = isAsk ? Math.ceil(l.price / step - BUCKET_EPSILON) : Math.floor(l.price / step + BUCKET_EPSILON);
+    const bucket = buckets.get(n) ?? { size: 0, byVenue: new Map() };
+    bucket.size += l.size;
+    bucket.byVenue.set(l.venue, (bucket.byVenue.get(l.venue) ?? 0) + l.size);
+    buckets.set(n, bucket);
   }
-  return [...buckets.values()].sort((a, b) => (isAsk ? a.price - b.price : b.price - a.price));
+  return [...buckets.entries()]
+    .map(([n, b]) => toLevel(n * step, b.size, b.byVenue))
+    .sort((a, b) => (isAsk ? a.price - b.price : b.price - a.price));
 }
 
-export function withTotals(levels: Level[]): Row[] {
+function toLevel(price: number, size: number, byVenue: Map<Venue, number>): BookLevel {
+  const venues = [...byVenue.entries()].sort((a, b) => b[1] - a[1]).map(([v]) => v);
+  return { price, size, venue: venues[0], venues };
+}
+
+export function withTotals(levels: BookLevel[]): Row[] {
   let total = 0;
   return levels.map((l) => ({ ...l, total: (total += l.size) }));
 }

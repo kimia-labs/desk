@@ -46,6 +46,9 @@ type BoardsStore = {
   pinned: MarketRef[];
   /** last clicked widget; ⌘K "jump to market" targets its link group */
   focusedWidgetId: string | null;
+  /** Widget just added/duplicated/restored: the board scrolls to it and highlights it once. */
+  placedWidgetId: string | null;
+  clearPlaced: () => void;
 
   setEditMode: (on: boolean) => void;
   setActiveBoard: (id: string) => void;
@@ -56,6 +59,8 @@ type BoardsStore = {
   addWidget: (widget: WidgetInstance, size: { w: number; h: number }) => void;
   updateWidget: (id: string, patch: Partial<WidgetInstance>) => void;
   removeWidget: (id: string) => void;
+  /** Undo for removeWidget: puts the widget back on its board at its old spot. */
+  restoreWidget: (widget: WidgetInstance, item: GridItem, boardId: string) => void;
   duplicateWidget: (id: string) => void;
   setLinkMarket: (link: LinkColor, market: MarketRef) => void;
   setPinned: (pinned: MarketRef[]) => void;
@@ -66,6 +71,29 @@ export const newId = (prefix: string) => `${prefix}-${crypto.randomUUID().slice(
 
 /** First free row below every widget (grid has no auto-compaction, so new widgets go here). */
 const bottomOf = (layout: GridItem[]) => layout.reduce((max, l) => Math.max(max, l.y + l.h), 0);
+
+const overlaps = (a: GridItem, b: GridItem) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+/** Slides every widget up into free space (top-down), keeping its column. Used after a removal. */
+export function compactUp(layout: GridItem[]): GridItem[] {
+  const placed: GridItem[] = [];
+  for (const item of [...layout].sort((a, b) => a.y - b.y || a.x - b.x)) {
+    const next = { ...item };
+    while (next.y > 0 && !placed.some((p) => overlaps(p, { ...next, y: next.y - 1 }))) next.y -= 1;
+    placed.push(next);
+  }
+  return layout.map((l) => placed.find((p) => p.i === l.i)!);
+}
+
+function withoutMarketHeader(board: Board): Board {
+  const removed = new Set(board.widgets.filter((w) => w.type === "market-header").map((w) => w.id));
+  if (removed.size === 0) return board;
+  return {
+    ...board,
+    widgets: board.widgets.filter((w) => !removed.has(w.id)),
+    layout: compactUp(board.layout.filter((l) => !removed.has(l.i))),
+  };
+}
 
 function updateActive(s: BoardsStore, fn: (b: Board) => Board): Partial<BoardsStore> {
   return { boards: s.boards.map((b) => (b.id === s.activeBoardId ? fn(b) : b)) };
@@ -89,6 +117,8 @@ export const useBoards = create<BoardsStore>()(
         { symbol: "HYPE", venue: "pacifica" },
       ],
       focusedWidgetId: null,
+      placedWidgetId: null,
+      clearPlaced: () => set({ placedWidgetId: null }),
 
       setEditMode: (editMode) => set({ editMode }),
       setActiveBoard: (activeBoardId) => set({ activeBoardId }),
@@ -102,13 +132,14 @@ export const useBoards = create<BoardsStore>()(
         }),
       setLayout: (layout) => set((s) => updateActive(s, (b) => ({ ...b, layout }))),
       addWidget: (widget, size) =>
-        set((s) =>
-          updateActive(s, (b) => ({
+        set((s) => ({
+          ...updateActive(s, (b) => ({
             ...b,
             widgets: [...b.widgets, widget],
             layout: [...b.layout, { i: widget.id, x: 0, y: bottomOf(b.layout), ...size }],
           })),
-        ),
+          placedWidgetId: widget.id,
+        })),
       updateWidget: (id, patch) =>
         set((s) => updateActive(s, (b) => ({ ...b, widgets: b.widgets.map((w) => (w.id === id ? { ...w, ...patch } : w)) }))),
       removeWidget: (id) =>
@@ -116,23 +147,37 @@ export const useBoards = create<BoardsStore>()(
           updateActive(s, (b) => ({
             ...b,
             widgets: b.widgets.filter((w) => w.id !== id),
-            layout: b.layout.filter((l) => l.i !== id),
+            layout: compactUp(b.layout.filter((l) => l.i !== id)),
           })),
         ),
+      restoreWidget: (widget, item, boardId) =>
+        set((s) => ({
+          boards: s.boards.map((b) =>
+            b.id !== boardId || b.widgets.some((w) => w.id === widget.id)
+              ? b
+              : // layout first = top priority, so it reclaims its home spot
+                { ...b, widgets: [...b.widgets, widget], layout: [item, ...b.layout] },
+          ),
+          placedWidgetId: widget.id,
+        })),
       duplicateWidget: (id) =>
-        set((s) =>
-          updateActive(s, (b) => {
-            const source = b.widgets.find((w) => w.id === id);
-            const item = b.layout.find((l) => l.i === id);
-            if (!source || !item) return b;
-            const copy = { ...source, id: newId(source.type), config: { ...source.config } };
-            return {
-              ...b,
-              widgets: [...b.widgets, copy],
-              layout: [...b.layout, { ...item, i: copy.id, y: bottomOf(b.layout) }],
-            };
-          }),
-        ),
+        set((s) => {
+          const source = s.boards.find((b) => b.id === s.activeBoardId)?.widgets.find((w) => w.id === id);
+          if (!source) return s;
+          const copyId = newId(source.type);
+          return {
+            ...updateActive(s, (b) => {
+              const item = b.layout.find((l) => l.i === id);
+              if (!item) return b;
+              return {
+                ...b,
+                widgets: [...b.widgets, { ...source, id: copyId, config: { ...source.config } }],
+                layout: [...b.layout, { ...item, i: copyId, y: bottomOf(b.layout) }],
+              };
+            }),
+            placedWidgetId: copyId,
+          };
+        }),
       setLinkMarket: (link, market) =>
         set((s) => (link === "none" ? s : { linkGroups: { ...s.linkGroups, [link]: market } })),
       setPinned: (pinned) => set({ pinned }),
@@ -142,6 +187,12 @@ export const useBoards = create<BoardsStore>()(
       name: "boards",
       storage: persistStorage,
       partialize: (s) => ({ boards: s.boards, activeBoardId: s.activeBoardId, linkGroups: s.linkGroups, pinned: s.pinned }),
+      // v1: market header folded into the chart's stats strip (ui-brief C0)
+      version: 1,
+      migrate: (state, version) => {
+        const s = state as Pick<BoardsStore, "boards">;
+        return version < 1 ? { ...s, boards: s.boards.map(withoutMarketHeader) } : s;
+      },
     },
   ),
 );

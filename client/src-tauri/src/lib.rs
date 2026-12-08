@@ -159,6 +159,8 @@ pub fn run() {
             commands::desk,
             commands::place_order,
             commands::cancel_order,
+            commands::set_position_tpsl,
+            commands::cancel_all,
             commands::order_status,
             commands::wallet_status,
             commands::wallet_create,

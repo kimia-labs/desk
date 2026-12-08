@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use desk_model::{
     Book, CalendarEvent, Candle, Decimal, Desk, Fill, Market, NewsItem, OrderRequest, OrderResult,
-    PredictionEvent, Ticker, VenueAccount, VenueId,
+    PredictionEvent, Side, Ticker, TpSl, VenueAccount, VenueId,
 };
 use desk_news::News;
 use tauri::State;
@@ -110,6 +110,31 @@ pub async fn cancel_order(
     venue_order_id: String,
 ) -> R<()> {
     Ok(app.cancel_order(venue, &symbol, &venue_order_id).await?)
+}
+
+#[tauri::command]
+pub async fn set_position_tpsl(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    side: Side,
+    take_profit: Option<TpSl>,
+    stop_loss: Option<TpSl>,
+) -> R<()> {
+    Ok(app
+        .set_position_tpsl(
+            venue,
+            &symbol,
+            side,
+            take_profit.as_ref(),
+            stop_loss.as_ref(),
+        )
+        .await?)
+}
+
+#[tauri::command]
+pub async fn cancel_all(app: S<'_>, venue: VenueId, symbol: Option<String>) -> R<u32> {
+    Ok(app.cancel_all(venue, symbol.as_deref()).await?)
 }
 
 #[tauri::command]

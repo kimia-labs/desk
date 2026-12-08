@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { IconCopy } from "@tabler/icons-react";
@@ -28,8 +28,10 @@ import { VENUE_LABEL, type SecurityMode, type Venue } from "@/model";
 import { DEV_ORDER_STATES, source, toErrorDto, type DevOrderState, type DevVenueState } from "@/data/source";
 import { setWallet, useAccount, useDesk } from "@/store/account";
 import { VENUES, useMarket } from "@/store/market";
-import { useSettings, type TouchIdFrequency } from "@/store/settings";
+import { useSettings, type SizePresets, type TouchIdFrequency } from "@/store/settings";
+import { DEFAULT_HOTKEYS, HOTKEY_ACTIONS, HOTKEY_LABEL, bindingProblem, formatCombo, keyCombo, type HotkeyAction } from "@/lib/hotkeys";
 import { useUi } from "@/store/ui";
+import { LARGE_ORDER_MAX_PCT, LARGE_ORDER_MIN_PCT, MAX_SIZE_PRESETS, parseSizePresets } from "@/lib/trading";
 import { WalletSetup } from "@/overlays/WalletSetup";
 
 /** Runs a source command, toasting its ErrorDto on failure. */
@@ -51,7 +53,7 @@ export function SettingsSheet() {
   const open = useUi((s) => s.settingsOpen);
   return (
     <Sheet open={open} onOpenChange={(o) => useUi.getState().set({ settingsOpen: o })}>
-      <SheetContent className="w-[440px] overflow-y-auto sm:max-w-[440px]">
+      <SheetContent className="w-[440px] overflow-y-auto sm:max-w-[440px]" onEscapeKeyDown={keepSheetWhileRecording}>
         <SheetHeader>
           <SheetTitle>Settings</SheetTitle>
           <SheetDescription>Wallet, security, venues and appearance.</SheetDescription>
@@ -59,7 +61,7 @@ export function SettingsSheet() {
         <Tabs defaultValue="wallet" className="px-4 pb-6">
           <TabsList className="w-full">
             <TabsTrigger value="wallet">Wallet</TabsTrigger>
-            <TabsTrigger value="security">Security</TabsTrigger>
+            <TabsTrigger value="security">Trading</TabsTrigger>
             <TabsTrigger value="venues">Venues</TabsTrigger>
             <TabsTrigger value="appearance">Look</TabsTrigger>
             <TabsTrigger value="dev">Dev</TabsTrigger>
@@ -180,7 +182,9 @@ const toMode = (f: TouchIdFrequency): SecurityMode => (f === "every" ? { mode: "
 const fromMode = (m: SecurityMode): TouchIdFrequency => (m.mode === "every_trade" ? "every" : (String(m.minutes) as TouchIdFrequency));
 
 function SecurityTab() {
-  const { touchId, confirmOrders, set } = useSettings();
+  const touchId = useSettings((s) => s.touchId);
+  const confirmOrders = useSettings((s) => s.confirmOrders);
+  const set = useSettings((s) => s.set);
   // the source persists the mode (Rust store / mock localStorage); settings keeps a cache for authorize()
   useEffect(() => {
     source.securityGet().then((m) => set({ touchId: fromMode(m) }), () => {});
@@ -202,10 +206,131 @@ function SecurityTab() {
           </SelectContent>
         </Select>
       </Row>
-      <Row label="Confirm orders" hint="Show a review sheet before signing">
-        <Switch checked={confirmOrders} onCheckedChange={(v) => set({ confirmOrders: v })} aria-label="Confirm orders" />
+      <Row label="Confirm every order" hint="Review each order before signing">
+        <Switch checked={confirmOrders} onCheckedChange={(v) => set({ confirmOrders: v })} aria-label="Confirm every order" />
       </Row>
+      <LargeOrderField />
+      <SizePresetsField />
+      <HotkeysField />
     </div>
+  );
+}
+
+/** Rebind: click a combo, press the new one (Esc cancels). Off while Settings is open. */
+function HotkeysField() {
+  const hotkeys = useSettings((s) => s.hotkeys);
+  const [recording, setRecording] = useState<HotkeyAction | null>(null);
+  const record = (action: HotkeyAction) => (e: KeyboardEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") return setRecording(null);
+    const combo = keyCombo(e.nativeEvent);
+    if (!combo) return;
+    const problem = bindingProblem(hotkeys, action, combo);
+    if (problem) return void toast.error(problem);
+    useSettings.getState().set({ hotkeys: { ...hotkeys, [action]: combo } });
+    setRecording(null);
+  };
+  return (
+    <>
+      <div className="flex items-center justify-between pt-3 pb-1">
+        <p className="text-[11px] font-medium text-muted-foreground">Hotkeys · act on the focused widget's market</p>
+        <Button variant="ghost" size="xs" onClick={() => useSettings.getState().set({ hotkeys: DEFAULT_HOTKEYS })}>
+          Reset to defaults
+        </Button>
+      </div>
+      {HOTKEY_ACTIONS.map((action) => {
+        const isRecording = recording === action;
+        return (
+          <Row key={action} label={HOTKEY_LABEL[action]}>
+            <Button
+              variant="secondary"
+              size="sm"
+              data-recording={isRecording || undefined}
+              aria-label={isRecording ? `Press the new keys for ${HOTKEY_LABEL[action]}, Escape cancels` : `Change ${HOTKEY_LABEL[action]} hotkey`}
+              onClick={() => setRecording(action)}
+              onBlur={() => isRecording && setRecording(null)}
+              onKeyDown={isRecording ? record(action) : undefined}
+              className={cn("min-w-24 font-mono", isRecording && "text-warn")}
+            >
+              {isRecording ? "Press keys…" : <kbd>{formatCombo(hotkeys[action])}</kbd>}
+            </Button>
+          </Row>
+        );
+      })}
+    </>
+  );
+}
+
+/** Esc while recording a hotkey cancels the recording, not the sheet. */
+const keepSheetWhileRecording = (e: globalThis.KeyboardEvent) => {
+  if (e.target instanceof Element && e.target.closest("[data-recording]")) e.preventDefault();
+};
+
+const PRESETS_HINT = `Ticket size buttons, up to ${MAX_SIZE_PRESETS} comma-separated numbers`;
+
+/** Comma-separated preset values; typed freely, validated on blur (invalid reverts). */
+function SizePresetsField() {
+  const presets = useSettings((s) => s.sizePresets);
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    if (draft === null) return;
+    const values = parseSizePresets(draft);
+    if (values) useSettings.getState().set({ sizePresets: { ...presets, values } });
+    else toast.error(`Size presets: ${PRESETS_HINT.toLowerCase()}, each above 0`);
+    setDraft(null);
+  };
+  const setUnit = (unit: string) => useSettings.getState().set({ sizePresets: { ...presets, unit: unit as SizePresets["unit"] } });
+  return (
+    <Row label="Size presets" hint={PRESETS_HINT}>
+      <span className="flex items-center gap-1.5">
+        <Input
+          inputMode="decimal"
+          aria-label="Size presets, comma-separated"
+          value={draft ?? presets.values.join(", ")}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => (e.key === "Enter" ? commit() : null)}
+          className="w-32 text-right font-mono tabular-nums"
+        />
+        <Select value={presets.unit} onValueChange={setUnit}>
+          <SelectTrigger className="w-20" aria-label="Size preset unit"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="usd">USD</SelectItem>
+            <SelectItem value="base">Base</SelectItem>
+          </SelectContent>
+        </Select>
+      </span>
+    </Row>
+  );
+}
+
+/** % of available that triggers the review; typed freely, clamped on blur. */
+function LargeOrderField() {
+  const largeOrderPct = useSettings((s) => s.largeOrderPct);
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    const typed = Number(draft);
+    if (draft !== null && draft.trim() !== "" && Number.isFinite(typed)) {
+      useSettings.getState().set({ largeOrderPct: Math.round(Math.min(LARGE_ORDER_MAX_PCT, Math.max(LARGE_ORDER_MIN_PCT, typed))) });
+    }
+    setDraft(null);
+  };
+  return (
+    <Row label="Large order warning" hint={`Review orders above this % of available. ${LARGE_ORDER_MAX_PCT} turns it off.`}>
+      <span className="flex items-center gap-1.5">
+        <Input
+          inputMode="numeric"
+          aria-label="Large order warning, percent of available balance"
+          value={draft ?? String(largeOrderPct)}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => (e.key === "Enter" ? commit() : null)}
+          className="w-16 text-right font-mono tabular-nums"
+        />
+        <span className="text-[13px] text-muted-foreground">%</span>
+      </span>
+    </Row>
   );
 }
 
@@ -337,11 +462,31 @@ function WithdrawForm({ disabled }: { disabled: boolean }) {
   );
 }
 
+type ToggleSetting = "compact" | "colorblind" | "fillSound";
+
+type ToggleRow = { setting: ToggleSetting; label: string; hint: string };
+
+const APPEARANCE_TOGGLES: ToggleRow[] = [
+  { setting: "compact", label: "Compact density", hint: "Tighter rows and widget headers" },
+  { setting: "colorblind", label: "Colorblind palette", hint: "Blue / orange instead of green / red" },
+  { setting: "fillSound", label: "Fill sound", hint: "Short beep when an order fills" },
+];
+
 function AppearanceTab() {
-  const { compact, set } = useSettings();
   return (
-    <Row label="Compact density" hint="Tighter rows on the board">
-      <Switch checked={compact} onCheckedChange={(v) => set({ compact: v })} aria-label="Compact density" />
+    <div className="flex flex-col gap-1">
+      {APPEARANCE_TOGGLES.map((t) => (
+        <SettingSwitch key={t.setting} {...t} />
+      ))}
+    </div>
+  );
+}
+
+function SettingSwitch({ setting, label, hint }: ToggleRow) {
+  const checked = useSettings((s) => s[setting]);
+  return (
+    <Row label={label} hint={hint}>
+      <Switch checked={checked} onCheckedChange={(v) => useSettings.getState().set({ [setting]: v })} aria-label={label} />
     </Row>
   );
 }

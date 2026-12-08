@@ -1,6 +1,82 @@
 import { expect, test } from "bun:test";
 import type { OrderResult } from "@/model";
-import { decimal, estLiq, insufficient, marginFor, orderOutcome, stepDecimals } from "./trading";
+import {
+  decimal,
+  estLiq,
+  insufficient,
+  marginFor,
+  needsReview,
+  orderOutcome,
+  parseSizePresets,
+  riskSize,
+  stepDecimals,
+  tpslTrigger,
+  validateTpsl,
+  wireTpsl,
+} from "./trading";
+
+test("tpslTrigger: % from entry by side", () => {
+  expect(tpslTrigger(100, 5, "long", "tp")).toBeCloseTo(105);
+  expect(tpslTrigger(100, 5, "long", "sl")).toBeCloseTo(95);
+  expect(tpslTrigger(100, 5, "short", "tp")).toBeCloseTo(95);
+  expect(tpslTrigger(100, 5, "short", "sl")).toBeCloseTo(105);
+});
+
+test("validateTpsl: direction and positivity", () => {
+  expect(validateTpsl({ entry: 100, side: "long", takeProfit: { trigger: 110 }, stopLoss: { trigger: 90 } })).toEqual({});
+  expect(validateTpsl({ entry: 100, side: "short", takeProfit: { trigger: 90 }, stopLoss: { trigger: 110 } })).toEqual({});
+  expect(validateTpsl({ entry: 100, side: "long", takeProfit: { trigger: 95 }, stopLoss: { trigger: 100 } })).toEqual({
+    takeProfit: "Take profit must be above entry",
+    stopLoss: "Stop loss must be below entry",
+  });
+  expect(validateTpsl({ entry: 100, side: "short", takeProfit: { trigger: 105 } })).toEqual({ takeProfit: "Take profit must be below entry" });
+  expect(validateTpsl({ entry: 100, side: "long", stopLoss: { trigger: 0 } }).stopLoss).toBe("Stop loss must be a positive price");
+  expect(validateTpsl({ entry: 100, side: "long", stopLoss: { trigger: Number.NaN } }).stopLoss).toBe("Stop loss must be a positive price");
+  expect(validateTpsl({ entry: 100, side: "long", takeProfit: { trigger: 110, limit: -1 } }).takeProfit).toBe("Take profit limit must be a positive price");
+  expect(validateTpsl({ entry: 0, side: "long", takeProfit: { trigger: 50 } })).toEqual({});
+  expect(validateTpsl({ entry: 100, side: "long" })).toEqual({});
+});
+
+test("wireTpsl: tick decimals, market when no limit", () => {
+  expect(wireTpsl(undefined, 2)).toBeNull();
+  expect(wireTpsl({ trigger: 105.12345 }, 2)).toEqual({ triggerPrice: "105.12", limitPrice: null });
+  expect(wireTpsl({ trigger: 95, limit: 94.999 }, 2)).toEqual({ triggerPrice: "95", limitPrice: "95" });
+});
+
+test("riskSize: risk / stop distance, floored to lot", () => {
+  expect(riskSize({ entry: 100, stop: 95, riskUsd: 50, lot: 0.01 })).toBe(10);
+  expect(riskSize({ entry: 100, stop: 103, riskUsd: 10, lot: 0.01 })).toBe(3.33);
+  expect(riskSize({ entry: 100, stop: 90, riskUsd: 3, lot: 0.1 })).toBe(0.3);
+  expect(riskSize({ entry: 100, stop: 100, riskUsd: 50, lot: 0.01 })).toBeNull();
+  expect(riskSize({ entry: 100, stop: 50, riskUsd: 0.1, lot: 0.01 })).toBeNull();
+  expect(riskSize({ entry: 100, stop: 95, riskUsd: 0, lot: 0.01 })).toBeNull();
+});
+
+test("parseSizePresets", () => {
+  expect(parseSizePresets("100, 500,1000")).toEqual([100, 500, 1000]);
+  expect(parseSizePresets("0.5, 0.5 , 1,")).toEqual([0.5, 1]);
+  expect(parseSizePresets("")).toBeNull();
+  expect(parseSizePresets("1,2,3,4,5")).toBeNull();
+  expect(parseSizePresets("100, abc")).toBeNull();
+  expect(parseSizePresets("-5")).toBeNull();
+});
+
+test("needsReview: confirm-all and fat-finger guard", () => {
+  const on = { confirmOrders: false, largeOrderPct: 25 };
+  const perp = (notional: number, reduceOnly = false) => ({ kind: "perp" as const, notional, leverage: 5, reduceOnly });
+  // margin 100 of 1000 = 10%
+  expect(needsReview(perp(500), 1000, on)).toEqual({ review: false });
+  // margin 620 of 1000 = 62%
+  expect(needsReview(perp(3100), 1000, on)).toEqual({ review: true, pct: 62 });
+  expect(needsReview(perp(3100, true), 1000, on)).toEqual({ review: false });
+  expect(needsReview(perp(3100, true), 1000, { ...on, confirmOrders: true })).toEqual({ review: false });
+  expect(needsReview(perp(5000), 1000, { ...on, largeOrderPct: 100 })).toEqual({ review: false });
+  expect(needsReview(perp(500), 1000, { ...on, confirmOrders: true })).toEqual({ review: true });
+  expect(needsReview({ kind: "prediction", amountUsd: 300 }, 1000, on)).toEqual({ review: true, pct: 30 });
+  expect(needsReview({ kind: "prediction", amountUsd: 200 }, 1000, on)).toEqual({ review: false });
+  expect(needsReview(perp(3100), undefined, on)).toEqual({ review: false });
+  expect(needsReview(perp(3100), 0, on)).toEqual({ review: false });
+});
 
 test("order outcome mapping", () => {
   const r = (status: OrderResult["status"], extra: Partial<OrderResult> = {}): OrderResult => ({

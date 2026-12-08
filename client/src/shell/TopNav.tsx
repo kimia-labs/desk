@@ -1,68 +1,108 @@
-import { useState } from "react";
-import { motion } from "motion/react";
-import { IconCheck, IconPencil, IconSearch } from "@tabler/icons-react";
+import type { ReactNode } from "react";
+import {
+  IconLayoutSidebarLeftCollapse,
+  IconLayoutSidebarLeftExpand,
+  IconLock,
+  IconLockOpen,
+  IconSearch,
+  IconSettings,
+} from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useBoards } from "@/store/boards";
+import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
+import { NAV_CHIP } from "@/shell/navClasses";
+import { NavBalance } from "@/shell/NavBalance";
+import { PanicMenu } from "@/shell/PanicMenu";
+import { WalletChip } from "@/shell/WalletChip";
+import kimiaMark from "@/assets/brand/kimia-mark.png";
 
-// ponytail: Globe/News are placeholders until defined; Boards is the only live section
-const SECTIONS = ["Boards", "Globe", "News"] as const;
+const openSearch = () => useUi.getState().set({ commandOpen: true });
+const openSettings = () => useUi.getState().set({ settingsOpen: true });
+const toggleSidebar = () => useSettings.getState().set({ sidebarOpen: !useSettings.getState().sidebarOpen });
+const toggleLayoutLock = () => useBoards.getState().setEditMode(!useBoards.getState().editMode);
+
+const LOGO = <img src={kimiaMark} alt="Desk" width={22} height={22} className="h-[22px] w-[22px] shrink-0" />;
 
 export function TopNav() {
-  const [section, setSection] = useState<(typeof SECTIONS)[number]>("Boards");
-  const editMode = useBoards((s) => s.editMode);
-
   return (
-    <div data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-6">
+    <div data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-4">
+      <div className="flex items-center gap-1.5">
+        {LOGO}
+        <SidebarToggle />
+      </div>
       <button
         type="button"
-        onClick={() => useUi.getState().set({ commandOpen: true })}
+        onClick={openSearch}
         aria-label="Search markets, widgets and boards (⌘K)"
-        className="flex h-12 w-[300px] shrink-0 items-center gap-3 rounded-[18px] bg-background/60 px-4 text-[14px] text-muted-foreground transition-colors duration-150 hover:text-foreground"
+        className={cn(NAV_CHIP, "w-[320px] gap-2.5 text-muted-foreground hover:text-foreground")}
       >
-        <IconSearch className="h-[18px] w-[18px]" aria-hidden />
+        <IconSearch className="h-4 w-4" aria-hidden />
         <span className="flex-1 text-left">Search markets, widgets…</span>
-        <kbd className="rounded-md bg-panel px-1.5 py-0.5 font-mono text-[11px] text-faint">⌘K</kbd>
+        <kbd className="rounded-md bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">⌘K</kbd>
       </button>
 
-      <div className="h-7 w-px bg-line" />
-
-      <nav className="flex items-center gap-7">
-        {SECTIONS.map((s) => (
-          <button
-            key={s}
-            type="button"
-            aria-current={section === s ? "page" : undefined}
-            onClick={() => setSection(s)}
-            className={cn(
-              "relative py-1 text-[15px] transition-colors duration-150",
-              section === s ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            {s}
-            {section === s && (
-              <motion.span
-                layoutId="nav-underline"
-                className="absolute inset-x-0 -bottom-1 h-0.5 rounded-full bg-foreground"
-                transition={{ type: "spring", stiffness: 500, damping: 40 }}
-              />
-            )}
-          </button>
-        ))}
-      </nav>
-
       <div className="ml-auto flex items-center gap-2">
-        <Button
-          variant={editMode ? "default" : "secondary"}
-          className={cn("h-10 rounded-chip px-4", !editMode && "bg-panel hover:bg-panel-2")}
-          aria-pressed={editMode}
-          onClick={() => useBoards.getState().setEditMode(!editMode)}
-        >
-          {editMode ? <IconCheck aria-hidden /> : <IconPencil aria-hidden />}
-          {editMode ? "Done" : "Edit"}
-        </Button>
+        <NavBalance />
+        <WalletChip />
+        <PanicMenu />
+        <ShortcutTip label="Settings" keys="⌘,">
+          <Button variant="ghost" size="icon" aria-label="Settings" onClick={openSettings} className="text-muted-foreground">
+            <IconSettings aria-hidden />
+          </Button>
+        </ShortcutTip>
+        <LayoutLock />
       </div>
     </div>
+  );
+}
+
+function SidebarToggle() {
+  const isOpen = useSettings((s) => s.sidebarOpen);
+  return (
+    <ShortcutTip label={isOpen ? "Collapse sidebar" : "Expand sidebar"} keys="⌘\">
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-label={isOpen ? "Collapse sidebar (⌘\\)" : "Expand sidebar (⌘\\)"}
+        aria-expanded={isOpen}
+        onClick={toggleSidebar}
+        className="text-muted-foreground"
+      >
+        {isOpen ? <IconLayoutSidebarLeftCollapse aria-hidden /> : <IconLayoutSidebarLeftExpand aria-hidden />}
+      </Button>
+    </ShortcutTip>
+  );
+}
+
+/** editMode off = locked (default): drag/resize disabled. */
+function LayoutLock() {
+  const isUnlocked = useBoards((s) => s.editMode);
+  return (
+    <ShortcutTip label={isUnlocked ? "Lock layout" : "Unlock layout"} keys="⌘E">
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-pressed={isUnlocked}
+        aria-label={isUnlocked ? "Lock layout (⌘E)" : "Unlock layout (⌘E)"}
+        onClick={toggleLayoutLock}
+        className={cn("text-muted-foreground", isUnlocked ? "skeuo bg-panel text-foreground" : null)}
+      >
+        {isUnlocked ? <IconLockOpen aria-hidden /> : <IconLock aria-hidden />}
+      </Button>
+    </ShortcutTip>
+  );
+}
+
+function ShortcutTip({ label, keys, children }: { label: string; keys: string; children: ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent>
+        {label} <kbd className="font-mono">{keys}</kbd>
+      </TooltipContent>
+    </Tooltip>
   );
 }

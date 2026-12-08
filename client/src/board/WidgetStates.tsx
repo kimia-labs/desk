@@ -14,9 +14,11 @@ import { useUi } from "@/store/ui";
 
 export function WidgetLoading({ rows = 6 }: { rows?: number }) {
   return (
-    <div role="status" aria-busy="true" aria-label="Loading" className="flex h-full flex-col gap-2 p-4">
+    <div role="status" aria-busy="true" aria-label="Loading" className="flex h-full flex-col px-3 py-1.5">
       {Array.from({ length: rows }, (_, i) => (
-        <Skeleton key={i} className="h-4 rounded-md bg-panel-2" style={{ width: `${90 - ((i * 13) % 40)}%` }} />
+        <div key={i} className="flex h-[var(--row-h)] shrink-0 items-center">
+          <Skeleton className="h-3 rounded-md bg-panel-2" style={{ width: `${90 - ((i * 13) % 40)}%` }} />
+        </div>
       ))}
     </div>
   );
@@ -26,11 +28,11 @@ export function WidgetEmpty({ message, action }: { message: string; action?: { l
   return (
     <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center">
       <p className="text-[12px] text-muted-foreground">{message}</p>
-      {action && (
+      {action ? (
         <Button size="sm" variant="secondary" onClick={action.onClick}>
           {action.label}
         </Button>
-      )}
+      ) : null}
     </div>
   );
 }
@@ -69,18 +71,21 @@ export function FeedGate({ venues, partial, children }: { venues: Venue[]; parti
   if (partial) {
     if (!venues.some((v) => feeds[v].status === "live") && venues.some((v) => feeds[v].status === "loading")) return <WidgetLoading />;
     const down = venues.filter((v) => feeds[v].status === "error");
+    // disconnect notices float over the bottom edge so live rows never shift
     return (
-      <div className="flex h-full flex-col">
-        {down.map((v) => (
-          <div key={v} role="alert" className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-[12px] text-muted-foreground">
-            <span className={cn("h-2 w-2 rounded-full", STATUS_DOT.disconnected)} aria-hidden />
-            <span className="min-w-0 flex-1">{VENUE_LABEL[v]} feed disconnected.</span>
-            <Button size="xs" variant="secondary" onClick={() => retryVenue(v)}>
-              Retry
-            </Button>
-          </div>
-        ))}
-        <div className="min-h-0 flex-1">{children}</div>
+      <div className="relative h-full">
+        {children}
+        <div className="absolute inset-x-0 bottom-0 flex flex-col">
+          {down.map((v) => (
+            <div key={v} role="alert" className="flex h-[var(--row-h)] items-center gap-2 border-t border-line bg-panel/95 px-3 text-[12px] text-muted-foreground">
+              <span className={cn("h-2 w-2 rounded-full", STATUS_DOT.disconnected)} aria-hidden />
+              <span className="min-w-0 flex-1">{VENUE_LABEL[v]} feed disconnected.</span>
+              <Button size="xs" variant="secondary" onClick={() => retryVenue(v)}>
+                Retry
+              </Button>
+            </div>
+          ))}
+        </div>
       </div>
     );
   }

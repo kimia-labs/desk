@@ -11,9 +11,11 @@ import type {
   OrderResult,
   PredictionEvent,
   SecurityMode,
+  Side,
   StreamEvent,
   Sub,
   Ticker,
+  TpSl,
   Venue,
   VenueAccount,
   WalletStatus,
@@ -22,7 +24,7 @@ import type {
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
 
-export type Interval = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+export type Interval ="1m" | "5m" | "15m" | "1h" | "4h" | "1d";
 export type DataSourceKind = "mock" | "rust";
 export type DevVenueState = "live" | "frozen" | "error";
 export const DEV_ORDER_STATES = [
@@ -58,6 +60,13 @@ export interface DataSource {
   // trading
   placeOrder(venue: Venue, req: OrderRequest): Promise<OrderResult>;
   cancelOrder(venue: Venue, symbol: string, venueOrderId: string): Promise<void>;
+  /**
+   * Perps: set or replace TP/SL on the open position (side long/short). A missing leg is left
+   * as is; remove a leg by cancelling its trigger row in openOrders. Rejects code "unsupported".
+   */
+  setPositionTpsl(venue: Venue, symbol: string, side: Side, takeProfit?: TpSl | null, stopLoss?: TpSl | null): Promise<void>;
+  /** Cancels open orders on one symbol or all; resolves to the count. Rejects code "unsupported". */
+  cancelAll(venue: Venue, symbol?: string): Promise<number>;
   /** null = provably dead (safe to re-place); rejects "unknown" = keep checking */
   orderStatus(venue: Venue, clientId: string): Promise<OrderResult | null>;
   // wallet

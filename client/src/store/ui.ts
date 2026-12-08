@@ -9,6 +9,10 @@ export type TicketIntent = {
   market?: MarketRef;
   price?: number;
   side?: Side;
+  /** only this ticket applies it (overrides link matching) */
+  ticketId?: string;
+  /** trading hotkey: market order at size preset N (0-based) through the ticket's normal submit */
+  presetOrder?: number;
   nonce: number;
 };
 

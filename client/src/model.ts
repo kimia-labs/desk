@@ -35,6 +35,7 @@ export type {
   Sub,
   Ticker,
   TimeInForce,
+  TpSl,
   VenueAccount,
   VenueStatus,
   WalletKind,

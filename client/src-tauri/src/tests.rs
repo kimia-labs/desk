@@ -50,6 +50,18 @@ struct FakeVenue {
     runs: AtomicUsize,
     subs: Mutex<Vec<Subscription>>,
     signed_by: Mutex<Vec<Pubkey>>,
+    tpsl_calls: Mutex<Vec<TpslCall>>,
+    cancel_all_calls: Mutex<Vec<Option<String>>>,
+}
+
+type TpslCall = (String, Side, Option<TpSl>, Option<TpSl>);
+
+/// Stands in for the trait default on venues without TP/SL or cancel-all (Jupiter Predict).
+fn unsupported(what: &str) -> Error {
+    Error::Rejected {
+        code: "unsupported".into(),
+        message: format!("{what} not supported on this venue"),
+    }
 }
 
 fn venue(id: VenueId, fail_runs: usize) -> Arc<FakeVenue> {
@@ -59,6 +71,8 @@ fn venue(id: VenueId, fail_runs: usize) -> Arc<FakeVenue> {
         runs: AtomicUsize::new(0),
         subs: Mutex::default(),
         signed_by: Mutex::default(),
+        tpsl_calls: Mutex::default(),
+        cancel_all_calls: Mutex::default(),
     })
 }
 
@@ -129,6 +143,37 @@ impl Venue for FakeVenue {
     async fn cancel_order(&self, _: &str, _: &str, signer: &dyn Signer) -> Result<()> {
         self.signed_by.lock().unwrap().push(signer.pubkey());
         Ok(())
+    }
+    async fn set_position_tpsl(
+        &self,
+        symbol: &str,
+        side: Side,
+        take_profit: Option<&TpSl>,
+        stop_loss: Option<&TpSl>,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        if self.id == VenueId::JupiterPredict {
+            return Err(unsupported("TP/SL"));
+        }
+        self.signed_by.lock().unwrap().push(signer.pubkey());
+        self.tpsl_calls.lock().unwrap().push((
+            symbol.into(),
+            side,
+            take_profit.cloned(),
+            stop_loss.cloned(),
+        ));
+        Ok(())
+    }
+    async fn cancel_all(&self, symbol: Option<&str>, signer: &dyn Signer) -> Result<u32> {
+        if self.id == VenueId::JupiterPredict {
+            return Err(unsupported("cancel all"));
+        }
+        self.signed_by.lock().unwrap().push(signer.pubkey());
+        self.cancel_all_calls
+            .lock()
+            .unwrap()
+            .push(symbol.map(Into::into));
+        Ok(2)
     }
     async fn order_status(&self, _: &Pubkey, _: &str) -> Result<Option<OrderResult>> {
         Ok(None)
@@ -247,6 +292,15 @@ fn req() -> OrderRequest {
         size: Size::Base(Decimal::ONE),
         reduce_only: false,
         leverage: None,
+        take_profit: None,
+        stop_loss: None,
+    }
+}
+
+fn tp() -> TpSl {
+    TpSl {
+        trigger_price: Decimal::TEN,
+        limit_price: None,
     }
 }
 
@@ -580,6 +634,11 @@ async fn trading_needs_a_signing_wallet() {
             .cancel_order(VenueId::Pacifica, "SOL", "1")
             .await
             .unwrap_err(),
+        r.app
+            .set_position_tpsl(VenueId::Phoenix, "SOL", Side::Long, Some(&tp()), None)
+            .await
+            .unwrap_err(),
+        r.app.cancel_all(VenueId::Phoenix, None).await.unwrap_err(),
         r.app.phoenix_register().await.unwrap_err(),
         r.app
             .phoenix_funds(false, "USDC", Decimal::ONE)
@@ -693,6 +752,55 @@ async fn orders_sign_with_main_or_pacifica_agent() {
         r.events.lock().unwrap().last(),
         Some(StreamEvent::Desk(_))
     ));
+}
+
+#[tokio::test]
+async fn tpsl_and_cancel_all_sign_with_trade_key() {
+    let r = rig();
+    let st = r.app.wallet_create().await.unwrap();
+    let main = Pubkey::from_base58(st.pubkey.as_deref().unwrap()).unwrap();
+    let sl = TpSl {
+        trigger_price: Decimal::ONE,
+        limit_price: Some(Decimal::TWO),
+    };
+
+    r.app
+        .set_position_tpsl(VenueId::Phoenix, "SOL", Side::Short, Some(&tp()), Some(&sl))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.app
+            .cancel_all(VenueId::Phoenix, Some("SOL"))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(r.app.cancel_all(VenueId::Phoenix, None).await.unwrap(), 2);
+    let phoenix = &r.venues[1];
+    assert_eq!(
+        *phoenix.tpsl_calls.lock().unwrap(),
+        vec![("SOL".into(), Side::Short, Some(tp()), Some(sl))]
+    );
+    assert_eq!(
+        *phoenix.cancel_all_calls.lock().unwrap(),
+        vec![Some("SOL".into()), None]
+    );
+    assert_eq!(*phoenix.signed_by.lock().unwrap(), vec![main; 3]);
+
+    for e in [
+        r.app
+            .set_position_tpsl(VenueId::JupiterPredict, "x", Side::Long, None, None)
+            .await
+            .unwrap_err(),
+        r.app
+            .cancel_all(VenueId::JupiterPredict, None)
+            .await
+            .unwrap_err(),
+    ] {
+        let dto = ErrorDto::from(e);
+        assert_eq!(dto.kind, ErrorKind::Rejected);
+        assert_eq!(dto.code.as_deref(), Some("unsupported"));
+    }
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ import type {
 import { VENUE_LABEL } from "@/model";
 import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
 import { PREDICT_FEE, TAKER_FEE, estLiq, findReducible, marginFor } from "@/lib/trading";
+import type { TpSl } from "@/model";
 import type { DataSource, DevOrderState, DevVenueState, Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
@@ -40,6 +41,10 @@ const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fail = (kind: ErrorKind, message: string): never => {
   throw { kind, message } satisfies ErrorDto;
+};
+/** Same shape as the Rust trait default for venues without the feature. */
+const unsupported = (what: string): never => {
+  throw { kind: "rejected", code: "unsupported", message: `${what} not supported on this venue` } satisfies ErrorDto;
 };
 const randomBase58 = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => BASE58[b % BASE58.length]).join("");
 
@@ -216,7 +221,7 @@ function valuePosition(p: OpenPosition): Position {
   const direction = p.side === "short" ? -1 : 1;
   const uPnl = (mark - p.entry) * p.size * direction;
   const equityUsd = p.kind === "prediction" ? mark * p.size : p.margin + uPnl;
-  return { ...p, mark, uPnl, equityUsd };
+  return { ...p, mark, uPnl, equityUsd, takeProfit: legPrice(p, "take_profit"), stopLoss: legPrice(p, "stop") };
 }
 
 const STATUS: Record<DevVenueState, VenueAccount["status"]> = { live: "ok", frozen: "stale", error: "disconnected" };
@@ -273,7 +278,8 @@ function fillPerp(market: Market, req: OrderRequest, result: OrderResult): Order
     const realized = (price - p.entry) * closed * direction - price * closed * TAKER_FEE;
     const releasedMargin = (p.margin * closed) / p.size;
     collateral[market.venue] += releasedMargin + realized;
-    positions = p.size - closed <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - closed, margin: q.margin - releasedMargin } : q));
+    if (p.size - closed <= 0) dropLegs(p);
+    positions =p.size - closed <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - closed, margin: q.margin - releasedMargin } : q));
     return { ...result, filledSize: closed, avgPrice: price };
   }
   const leverage = req.leverage ?? 5;
@@ -321,6 +327,53 @@ function addPosition(fill: OpenPosition) {
   positions = positions.map((p) => (same(p) ? { ...p, size, entry, margin: p.margin + fill.margin, liqPx: fill.liqPx } : p));
 }
 
+// ---- TP/SL legs: trigger rows in openOrders, mirrored onto the position ----
+
+type Leg = "take_profit" | "stop";
+
+const legOf = (o: OpenOrder): Leg | undefined => {
+  if (o.orderType.startsWith("take_profit")) return "take_profit";
+  if (o.orderType.startsWith("stop")) return "stop";
+};
+const onPosition = (o: OpenOrder, p: OpenPosition) => o.venue === p.venue && o.symbol === p.symbol;
+const legPrice = (p: OpenPosition, leg: Leg) => openOrders.find((o) => onPosition(o, p) && legOf(o) === leg)?.triggerPrice;
+
+/** Closes the whole position when triggered: reduce side, position size. */
+function legRow(p: OpenPosition, leg: Leg, tpsl: TpSl): OpenOrder {
+  const limit = tpsl.limitPrice == null ? undefined : Number(tpsl.limitPrice);
+  return {
+    venue: p.venue,
+    symbol: p.symbol,
+    side: p.side === "long" ? "sell" : "buy",
+    price: limit,
+    size: p.size,
+    status: "open",
+    orderType: limit === undefined ? `${leg}_market` : `${leg}_limit`,
+    triggerPrice: Number(tpsl.triggerPrice),
+    venueOrderId: randomBase58(10),
+    createdAt: Date.now(),
+  };
+}
+
+/** Replaces the given legs; a missing leg stays as is. */
+function setLegs(p: OpenPosition, takeProfit?: TpSl | null, stopLoss?: TpSl | null) {
+  const legs = [takeProfit && legRow(p, "take_profit", takeProfit), stopLoss && legRow(p, "stop", stopLoss)].filter((o): o is OpenOrder => !!o);
+  const replaced = new Set(legs.map(legOf));
+  openOrders = [...openOrders.filter((o) => !(onPosition(o, p) && replaced.has(legOf(o)))), ...legs];
+}
+
+function dropLegs(p: OpenPosition) {
+  openOrders = openOrders.filter((o) => !(onPosition(o, p) && legOf(o)));
+}
+
+/** Venues attach the ticket's TP/SL to the position the order opened. */
+function attachLegs(market: Market, req: OrderRequest) {
+  if (market.kind !== "perp" || req.reduceOnly || (!req.takeProfit && !req.stopLoss)) return;
+  const side = req.side === "buy" ? "long" : "short";
+  const held = positions.find((p) => p.venue === market.venue && p.symbol === market.symbol && p.side === side);
+  if (held) setLegs(held, req.takeProfit, req.stopLoss);
+}
+
 const fill = (market: Market, req: OrderRequest, base: OrderResult) =>
   market.kind === "prediction" ? fillPrediction(market, req, base) : fillPerp(market, req, base);
 
@@ -335,6 +388,7 @@ function toOpenOrder(market: Market, req: OrderRequest, result: OrderResult): Op
     // remaining in base units / shares
     size: req.size.unit === "base" ? value : value / lastOf(market),
     status: result.status,
+    orderType: req.kind.type,
     venueOrderId: result.venueOrderId ?? randomBase58(10),
     clientId: req.clientId,
     createdAt: Date.now(),
@@ -510,6 +564,8 @@ export const mockSource: DataSource = {
     }
     // ponytail: mock fills at top of book; slippageBps isn't simulated
     else result = fill(market, req, base);
+    // ponytail: a resting limit's TP/SL never attaches (mock never fills limits)
+    if (result.filledSize > 0) attachLegs(market, req);
     results.set(req.clientId, result);
     // landed, but the confirmation "timed out": the UI must reconcile via orderStatus
     if (forced === "unknown") {
@@ -523,6 +579,23 @@ export const mockSource: DataSource = {
     const order = openOrders.find((o) => o.venueOrderId === venueOrderId) ?? fail("rejected", "Order not found");
     if (order.status === "pending") fail("rejected", "Pending orders can't be cancelled");
     openOrders = openOrders.filter((o) => o !== order);
+  },
+  async setPositionTpsl(venue, symbol, side, takeProfit, stopLoss) {
+    await sleep(400);
+    requireSigner();
+    if (venue === "jupiter_predict") unsupported("TP/SL");
+    const held = positions.find((p) => p.venue === venue && p.symbol === symbol && p.side === side) ?? fail("rejected", "No open position");
+    setLegs(held, takeProfit, stopLoss);
+  },
+  async cancelAll(venue, symbol) {
+    await sleep(400);
+    requireSigner();
+    if (venue === "jupiter_predict") unsupported("cancel all");
+    // like Phoenix: TP/SL legs stay (they guard positions); pending orders can't be cancelled
+    const cancels = (o: OpenOrder) => o.venue === venue && (!symbol || o.symbol === symbol) && o.status !== "pending" && !legOf(o);
+    const count = openOrders.filter(cancels).length;
+    openOrders = openOrders.filter((o) => !cancels(o));
+    return count;
   },
   async orderStatus(_venue, clientId) {
     await sleep(500);

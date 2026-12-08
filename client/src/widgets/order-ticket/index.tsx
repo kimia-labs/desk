@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 import { motion } from "motion/react";
 import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
@@ -9,8 +9,11 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { playFill } from "@/lib/sound";
 import { WidgetEmpty } from "@/board/WidgetStates";
 import { formatCents, formatNumber, formatUsd } from "@/lib/format";
+import { isTyping } from "@/lib/hotkeys";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
@@ -28,8 +31,12 @@ import {
   findReducible,
   insufficient,
   marginFor,
+  needsReview,
   orderOutcome,
   stepDecimals,
+  validateTpsl,
+  wireTpsl,
+  type PerpSide,
 } from "@/lib/trading";
 import { source, toErrorDto } from "@/data/source";
 import { tickerSub, useSubs } from "@/data/connect";
@@ -39,6 +46,8 @@ import { findMarket, useMarket } from "@/store/market";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
+import { RiskSizing } from "./RiskSizing";
+import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, type TpslLegs } from "./TpslSection";
 
 type Config = { market?: MarketRef };
 
@@ -61,13 +70,20 @@ type Flight = {
   since: number;
   /** captured at click: the toast describes what was sent, not the current inputs */
   describe: string;
+  /** short "Long 1.5 SOL" for the fill toast */
+  label: string;
   requested: number;
 };
 
 const STILL_CHECKING_MS = 10_000;
+const SHIFT_STEP_MULTIPLIER = 10;
+const ARROW_DIRECTION: Record<string, 1 | -1 | undefined> = { ArrowUp: 1, ArrowDown: -1 };
+const DEFAULT_LOT = 0.01;
+const SUBMIT_LONG = "skeuo bg-pos text-neutral-950 hover:bg-pos/90";
+const SUBMIT_SHORT = "skeuo bg-neg text-neutral-950 hover:bg-neg/90";
+const USD_STEP = 1;
+const SIZE_PCT_CHIPS = [25, 50, 75, 100];
 const trim = (n: number, decimals = 4) => String(Number(n.toFixed(decimals)));
-const isTyping = (el: EventTarget) =>
-  el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
 
 function Ticket({ id, config, market }: { id: string; config: Config; market: Market }) {
   const isPrediction = market.kind === "prediction";
@@ -82,6 +98,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const book = useMarket((s) => s.books[market.id]);
   const gate = useUi((s) => s.venueGates[market.venue]);
   const confirmOrders = useSettings((s) => s.confirmOrders);
+  const largeOrderPct = useSettings((s) => s.largeOrderPct);
+  const sizePresets = useSettings((s) => s.sizePresets);
   const now = useNow();
 
   const [isLong, setIsLong] = useState(true);
@@ -93,15 +111,33 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const [leverage, setLeverage] = useState(5);
   const [reduceOnly, setReduceOnly] = useState(false);
   const [amountInput, setAmountInput] = useState("");
-  const [reviewOpen, setReviewOpen] = useState(false);
+  const [tpsl, setTpsl] = useState(EMPTY_TPSL);
+  // open review; pct set when the large-order guard opened it
+  const [review, setReview] = useState<{ pct?: number } | null>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
   // One order at a time. "checking" = venue never confirmed (ErrorDto unknown): it may have
   // landed, so the ticket stays locked until orderStatus settles it. Never auto-retried.
   const [flight, setFlight] = useState<Flight | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [busyUntil, setBusyUntil] = useState(0);
   const busy = useRef(false);
+  // nonce of the hotkey order to submit once its size/side/type state has rendered
+  const [hotkeySubmit, setHotkeySubmit] = useState(0);
 
-  useTicketIntent({ id, config, link, market, setIsLong, setOrderType, setLimit });
+  const applyPreset = (value: number) => {
+    setUnit(sizePresets.unit);
+    setSizeInput(String(value));
+  };
+  const placePresetOrder = (presetIndex: number, nonce: number) => {
+    if (isPrediction) return void toast.error("Hotkey orders trade perps only");
+    const value = sizePresets.values[presetIndex];
+    if (value === undefined) return void toast.error(`Size preset ${presetIndex + 1} isn't set`);
+    setOrderType("market");
+    applyPreset(value);
+    setHotkeySubmit(nonce);
+  };
+
+  useTicketIntent({ id, config, link, market, setIsLong, setOrderType, setLimit, placePresetOrder });
 
   const isLimit = !isPrediction && orderType === "limit";
   const limitPrice = limit.marketId === market.id ? Number(limit.value) || 0 : 0;
@@ -153,6 +189,15 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     };
   }
 
+  const perpSide: PerpSide = isLong ? "long" : "short";
+  const priceDecimals = stepDecimals(market.tick, market.decimals);
+  // legs apply only while the section is visible and open (what you see is what gets sent)
+  const hasTpsl = !isPrediction && !reduceOnly && tpsl.open;
+  const legs: TpslLegs = hasTpsl ? resolveLegs(tpsl, quote.price, perpSide) : {};
+  const tpslErrors = validateTpsl({ entry: quote.price, side: perpSide, ...legs });
+  const tpslError = tpslErrors.takeProfit ?? tpslErrors.stopLoss;
+  const tpslRows = tpslReviewRows(legs, market.decimals);
+
   const reducible = isPrediction ? -1 : findReducible(positions, market, quote.side);
   const reason = blockReason();
 
@@ -169,6 +214,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (isPrediction && Number(amountInput) < PREDICT_MIN_USD) return `Minimum ${formatUsd(PREDICT_MIN_USD, 0)}`;
     if (reduceOnly && reducible < 0) return "No position to reduce";
     if (reduceOnly && quote.size > positions[reducible].size) return "Size exceeds position";
+    if (tpslError) return tpslError;
     if (insufficient(quote.cost, availableUsd)) return isPrediction ? "Insufficient balance" : "Insufficient margin";
     return null;
   }
@@ -183,7 +229,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   async function execute() {
     if (busy.current || reason) return;
     busy.current = true;
-    setReviewOpen(false);
+    setReview(null);
     const approved = await authorize(isPrediction ? `${describe} · ${market.name}` : describe);
     if (!approved) {
       busy.current = false;
@@ -192,7 +238,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     }
     // one clientId per click: the venue (and orderStatus) dedupe on it
     const order = buildOrder(crypto.randomUUID());
-    const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, requested: quote.size };
+    const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size };
     setFlight(sent);
     try {
       report(await source.placeOrder(market.venue, order), sent);
@@ -227,9 +273,14 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     // venue answered: whatever gated it this session no longer holds
     if (useUi.getState().venueGates[f.venue]) useUi.getState().setVenueGate(f.venue, null);
     const price = result.avgPrice ?? quote.price;
-    const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
-    const o = orderOutcome(result, f.describe, f.requested, at);
+    const at = isPrediction ? formatCents(price) : `$${formatNumber(price, market.decimals)}`;
+    const o =
+      result.status === "filled"
+        ? { level: "success" as const, text: `Filled ${f.label} @ ${at} · ${VENUE_LABEL[f.venue]}` }
+        : orderOutcome(result, f.describe, f.requested, at);
     toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
+    if (o.level !== "error") setTpsl(clearTpslLegs);
+    if (result.status === "filled" || result.status === "partially_filled") playFill();
   }
 
   function onError(err: ErrorDto) {
@@ -283,14 +334,35 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       size: { unit: "base", value: decimal(quote.size, stepDecimals(market.lot, 6)) },
       reduceOnly,
       leverage,
+      takeProfit: wireTpsl(legs.takeProfit, priceDecimals),
+      stopLoss: wireTpsl(legs.stopLoss, priceDecimals),
     };
   }
 
   function submit() {
     if (busy.current || flight || reason) return;
-    if (confirmOrders && !reviewOpen) return setReviewOpen(true);
+    if (!review) {
+      const r = needsReview(
+        isPrediction
+          ? { kind: "prediction", amountUsd: Number(amountInput) || 0 }
+          : { kind: "perp", notional: quote.size * quote.price, leverage, reduceOnly },
+        availableUsd,
+        { confirmOrders, largeOrderPct },
+      );
+      if (r.review) return setReview({ pct: r.pct });
+    }
     void execute();
   }
+
+  // the hotkey has no button to grey out: say why it didn't go
+  const submitFromHotkey = useEffectEvent(() => {
+    const blocked = busy.current || flight ? "An order is still in flight" : reason;
+    if (blocked) return void toast.error(blocked);
+    submit();
+  });
+  useEffect(() => {
+    if (hotkeySubmit) submitFromHotkey();
+  }, [hotkeySubmit]);
 
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     if (e.metaKey && e.key === "Enter") {
@@ -310,6 +382,16 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (quote.price <= 0) return;
     const notional = (available * pct) / 100 / (1 / leverage + TAKER_FEE);
     setSizeInput(unit === "base" ? trim(notional / quote.price) : trim(notional, 2));
+  };
+  const lot = market.lot ?? DEFAULT_LOT;
+  const presetChips = sizePresets.values.map((value) => ({
+    label: sizePresets.unit === "usd" ? `$${formatNumber(value, stepDecimals(value, 0))}` : `${value} ${market.symbol}`,
+    onClick: () => applyPreset(value),
+  }));
+  const applyRiskSize = (size: number, stop: number) => {
+    setUnit("base");
+    setSizeInput(String(size));
+    setTpsl((t) => ({ ...t, sl: { ...t.sl, mode: "price", trigger: decimal(stop, priceDecimals) } }));
   };
   const toggleUnit = () => {
     const n = Number(sizeInput) || 0;
@@ -363,6 +445,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           value={limit.marketId === market.id ? limit.value : ""}
           placeholder={last ? formatNumber(last, market.decimals) : "0"}
           onChange={(v) => setLimit({ marketId: market.id, value: v })}
+          step={market.tick}
           suffix={<span className="text-muted-foreground">USD</span>}
         />
       )}
@@ -375,6 +458,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           value={amountInput}
           placeholder="0.00"
           onChange={setAmountInput}
+          step={USD_STEP}
           suffix={<span className="text-muted-foreground">USD</span>}
           chips={[
             ...[10, 50, 100].map((usd) => ({ label: `+$${usd}`, onClick: () => addAmount(usd) })),
@@ -390,9 +474,11 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             value={sizeInput}
             placeholder="0"
             onChange={setSizeInput}
+            step={unit === "base" ? lot : USD_STEP}
             suffix={
               <button
                 type="button"
+                tabIndex={-1}
                 onClick={toggleUnit}
                 aria-label={`Size in ${unit === "base" ? market.symbol : "USD"}, switch to ${unit === "base" ? "USD" : market.symbol}`}
                 className="flex items-center gap-1 rounded-md px-1.5 py-1 text-muted-foreground hover:bg-panel-2 hover:text-foreground"
@@ -401,14 +487,16 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 <IconArrowsExchange className="h-3.5 w-3.5" aria-hidden />
               </button>
             }
-            chips={[25, 50, 75, 100].map((pct) => ({ label: pct === 100 ? "Max" : `${pct}%`, onClick: () => setSizePct(pct) }))}
+            chips={[...SIZE_PCT_CHIPS.map((pct) => ({ label: pct === 100 ? "Max" : `${pct}%`, onClick: () => setSizePct(pct) })), ...presetChips]}
           />
+          {/* mouse aid: kept out of Tab order */}
           <Slider
             aria-label="Size as % of available margin"
             value={[sizePct]}
             onValueChange={([pct]) => setSizePct(pct)}
             max={100}
             step={1}
+            thumbTabIndex={-1}
           />
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -430,6 +518,11 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             </div>
             <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
           </div>
+          {!reduceOnly && (
+            <TpslSection id={id} draft={tpsl} onChange={setTpsl} entry={quote.price} side={perpSide} decimals={market.decimals} errors={tpslErrors}>
+              <RiskSizing id={`${id}-risk`} entry={quote.price} available={available} lot={lot} symbol={market.symbol} onApply={applyRiskSize} />
+            </TpslSection>
+          )}
         </>
       )}
 
@@ -461,32 +554,26 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             Connect wallet
           </Button>
         ) : (
-          <Button
-            onClick={submit}
-            disabled={reason !== null || flight !== null}
-            title={reason ?? undefined}
-            className={cn(
-              "h-11 w-full rounded-control text-[13px] font-semibold disabled:opacity-100",
-              reason || flight
-                ? "bg-panel-2 text-muted-foreground"
-                : isLong
-                  ? "skeuo bg-pos text-neutral-950 hover:bg-pos/90"
-                  : "skeuo bg-neg text-neutral-950 hover:bg-neg/90",
-            )}
-          >
-            {flight && <IconLoader2 className="animate-spin" aria-hidden />}
-            {flight ? (flight.phase === "sending" ? "Submitting…" : "Waiting for the venue") : (reason ?? quote.label)}
-            {!flight && !reason && <kbd className="ml-1 font-mono text-[11px] opacity-60">⌘↵</kbd>}
-          </Button>
+          <SubmitButton reason={reason} flight={flight} isLong={isLong} label={quote.label} onSubmit={submit} />
         )}
       </div>
 
-      <Dialog open={reviewOpen} onOpenChange={setReviewOpen}>
-        <DialogContent>
+      <Dialog open={review !== null} onOpenChange={(isOpen) => (isOpen ? null : setReview(null))}>
+        <DialogContent
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            confirmRef.current?.focus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>Review order</DialogTitle>
             <DialogDescription>{isPrediction ? `${describe} · ${market.name}` : describe}</DialogDescription>
           </DialogHeader>
+          {review?.pct !== undefined ? (
+            <p className="text-[12px]">
+              This order uses <span className="font-mono text-warn tabular-nums">{Math.round(review.pct)}%</span> of your available balance.
+            </p>
+          ) : null}
           <dl className="flex flex-col gap-1.5 text-[12px]">
             <div className="flex justify-between">
               <dt className="text-muted-foreground">Type</dt>
@@ -498,7 +585,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 <dd className="font-mono">{leverage}x</dd>
               </div>
             )}
-            {quote.rows.map(([k, v]) => (
+            {[...quote.rows, ...tpslRows].map(([k, v]) => (
               <div key={k} className="flex justify-between">
                 <dt className="text-muted-foreground">{k}</dt>
                 <dd className="font-mono tabular-nums">{v}</dd>
@@ -506,16 +593,55 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             ))}
           </dl>
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setReviewOpen(false)}>
+            <Button variant="secondary" onClick={() => setReview(null)}>
               Cancel
             </Button>
-            <Button onClick={() => void execute()} disabled={reason !== null}>
+            <Button ref={confirmRef} onClick={() => void execute()} disabled={reason !== null}>
               Confirm {quote.label}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/** Disabled: a focusable wrapper carries the reason tooltip (disabled buttons get no focus or hover). */
+function SubmitButton({
+  reason,
+  flight,
+  isLong,
+  label,
+  onSubmit,
+}: {
+  reason: string | null;
+  flight: Flight | null;
+  isLong: boolean;
+  label: string;
+  onSubmit: () => void;
+}) {
+  const isDisabled = reason !== null || flight !== null;
+  const idleText = reason ?? label;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span tabIndex={reason ? 0 : undefined} className="block rounded-control outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <Button
+            onClick={onSubmit}
+            disabled={isDisabled}
+            className={cn(
+              "h-11 w-full rounded-control text-[13px] font-semibold disabled:opacity-100",
+              isDisabled ? "bg-panel-2 text-muted-foreground" : isLong ? SUBMIT_LONG : SUBMIT_SHORT,
+            )}
+          >
+            {flight ? <IconLoader2 className="animate-spin" aria-hidden /> : null}
+            {flight ? (flight.phase === "sending" ? "Submitting…" : "Waiting for the venue") : idleText}
+            {isDisabled ? null : <kbd className="ml-1 font-mono text-[11px] opacity-60">⌘↵</kbd>}
+          </Button>
+        </span>
+      </TooltipTrigger>
+      {reason ? <TooltipContent>{reason}</TooltipContent> : null}
+    </Tooltip>
   );
 }
 
@@ -587,7 +713,10 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
   return <p className="text-center text-[12px] text-muted-foreground">{VENUE_LABEL[venue]} account isn't set up yet.</p>;
 }
 
-/** Applies orderbook / event-card prefill sent on this ticket's link group ("none" = unlinked tickets). */
+/**
+ * Applies orderbook / event-card prefill sent on this ticket's link group ("none" = unlinked tickets),
+ * or a hotkey order addressed to this ticket.
+ */
 function useTicketIntent(p: {
   id: string;
   config: Config;
@@ -596,27 +725,29 @@ function useTicketIntent(p: {
   setIsLong: (v: boolean) => void;
   setOrderType: (v: "market" | "limit") => void;
   setLimit: (v: { marketId: string; value: string }) => void;
+  placePresetOrder: (presetIndex: number, nonce: number) => void;
 }) {
   const intent = useUi((s) => s.ticketIntent);
   const seen = useRef(intent?.nonce);
-  const { id, config, link, market, setIsLong, setOrderType, setLimit } = p;
+  const { id, config, link, market, setIsLong, setOrderType, setLimit, placePresetOrder } = p;
 
   useEffect(() => {
     if (!intent || intent.nonce === seen.current) return;
     seen.current = intent.nonce;
     // unlinked sender reaches only unlinked tickets; colour groups stay untouched
-    if (intent.link !== link) return;
+    if (intent.ticketId ? intent.ticketId !== id : intent.link !== link) return;
     if (intent.market) {
       if (link === "none") useBoards.getState().updateWidget(id, { config: { ...config, market: intent.market } });
       else useBoards.getState().setLinkMarket(link, intent.market);
     }
     if (intent.side) setIsLong(intent.side === "long" || intent.side === "yes");
+    if (intent.presetOrder !== undefined) return placePresetOrder(intent.presetOrder, intent.nonce);
     if (intent.price === undefined) return;
     const target = intent.market ? findMarket(intent.market) : market;
     if (!target || target.kind === "prediction") return;
     setOrderType("limit");
     setLimit({ marketId: target.id, value: String(intent.price) });
-  }, [intent, id, config, link, market, setIsLong, setOrderType, setLimit]);
+  }, [intent, id, config, link, market, setIsLong, setOrderType, setLimit, placePresetOrder]);
 }
 
 /** Big Long/Short (Yes/No) buttons with live price; active side slides and lifts (skeuo). */
@@ -709,6 +840,7 @@ function AmountField({
   value,
   placeholder,
   onChange,
+  step,
   suffix,
   chips,
 }: {
@@ -718,9 +850,20 @@ function AmountField({
   value: string;
   placeholder: string;
   onChange: (v: string) => void;
+  /** ↑/↓ increment (tick or lot) */
+  step: number;
   suffix: ReactNode;
   chips?: { label: string; onClick: () => void }[];
 }) {
+  function onArrow(e: KeyboardEvent<HTMLInputElement>) {
+    const direction = ARROW_DIRECTION[e.key];
+    if (!direction) return;
+    e.preventDefault();
+    const delta = direction * step * (e.shiftKey ? SHIFT_STEP_MULTIPLIER : 1);
+    const snapped = Math.round((Number(value) || 0) / step) * step;
+    onChange(Math.max(0, snapped + delta).toFixed(stepDecimals(step, 0)));
+  }
+
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-baseline justify-between">
@@ -737,24 +880,26 @@ function AmountField({
           placeholder={placeholder}
           value={value}
           onChange={(e) => onChange(e.target.value)}
+          onKeyDown={onArrow}
           className="min-w-0 flex-1 bg-transparent font-mono text-[18px] outline-none placeholder:text-faint"
         />
         {suffix}
       </div>
-      {chips && (
+      {chips ? (
         <div className="grid grid-cols-4 gap-1">
           {chips.map((c) => (
             <button
               key={c.label}
               type="button"
+              tabIndex={-1}
               onClick={c.onClick}
-              className="h-7 rounded-md bg-background/40 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-panel-2 hover:text-foreground"
+              className="h-7 truncate rounded-md bg-background/40 px-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-panel-2 hover:text-foreground"
             >
               {c.label}
             </button>
           ))}
         </div>
-      )}
+      ) : null}
     </div>
   );
 }

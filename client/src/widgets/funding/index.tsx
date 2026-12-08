@@ -11,7 +11,7 @@ type Config = { market?: MarketRef };
 
 const HOURS_PER_YEAR = 24 * 365;
 const th = "px-3 py-1.5 font-normal text-muted-foreground";
-const num = "px-3 py-1.5 text-right font-mono tabular-nums";
+const num = "w-[12ch] px-3 text-right font-mono tabular-nums";
 
 function View({ market }: { config: Config; market: MarketRef }) {
   // any venue picked → compare coin across every perp venue
@@ -36,8 +36,8 @@ function View({ market }: { config: Config; market: MarketRef }) {
         </thead>
         <tbody>
           {rows.map(({ m, rate }) => (
-            <tr key={m.id}>
-              <td className="px-3 py-1.5">
+            <tr key={m.id} className="h-[var(--row-h)]">
+              <td className="px-3">
                 <span className="inline-flex items-center gap-1.5">
                   <VenueLogo venue={m.venue} /> {VENUE_LABEL[m.venue]}
                 </span>

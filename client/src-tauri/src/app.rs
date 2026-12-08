@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use desk_engine::{Accounts, merge_books};
 use desk_model::{
     Book, Candle, Decimal, Desk, Error, Event, Fill, Market, OrderRequest, OrderResult,
-    PredictionEvent, Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
-    VenueStatus,
+    PredictionEvent, Pubkey, Result, Side, Signer, Subscription, Ticker, TpSl, Venue, VenueAccount,
+    VenueId, VenueStatus,
 };
 use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
 use tokio::sync::{mpsc, watch};
@@ -470,6 +470,26 @@ impl App {
         let v = self.venue(venue)?;
         let s = self.signer(self.trade_key(venue)).await?;
         v.cancel_order(symbol, venue_order_id, &s).await
+    }
+
+    pub async fn set_position_tpsl(
+        &self,
+        venue: VenueId,
+        symbol: &str,
+        side: Side,
+        take_profit: Option<&TpSl>,
+        stop_loss: Option<&TpSl>,
+    ) -> Result<()> {
+        let v = self.venue(venue)?;
+        let s = self.signer(self.trade_key(venue)).await?;
+        v.set_position_tpsl(symbol, side, take_profit, stop_loss, &s)
+            .await
+    }
+
+    pub async fn cancel_all(&self, venue: VenueId, symbol: Option<&str>) -> Result<u32> {
+        let v = self.venue(venue)?;
+        let s = self.signer(self.trade_key(venue)).await?;
+        v.cancel_all(symbol, &s).await
     }
 
     pub async fn order_status(

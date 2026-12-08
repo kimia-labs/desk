@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OrderResult,
+    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
+    OrderResult,
     OrderSide, OrderStatus, Position, Result, Side, Ticker, Trade, VenueAccount, VenueId,
     VenueStatus,
 };
@@ -294,60 +295,107 @@ pub(crate) fn positions_ws(data: &Value) -> Result<Vec<Pos>> {
         .collect()
 }
 
-/// One open-order row; `k` = (id, client id, symbol, side, price, amount, filled, cancelled, created).
-fn open_order_row(r: &Value, k: [&str; 9]) -> Result<OpenOrder> {
+/// Field names of one open-order row; REST and WS name the same fields differently.
+struct OrderKeys {
+    id: &'static str,
+    client_id: &'static str,
+    symbol: &'static str,
+    side: &'static str,
+    price: &'static str,
+    amount: &'static str,
+    filled: &'static str,
+    cancelled: &'static str,
+    order_type: &'static str,
+    stop_price: &'static str,
+    created: &'static str,
+}
+
+const REST_ORDER_KEYS: OrderKeys = OrderKeys {
+    id: "order_id",
+    client_id: "client_order_id",
+    symbol: "symbol",
+    side: "side",
+    price: "price",
+    amount: "initial_amount",
+    filled: "filled_amount",
+    cancelled: "cancelled_amount",
+    order_type: "order_type",
+    stop_price: "stop_price",
+    created: "created_at",
+};
+
+/// WS has no cancelled amount ("" never matches): a cancel arrives as its own status.
+const WS_ORDER_KEYS: OrderKeys = OrderKeys {
+    id: "i",
+    client_id: "I",
+    symbol: "s",
+    side: "d",
+    price: "ip",
+    amount: "a",
+    filled: "f",
+    cancelled: "",
+    order_type: "ot",
+    stop_price: "sp",
+    created: "ct",
+};
+
+fn open_order_type(s: Option<&str>) -> OpenOrderType {
+    match s {
+        Some("market") => OpenOrderType::Market,
+        Some("stop_market" | "stop_loss_market") => OpenOrderType::StopMarket,
+        Some("stop_limit" | "stop_loss_limit") => OpenOrderType::StopLimit,
+        Some("take_profit_market") => OpenOrderType::TakeProfitMarket,
+        Some("take_profit_limit") => OpenOrderType::TakeProfitLimit,
+        _ => OpenOrderType::Limit,
+    }
+}
+
+fn open_order_row(r: &Value, k: &OrderKeys) -> Result<OpenOrder> {
     let bad = || Error::Decode(format!("open order: {}", short(r)));
-    let filled = num(r, k[6]).unwrap_or(0.0);
+    let filled = num(r, k.filled).unwrap_or(0.0);
+    let cancelled = num(r, k.cancelled).unwrap_or(0.0);
     Ok(OpenOrder {
         venue: V,
-        symbol: str_of(r, k[2]).ok_or_else(bad)?.to_string(),
-        side: match str_of(r, k[3]) {
+        symbol: str_of(r, k.symbol).ok_or_else(bad)?.to_string(),
+        side: match str_of(r, k.side) {
             Some("bid") => OrderSide::Buy,
             Some("ask") => OrderSide::Sell,
             _ => return Err(bad()),
         },
         outcome: None,
         // Stop/market rows carry no (or zero) limit price.
-        price: num(r, k[4]).filter(|p| *p > 0.0),
-        size: (num(r, k[5]).ok_or_else(bad)? - filled - num(r, k[7]).unwrap_or(0.0)).max(0.0),
+        price: num(r, k.price).filter(|p| *p > 0.0),
+        size: (num(r, k.amount).ok_or_else(bad)? - filled - cancelled).max(0.0),
         status: if filled > 0.0 {
             OrderStatus::PartiallyFilled
         } else {
             OrderStatus::Open
         },
+        order_type: open_order_type(str_of(r, k.order_type)),
+        trigger_price: num(r, k.stop_price).filter(|p| *p > 0.0),
         venue_order_id: r
-            .get(k[0])
+            .get(k.id)
             .filter(|v| !v.is_null())
             .map(id_string)
             .ok_or_else(bad)?,
-        client_id: str_of(r, k[1]).map(str::to_string),
-        created_at: r.get(k[8]).and_then(Value::as_i64),
+        client_id: str_of(r, k.client_id).map(str::to_string),
+        created_at: r.get(k.created).and_then(Value::as_i64),
     })
 }
 
 /// REST `/orders` rows.
 pub(crate) fn orders_rest(data: &Value) -> Result<Vec<OpenOrder>> {
-    let k = [
-        "order_id",
-        "client_order_id",
-        "symbol",
-        "side",
-        "price",
-        "initial_amount",
-        "filled_amount",
-        "cancelled_amount",
-        "created_at",
-    ];
-    arr(data)?.iter().map(|r| open_order_row(r, k)).collect()
+    arr(data)?
+        .iter()
+        .map(|r| open_order_row(r, &REST_ORDER_KEYS))
+        .collect()
 }
 
-/// WS `account_order_updates` rows (`{i,I,s,d,ip,a,f,os,ct}`) applied to the open set by order id:
+/// WS `account_order_updates` rows applied to the open set by order id:
 /// open/partially_filled upserts, any other status removes.
 pub(crate) fn apply_order_updates(orders: &mut Vec<OpenOrder>, data: &Value) -> Result<()> {
-    // No cancelled amount in updates ("" never matches): a cancel arrives as its own status.
-    let k = ["i", "I", "s", "d", "ip", "a", "f", "", "ct"];
     for r in arr(data)? {
-        let o = open_order_row(r, k)?;
+        let o = open_order_row(r, &WS_ORDER_KEYS)?;
         orders.retain(|x| x.venue_order_id != o.venue_order_id);
         if matches!(str_of(r, "os"), Some("open" | "partially_filled")) {
             orders.push(o);
@@ -379,7 +427,32 @@ pub(crate) struct AccountState {
     pub orders: Vec<OpenOrder>,
 }
 
+#[derive(Clone, Copy)]
+enum TriggerLeg {
+    TakeProfit,
+    StopLoss,
+}
+
 impl AccountState {
+    /// Trigger price of the resting TP or SL order that closes this position.
+    fn trigger_price(&self, symbol: &str, long: bool, leg: TriggerLeg) -> Option<f64> {
+        let closing_side = if long { OrderSide::Sell } else { OrderSide::Buy };
+        self.orders
+            .iter()
+            .filter(|o| o.symbol == symbol && o.side == closing_side)
+            .find(|o| match leg {
+                TriggerLeg::TakeProfit => matches!(
+                    o.order_type,
+                    OpenOrderType::TakeProfitMarket | OpenOrderType::TakeProfitLimit
+                ),
+                TriggerLeg::StopLoss => matches!(
+                    o.order_type,
+                    OpenOrderType::StopMarket | OpenOrderType::StopLimit
+                ),
+            })
+            .and_then(|o| o.trigger_price)
+    }
+
     pub fn snapshot(&self) -> VenueAccount {
         let positions: Vec<Position> = self
             .positions
@@ -413,6 +486,8 @@ impl AccountState {
                     equity_usd: margin + u_pnl,
                     claimable: None,
                     position_pubkey: None,
+                    take_profit: self.trigger_price(&p.symbol, p.long, TriggerLeg::TakeProfit),
+                    stop_loss: self.trigger_price(&p.symbol, p.long, TriggerLeg::StopLoss),
                 }
             })
             .collect();
@@ -656,7 +731,11 @@ mod tests {
             (OrderSide::Sell, None, OrderStatus::Open)
         );
         assert_eq!(o.client_id, None);
+        assert_eq!(rest[0].order_type, OpenOrderType::Limit);
+        assert_eq!(o.order_type, OpenOrderType::StopMarket);
+        assert!(o.order_type.is_trigger());
         assert!(
+
             orders_rest(&json!([{"order_id":1,"symbol":"X","side":"long","initial_amount":"1"}]))
                 .is_err()
         );
@@ -665,6 +744,48 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(st.snapshot().open_orders.len(), 2);
+    }
+
+    #[test]
+    fn position_shows_its_tpsl_orders() {
+        let row = |id: u64, side: &str, ot: &str, sp: &str| {
+            json!({"order_id":id,"symbol":"SOL","side":side,"price":"0","initial_amount":"0",
+                   "order_type":ot,"stop_price":sp,"created_at":1})
+        };
+        let orders = orders_rest(&json!([
+            row(1, "ask", "take_profit_market", "130"),
+            row(2, "ask", "stop_loss_limit", "90"),
+            // Same symbol, opening side: not this position's TP/SL.
+            row(3, "bid", "take_profit_market", "50"),
+        ]))
+        .unwrap();
+        assert_eq!(orders[0].trigger_price, Some(130.0));
+        assert_eq!(orders[1].order_type, OpenOrderType::StopLimit);
+        let st = AccountState {
+            positions: vec![Pos {
+                symbol: "SOL".into(),
+                long: true,
+                amount: 1.0,
+                entry: 100.0,
+                margin: 0.0,
+                isolated: false,
+                liq: None,
+            }],
+            orders,
+            ..Default::default()
+        };
+        let p = &st.snapshot().positions[0];
+        assert_eq!((p.take_profit, p.stop_loss), (Some(130.0), Some(90.0)));
+    }
+
+    #[test]
+    fn ws_order_update_reads_type_and_stop_price() {
+        let mut orders = vec![];
+        apply_order_updates(&mut orders, &json!([
+            {"i":5,"I":null,"s":"SOL","d":"ask","ip":"0","a":"1","f":"0","os":"open","ot":"take_profit_limit","sp":"140","ct":1}
+        ])).unwrap();
+        assert_eq!(orders[0].order_type, OpenOrderType::TakeProfitLimit);
+        assert_eq!(orders[0].trigger_price, Some(140.0));
     }
 
     #[test]

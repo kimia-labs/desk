@@ -30,6 +30,9 @@ export const tauriSource: DataSource = {
 
   placeOrder: (venue, req) => call("place_order", { venue, req }),
   cancelOrder: (venue, symbol, venueOrderId) => call("cancel_order", { venue, symbol, venueOrderId }),
+  setPositionTpsl: (venue, symbol, side, takeProfit, stopLoss) =>
+    call("set_position_tpsl", { venue, symbol, side, takeProfit: takeProfit ?? null, stopLoss: stopLoss ?? null }),
+  cancelAll: (venue, symbol) => call("cancel_all", { venue, symbol: symbol ?? null }),
   orderStatus: (venue, clientId) => call("order_status", { venue, clientId }),
 
   walletStatus: () => call("wallet_status"),

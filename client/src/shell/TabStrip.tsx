@@ -12,6 +12,7 @@ import { MarketPicker } from "@/board/MarketPicker";
 import { createBlankBoard, createDefaultBoard, duplicateBoard } from "@/board/defaultBoard";
 import { formatCents, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { FOCUS_RING } from "@/shell/navClasses";
 import type { MarketRef } from "@/model";
 import { tickerSub, useSubs } from "@/data/connect";
 import { useBoards, type Board } from "@/store/boards";
@@ -19,6 +20,10 @@ import { findMarket, marketLabel, useMarket } from "@/store/market";
 import { REGISTRY } from "@/widgets/registry";
 
 const PIN_LINK = "red";
+const ADD_BTN = cn(
+  "flex h-[26px] w-10 items-center justify-center rounded-control bg-panel/50 text-muted-foreground hover:bg-panel hover:text-foreground",
+  FOCUS_RING,
+);
 
 /** Chips: boards (switch, dbl-click rename, ✕ close) and pinned coins (click → red link group). */
 export function TabStrip({ onCloseBoard }: { onCloseBoard: (id: string) => void }) {
@@ -77,7 +82,7 @@ function Chip({ active, icon, title, subtitle, onSelect, onClose, closeLabel, on
         aria-selected={active}
         onClick={onSelect}
         onDoubleClick={onDoubleClick}
-        className="flex h-full min-w-0 flex-1 items-center gap-3 pl-2 text-left"
+        className={cn("flex h-full min-w-0 flex-1 items-center gap-3 rounded-[18px] pl-2 text-left", FOCUS_RING)}
       >
         <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-background/60">{icon}</span>
         <span className="flex min-w-0 flex-col">
@@ -89,7 +94,7 @@ function Chip({ active, icon, title, subtitle, onSelect, onClose, closeLabel, on
         type="button"
         onClick={onClose}
         aria-label={closeLabel}
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-panel-2 hover:text-foreground focus-visible:opacity-100"
+        className={cn("flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-panel-2 hover:text-foreground focus-visible:opacity-100", FOCUS_RING)}
       >
         <IconX className="h-4 w-4" aria-hidden />
       </button>
@@ -187,7 +192,7 @@ function AddMenu({ onPin }: { onPin: (ref: MarketRef) => void }) {
     <div className="flex shrink-0 flex-col gap-1">
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <button type="button" aria-label="New board" className="flex h-[26px] w-10 items-center justify-center rounded-control bg-panel/50 text-muted-foreground hover:bg-panel hover:text-foreground">
+          <button type="button" aria-label="New board" className={ADD_BTN}>
             <IconPlus className="h-4 w-4" aria-hidden />
           </button>
         </DropdownMenuTrigger>
@@ -200,7 +205,7 @@ function AddMenu({ onPin }: { onPin: (ref: MarketRef) => void }) {
         </DropdownMenuContent>
       </DropdownMenu>
       <MarketPicker onSelect={onPin}>
-        <button type="button" aria-label="Pin a market" className="flex h-[26px] w-10 items-center justify-center rounded-control bg-panel/50 text-muted-foreground hover:bg-panel hover:text-foreground">
+        <button type="button" aria-label="Pin a market" className={ADD_BTN}>
           <IconPin className="h-4 w-4" aria-hidden />
         </button>
       </MarketPicker>

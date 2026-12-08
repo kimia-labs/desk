@@ -15,7 +15,7 @@ pub mod tx;
 pub mod units;
 pub mod ws;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +23,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use desk_model::{
-    Book, Candle, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderSide, Pubkey,
-    Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
+    Book, Candle, Error, Event, Fill, Market, OrderKind, OrderRequest, OrderResult, OrderSide,
+    Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Venue, VenueAccount,
+    VenueId,
 };
+use phoenix_rise::ix::prelude::Direction;
 use serde_json::json;
 use solana_instruction::Instruction;
+use solana_pubkey::Pubkey as SPubkey;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::rest::{ApiBook, ApiCandle, ApiMarket, ExchangeKeys, Http, TraderStateResponse};
@@ -77,6 +80,14 @@ const MAX_FUNDS_LAMPORTS: u64 = 10_000_000;
 
 /// How many recent trader-PDA txs `order_status` scans for an id missing from the journal.
 const RECONCILE_SCAN: usize = 50;
+
+/// Most a first TP/SL may take in SOL beyond fees: conditional-orders account rent (~0.008).
+const MAX_CONDITIONAL_ACCOUNT_LAMPORTS: u64 = 20_000_000;
+
+/// ponytail: cancel_all ixs per tx not measured against CU/account limits; 4 is conservative.
+const MAX_CANCEL_ALL_PER_TX: usize = 4;
+
+const FILLS_PAGE: u32 = 100;
 
 pub struct Phoenix {
     pub cfg: Config,
@@ -232,7 +243,107 @@ impl Phoenix {
     /// Returns compute units, or the mapped program error. Never signs or sends.
     pub async fn simulate_order(&self, req: &OrderRequest, authority: &Pubkey) -> Result<u64> {
         let plan = self.build_order(req, authority).await?;
-        self.simulate(&[plan.ix], authority).await.map(|(cu, _)| cu)
+        self.simulate(&plan.ixs(), authority)
+            .await
+            .map(|(cu, _)| cu)
+    }
+
+    async fn conditional_orders(&self, authority: &SPubkey) -> Result<Option<Vec<u8>>> {
+        self.rpc
+            .account_data(&tx::conditional_orders_address(authority)?)
+            .await
+    }
+
+    /// Prepends the one-time conditional-orders account (rent) and bounds what the tx may
+    /// take from the wallet before any Touch ID.
+    async fn with_new_conditional_account(
+        &self,
+        mut ixs: Vec<Instruction>,
+        authority: SPubkey,
+    ) -> Result<Vec<Instruction>> {
+        ixs.insert(0, tx::create_conditional_orders_ix(authority)?);
+        let probe = tx::with_budget(tx::MAX_CU, 0, &ixs);
+        let m = tx::compile(&authority, &probe, solana_hash::Hash::default())?;
+        self.check_cost(
+            &m,
+            &authority,
+            MAX_CONDITIONAL_ACCOUNT_LAMPORTS,
+            "tpsl_unsafe",
+        )
+        .await?;
+        Ok(ixs)
+    }
+
+    async fn ensure_conditional_account(
+        &self,
+        ixs: Vec<Instruction>,
+        authority: SPubkey,
+    ) -> Result<Vec<Instruction>> {
+        match self.conditional_orders(&authority).await? {
+            Some(_) => Ok(ixs),
+            None => self.with_new_conditional_account(ixs, authority).await,
+        }
+    }
+
+    async fn submit_trade(&self, ixs: &[Instruction], signer: &dyn Signer) -> Result<()> {
+        self.submit(ixs, signer, SignPurpose::Trade, async |_: &str, _: u64| {
+            Ok(())
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Cancel instructions for one TP/SL leg ("cond:gt" / "cond:lt") on `symbol`.
+    async fn tpsl_cancel_ixs(
+        &self,
+        m: &ApiMarket,
+        authority: SPubkey,
+        direction: Direction,
+    ) -> Result<Vec<Instruction>> {
+        let none = || reject("not_found", format!("no TP/SL on {}", m.symbol));
+        let data = self
+            .conditional_orders(&authority)
+            .await?
+            .ok_or_else(none)?;
+        let ixs = self
+            .leg_cancel_ixs(m, authority, &data, &[direction])
+            .await?;
+        if ixs.is_empty() {
+            return Err(none());
+        }
+        Ok(ixs)
+    }
+
+    /// Cancel ixs for every active leg on `m` in `directions`. Phoenix builds them from the
+    /// direction (as its SDK examples do), so we never encode the on-chain leg flags ourselves.
+    async fn leg_cancel_ixs(
+        &self,
+        m: &ApiMarket,
+        authority: SPubkey,
+        conditional_orders: &[u8],
+        directions: &[Direction],
+    ) -> Result<Vec<Instruction>> {
+        let mut ixs = Vec::new();
+        for leg in tx::active_legs(conditional_orders, tx::asset_id(m)?, directions)? {
+            let built: Vec<tx::ApiIx> = self
+                .http
+                .post(
+                    "/v1/ix/cancel-conditional-order",
+                    &json!({
+                        "authority": authority.to_string(),
+                        "traderPdaIndex": 0,
+                        "symbol": m.symbol,
+                        "conditionalOrderIndex": leg.index,
+                        "executionDirection": tx::execution_direction(leg.direction),
+                    }),
+                    None,
+                )
+                .await?;
+            for ix in &built {
+                ixs.push(tx::api_ix(ix)?);
+            }
+        }
+        Ok(ixs)
     }
 
     /// Market orders need a reference price (best opposite level); taking orders get a
@@ -620,9 +731,16 @@ impl Venue for Phoenix {
         let r = async {
             let plan = self.build_order(req, &signer.pubkey()).await?;
             let lots = plan.lots;
+            let ixs = match req.take_profit.is_some() || req.stop_loss.is_some() {
+                true => {
+                    self.ensure_conditional_account(plan.ixs(), tx::spk(&signer.pubkey()))
+                        .await?
+                }
+                false => plan.ixs(),
+            };
             let (sig, _) = self
                 .submit(
-                    &[plan.ix],
+                    &ixs,
                     signer,
                     SignPurpose::Trade,
                     async |sig: &str, last_valid: u64| {
@@ -649,15 +767,89 @@ impl Venue for Phoenix {
         signer: &dyn Signer,
     ) -> Result<()> {
         let (m, keys) = self.market(symbol).await?;
-        let ix = tx::cancel_ix(&m, &keys, tx::spk(&signer.pubkey()), venue_order_id)?;
-        self.submit(
-            &[ix],
-            signer,
-            SignPurpose::Trade,
-            async |_: &str, _: u64| Ok(()),
-        )
-        .await
-        .map(|_| ())
+        let authority = tx::spk(&signer.pubkey());
+        let ixs = match tx::parse_conditional_order_id(venue_order_id)? {
+            Some(direction) => self.tpsl_cancel_ixs(&m, authority, direction).await?,
+            None => vec![tx::cancel_ix(&m, &keys, authority, venue_order_id)?],
+        };
+        self.submit_trade(&ixs, signer).await
+    }
+
+    /// Cancels the existing leg in each given direction, then places the new pair: one tx.
+    async fn set_position_tpsl(
+        &self,
+        symbol: &str,
+        position_side: Side,
+        take_profit: Option<&TpSl>,
+        stop_loss: Option<&TpSl>,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        let long = match position_side {
+            Side::Long => true,
+            Side::Short => false,
+            other => {
+                return Err(reject(
+                    "local_side",
+                    format!("{other:?} is not a perp side"),
+                ));
+            }
+        };
+        let (m, keys) = self.market(symbol).await?;
+        let authority = tx::spk(&signer.pubkey());
+        let pair = tx::trigger_pair(take_profit, stop_loss, long, &m.units())?
+            .ok_or_else(|| reject("local_tpsl", "no TP or SL given"))?;
+        let place = tx::position_tpsl_ix(&m, &keys, authority, pair)?;
+        let ixs = match self.conditional_orders(&authority).await? {
+            Some(data) => {
+                let replaced = [
+                    pair.greater.map(|_| Direction::GreaterThan),
+                    pair.less.map(|_| Direction::LessThan),
+                ];
+                let directions: Vec<Direction> = replaced.into_iter().flatten().collect();
+                let mut ixs = self
+                    .leg_cancel_ixs(&m, authority, &data, &directions)
+                    .await?;
+                ixs.push(place);
+                ixs
+            }
+            None => {
+                self.with_new_conditional_account(vec![place], authority)
+                    .await?
+            }
+        };
+        self.submit_trade(&ixs, signer).await
+    }
+
+    /// One `cancel_all` per market with resting orders; TP/SL legs are left alone.
+    async fn cancel_all(&self, symbol: Option<&str>, signer: &dyn Signer) -> Result<u32> {
+        let acct = self.fetch_account(&signer.pubkey()).await?;
+        let mut per_market: BTreeMap<String, u32> = BTreeMap::new();
+        for o in &acct.open_orders {
+            if o.order_type.is_trigger() || symbol.is_some_and(|s| s != o.symbol) {
+                continue;
+            }
+            *per_market.entry(o.symbol.clone()).or_default() += 1;
+        }
+        let authority = tx::spk(&signer.pubkey());
+        let mut ixs = Vec::with_capacity(per_market.len());
+        for sym in per_market.keys() {
+            let (m, keys) = self.market(sym).await?;
+            ixs.push(tx::cancel_all_ix(&m, &keys, authority)?);
+        }
+        for chunk in ixs.chunks(MAX_CANCEL_ALL_PER_TX) {
+            self.submit_trade(chunk, signer).await?;
+        }
+        Ok(per_market.values().sum())
+    }
+
+    async fn fills(&self, owner: &Pubkey) -> Result<Vec<Fill>> {
+        let page: rest::TradeHistoryPage = self
+            .http
+            .get(&format!(
+                "/v1/users/{owner}/trades_v2?traderPdaIndex=0&limit={FILLS_PAGE}"
+            ))
+            .await?;
+        Ok(rest::trades_to_fills(&page))
     }
 
     /// Journal (persisted before send) -> signature status; ids missing from the journal are
@@ -702,6 +894,8 @@ mod tests {
             size: Size::Base(Decimal::ONE),
             reduce_only: false,
             leverage: None,
+            take_profit: None,
+            stop_loss: None,
         }
     }
 

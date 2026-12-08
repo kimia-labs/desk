@@ -1,7 +1,7 @@
 "use client";
 import { cn } from "@/lib/utils";
 import React, { useState, createContext, useContext } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { IconMenu2, IconX } from "@tabler/icons-react";
 
 interface Links {
@@ -78,27 +78,49 @@ export const SidebarBody = (props: React.ComponentProps<typeof motion.div>) => {
   );
 };
 
+const SIDEBAR_WIDTH_PX = 248;
+const SIDEBAR_ANIM_S = 0.18;
+const SIDEBAR_TRANSITION = { duration: SIDEBAR_ANIM_S, ease: "easeOut" } as const;
+const NO_TRANSITION = { duration: 0 } as const;
+const OUTER_VARIANTS = { open: { width: SIDEBAR_WIDTH_PX }, closed: { width: 0 } };
+const INNER_VARIANTS = { open: { opacity: 1 }, closed: { opacity: 0 } };
+const INNER_STYLE = { width: SIDEBAR_WIDTH_PX };
+
 export const DesktopSidebar = ({
   className,
   children,
   ...props
 }: React.ComponentProps<typeof motion.div>) => {
   const { open, animate } = useSidebar();
+  const isShown = !animate || open;
+  // reducedMotion="user" only skips transforms; width/opacity need an explicit opt-out
+  const transition = useReducedMotion() ? NO_TRANSITION : SIDEBAR_TRANSITION;
+  const state = isShown ? "open" : "closed";
   return (
-    <>
+    // inner keeps full width so contents don't reflow while the outer width animates to 0
+    <motion.div
+      className="hidden h-full shrink-0 overflow-hidden md:block"
+      initial={false}
+      variants={OUTER_VARIANTS}
+      animate={state}
+      transition={transition}
+      inert={!isShown}
+    >
       <motion.div
         className={cn(
-          "h-full px-4 py-4 hidden  md:flex md:flex-col bg-neutral-100 dark:bg-neutral-800 w-[248px] shrink-0",
+          "h-full px-4 py-4 flex flex-col bg-neutral-100 dark:bg-neutral-800",
           className
         )}
-        animate={{
-          width: animate ? (open ? "248px" : "72px") : "248px",
-        }}
+        style={INNER_STYLE}
+        initial={false}
+        variants={INNER_VARIANTS}
+        animate={state}
+        transition={transition}
         {...props}
       >
         {children}
       </motion.div>
-    </>
+    </motion.div>
   );
 };
 
@@ -160,7 +182,7 @@ export const SidebarLink = ({
   link: Links;
   className?: string;
 } & Omit<React.ComponentProps<"a">, "href">) => {
-  const { open, animate } = useSidebar();
+  // collapsed sidebar is fully hidden (width 0), so labels never need to hide
   return (
     <a
       href={link.href}
@@ -172,15 +194,9 @@ export const SidebarLink = ({
     >
       {link.icon}
 
-      <motion.span
-        animate={{
-          display: animate ? (open ? "inline-block" : "none") : "inline-block",
-          opacity: animate ? (open ? 1 : 0) : 1,
-        }}
-        className="text-neutral-700 dark:text-neutral-200 text-sm group-hover/sidebar:translate-x-1 transition duration-150 whitespace-pre inline-block !p-0 !m-0"
-      >
+      <span className="text-neutral-700 dark:text-neutral-200 text-sm group-hover/sidebar:translate-x-1 transition duration-150 whitespace-pre inline-block !p-0 !m-0">
         {link.label}
-      </motion.span>
+      </span>
     </a>
   );
 };

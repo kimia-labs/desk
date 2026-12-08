@@ -15,10 +15,15 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatCents, formatCompactUsd, formatNumber, formatUsd } from "@/lib/format";
 import type { Market, MarketRef } from "@/model";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
-import { useBoards } from "@/store/boards";
-import { findMarket } from "@/store/market";
+import { useBoards, useWidgetLink } from "@/store/boards";
+import { findMarket, useMarket } from "@/store/market";
+import { LastPrice, MarketStats } from "@/widgets/market-header/MarketStats";
 import type { WidgetModule } from "@/widgets/types";
-import { useSubs } from "@/data/connect";
+import { tickerSub, useSubs } from "@/data/connect";
+import { NEG, NEUTRAL_400, POS, UP } from "./colors";
+import { LimitMenu, type LimitPick } from "./LimitMenu";
+import { ChartOrders } from "./ChartOrders";
+import { snapToTick } from "./orderLines";
 import { PROVIDER, deskProvider, toInterval, toSymbol } from "./provider";
 
 type ChartType = "candles" | "line";
@@ -42,21 +47,22 @@ const INDICATORS = [
   { id: "macd", label: "MACD", type: "macd" },
 ];
 
-// Vela needs hex/rgba. Greys = Tailwind neutral (panel 800, line 700, muted 400, crosshair 500).
-// Candles = pos/neg tokens (index.css); line series = accent blue.
-const UP = "#5cc08f";
-const DOWN = "#e5534b";
-const ACCENT = "#4c9be8";
+// Greys = Tailwind neutral (panel 800, line 700, muted 400, crosshair 500).
+// Candles = pos/neg tokens; line series = up (accent blue).
 const LINE = "#404040";
 const FONT = '"Manrope Variable", system-ui, sans-serif';
-const THEME = { background: "#262626", textColor: "#a3a3a3", gridColor: LINE, borderColor: LINE, upColor: UP, downColor: DOWN, fontFamily: FONT };
+const THEME = { background: "#262626", textColor: NEUTRAL_400, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
 const RENDER_CONFIG = {
   layout: { fontFamily: FONT, fontSize: 11 },
   grid: { vertLines: { visible: true, color: LINE }, horzLines: { visible: true, color: LINE } },
   crosshair: { style: "dashed", color: "#737373", width: 1 },
-  candles: { wickUpColor: UP, wickDownColor: DOWN, borderVisible: true, borderUpColor: UP, borderDownColor: DOWN },
-  line: { color: ACCENT, width: 2 },
+  candles: { wickUpColor: POS, wickDownColor: NEG, borderVisible: true, borderUpColor: POS, borderDownColor: NEG },
+  line: { color: UP, width: 2 },
 };
+
+// Vela internals: push the top pane's indicator legend below the market strip; hide the
+// drawing popup (host lines are not user drawings, so no style/lock/delete toolbar on click).
+const CHART_CONTAINER = "h-full w-full [&_[data-vela-pane-at-top]]:mt-6 [&_.vela-dpop]:hidden!";
 
 const TOOLTIP_WIDTH = 168;
 const dateTime = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", hour12: false });
@@ -69,16 +75,20 @@ function View({ id, config, market: ref }: { id: string; config: Config; market:
   if (!market) return <WidgetEmpty message="Market not found." />;
   return (
     <FeedGate venues={[market.venue]}>
-      <ChartBody id={id} config={config} market={market} />
+      <ChartBody id={id} config={config} market={market} marketRef={ref} />
     </FeedGate>
   );
 }
 
-function ChartBody({ id, config, market }: { id: string; config: Config; market: Market }) {
+function ChartBody({ id, config, market, marketRef }: { id: string; config: Config; market: Market; marketRef: MarketRef }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const pointer = useRef({ x: 0, y: 0, width: 0 });
+  /** price-pane value under the crosshair; null off the plot or over a study pane */
+  const crosshairPrice = useRef<number | null>(null);
   const [chart, setChart] = useState<Vela | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
+  const [limitPick, setLimitPick] = useState<LimitPick | null>(null);
+  const link = useWidgetLink(id);
 
   const isPrediction = market.kind === "prediction";
   const priceStyle: ChartType = isPrediction ? "line" : config.chartType;
@@ -126,8 +136,8 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
       live: true,
       bars: 500,
       theme: THEME,
-      upColor: UP,
-      downColor: DOWN,
+      upColor: POS,
+      downColor: NEG,
       drawings: false,
       formatters: {
         price: (v, ctx) => (ctx.mode === "price" && predictionRef.current ? `${formatNumber(v, v % 1 === 0 ? 0 : 1)}%` : ctx.fallback()),
@@ -135,6 +145,7 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
     });
     void c.data.registerProvider(PROVIDER, deskProvider);
     const onMove = (e: CrosshairEvent) => {
+      crosshairPrice.current = e.paneKind === "study" ? null : e.price;
       if (!e.ohlc) return setHover(null);
       const { x, y, width } = pointer.current;
       setHover({ time: e.ohlc.time, close: e.ohlc.close, volume: e.ohlc.volume, x, y, flip: x + TOOLTIP_WIDTH + 16 > width });
@@ -158,6 +169,16 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
   const trackPointer = (e: React.PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     pointer.current = { x: e.clientX - rect.left, y: e.clientY - rect.top, width: rect.width };
+  };
+
+  // Portalled menus bubble React events here too: only the plot itself opens the menu.
+  const openLimitMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const price = crosshairPrice.current;
+    if (isPrediction || price === null || !containerRef.current?.contains(e.target as Node)) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const last = useMarket.getState().tickers[market.id]?.last;
+    setLimitPick({ at: { x: e.clientX - rect.left, y: e.clientY - rect.top }, price: snapToTick(price, market), last });
   };
 
   const formatPrice = (v: number) => (isPrediction ? formatCents(v / 100) : formatUsd(v, market.decimals));
@@ -223,8 +244,18 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
         </DropdownMenu>
       </div>
 
-      <div className="relative min-h-0 flex-1" onPointerMove={trackPointer} onPointerLeave={() => setHover(null)}>
-        <div ref={containerRef} className="h-full w-full" />
+      <div
+        className="relative min-h-0 flex-1"
+        onPointerMove={trackPointer}
+        onPointerLeave={() => setHover(null)}
+        onContextMenu={openLimitMenu}
+      >
+        <div ref={containerRef} className={CHART_CONTAINER} />
+        <MarketStrip market={market} />
+        {market.kind === "perp" && (
+          <ChartOrders chart={chart} market={market} merged={marketRef.venue === "merged"} pointer={pointer} />
+        )}
+        <LimitMenu pick={limitPick} market={market} marketRef={marketRef} link={link} onClose={() => setLimitPick(null)} />
         {hover && (
           <div
             className="pointer-events-none absolute z-10 flex flex-col gap-1 rounded-tooltip bg-popover/90 p-3 text-[12px] shadow-xl backdrop-blur"
@@ -236,6 +267,19 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** C0: market stats as a legend line over the plot; only the values take the pointer (tooltips). */
+function MarketStrip({ market }: { market: Market }) {
+  useSubs([tickerSub(market)]);
+  const ticker = useMarket((s) => s.tickers[market.id]);
+  if (!ticker) return null;
+  return (
+    <div className="pointer-events-none absolute top-2 left-2.5 z-10 flex max-w-[calc(100%-5rem)] flex-wrap items-baseline gap-x-3 gap-y-0.5 rounded-control bg-panel/70 px-2 py-0.5 text-[11px] backdrop-blur-sm in-data-[density=compact]:text-[10px]">
+      <LastPrice market={market} ticker={ticker} className="font-semibold" />
+      <MarketStats market={market} ticker={ticker} variant="strip" />
     </div>
   );
 }

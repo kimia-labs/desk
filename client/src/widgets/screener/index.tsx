@@ -24,7 +24,7 @@ const COLS: { key: SortKey; label: string }[] = [
   { key: "openInterestUsd", label: "OI" },
   { key: "fundingLong", label: "Funding APR" },
 ];
-const num = "px-2 py-1 text-right font-mono tabular-nums";
+const num = "w-[12ch] px-2 text-right font-mono tabular-nums";
 
 function View({ id, config }: { id: string; config: Config }) {
   const link = useWidgetLink(id);
@@ -81,8 +81,8 @@ function View({ id, config }: { id: string; config: Config }) {
               </thead>
               <tbody>
                 {rows.map(({ market: m, ticker: t }) => (
-                  <tr key={m.id} className="hover:bg-panel-2">
-                    <td className="px-2 py-1">
+                  <tr key={m.id} className="h-[var(--row-h)] hover:bg-panel-2">
+                    <td className="px-2">
                       <button
                         type="button"
                         disabled={link === "none"}

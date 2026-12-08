@@ -9,18 +9,22 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import { VenueLogo } from "@/components/market";
+import { HOTKEY_ACTIONS, HOTKEY_LABEL, formatCombo } from "@/lib/hotkeys";
 import { VENUE_LABEL, type Venue } from "@/model";
 import { useBoards } from "@/store/boards";
 import { useMarket } from "@/store/market";
+import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { CATALOG, REGISTRY } from "@/widgets/registry";
 import { addWidgetToBoard } from "@/overlays/WidgetPalette";
+import { runTradingHotkey } from "@/shell/tradingHotkeys";
 
-/** ⌘K: jump to market (focused widget's link group, else red), add widget, switch board, settings. */
+/** ⌘K: jump to market (focused widget's link group, else red), add widget, switch board, trading hotkeys, settings. */
 export function CommandPalette() {
   const open = useUi((s) => s.commandOpen);
   const boards = useBoards((s) => s.boards);
   const markets = useMarket((s) => s.markets);
+  const hotkeys = useSettings((s) => s.hotkeys);
   const close = () => useUi.getState().set({ commandOpen: false });
   const run = (fn: () => void) => () => {
     fn();
@@ -62,6 +66,15 @@ export function CommandPalette() {
             <CommandItem key={b.id} value={`board ${b.name} ${i}`} onSelect={run(() => useBoards.getState().setActiveBoard(b.id))}>
               Switch to {b.name}
               {i < 9 && <span className="ml-auto font-mono text-[11px] text-muted-foreground">⌘{i + 1}</span>}
+            </CommandItem>
+          ))}
+        </CommandGroup>
+        <CommandSeparator />
+        <CommandGroup heading="Trading">
+          {HOTKEY_ACTIONS.map((action) => (
+            <CommandItem key={action} value={`trade ${HOTKEY_LABEL[action]}`} onSelect={run(() => runTradingHotkey(action))}>
+              {HOTKEY_LABEL[action]}
+              <kbd className="ml-auto font-mono text-[11px] text-muted-foreground">{formatCombo(hotkeys[action])}</kbd>
             </CommandItem>
           ))}
         </CommandGroup>

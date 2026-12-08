@@ -315,6 +315,8 @@ fn parse_position(p: &Value) -> Option<PredictPosition> {
             equity_usd: value,
             claimable: Some(claimable),
             position_pubkey: Some(pubkey.clone()),
+            take_profit: None,
+            stop_loss: None,
         },
         pubkey,
         contracts_micro,

@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { IconPlus, IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ChangeText, CoinIcon, FlashNumber, VenueLogo } from "@/components/market";
+import { CoinIcon, FlashNumber, VenueLogo } from "@/components/market";
 import { cn } from "@/lib/utils";
 import { formatCents, formatNumber } from "@/lib/format";
 import type { Market, MarketRef, Venue } from "@/model";
@@ -11,6 +11,7 @@ import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useBoards, useWidgetLink } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
 import { tickerSub, useSubs } from "@/data/connect";
+import { ChangeWithArrow } from "@/widgets/ChangeWithArrow";
 import type { WidgetModule } from "@/widgets/types";
 
 type Tab = "perps" | "predictions";
@@ -129,7 +130,7 @@ function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: Row
         type="button"
         onClick={onSelect}
         aria-pressed={active}
-        className="flex h-8 w-full items-center gap-2 px-3 text-left text-[12px] hover:bg-panel-2"
+        className="flex h-[var(--row-h)] w-full items-center gap-2 px-3 text-left text-[12px] hover:bg-panel-2"
       >
         {isPrediction ? <VenueLogo venue={market.venue} size={16} /> : <CoinIcon symbol={market.symbol} size={18} />}
         <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
@@ -139,17 +140,17 @@ function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: Row
             <FlashNumber value={ticker.last} className="w-20 text-right tabular-nums">
               {isPrediction ? formatCents(ticker.last) : formatNumber(ticker.last, market.decimals)}
             </FlashNumber>
-            <ChangeText value={ticker.change24h} className="w-16 text-right tabular-nums" />
+            <ChangeWithArrow value={ticker.change24h} className="w-20" />
           </>
         ) : (
-          <span className="w-36 text-right font-mono text-faint">—</span>
+          <span className="w-42 text-right font-mono text-faint">—</span>
         )}
       </button>
       <button
         type="button"
         aria-label={`Remove ${label}`}
         onClick={onRemove}
-        className="absolute top-1/2 right-1 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md bg-panel-2 text-muted-foreground pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100"
+        className="absolute top-1/2 right-1 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded-md bg-panel-2 text-muted-foreground pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100"
       >
         <IconX className="h-3.5 w-3.5" aria-hidden />
       </button>

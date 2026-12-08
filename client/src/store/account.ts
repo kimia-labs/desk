@@ -19,6 +19,7 @@ export function setWallet(wallet: WalletStatus) {
 }
 
 export const hasWallet = (w: WalletStatus) => w.kind !== "none";
+export const canTrade = (w: WalletStatus) => w.kind !== "none" && w.kind !== "watch_only";
 
 function feedStatus(feed: Feed, now: number): VenueAccount["status"] {
   if (feed.status === "error") return "disconnected";

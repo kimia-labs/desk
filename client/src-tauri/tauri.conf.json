@@ -20,7 +20,7 @@
         "minHeight": 700,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
-        "trafficLightPosition": { "x": 20, "y": 20 },
+        "trafficLightPosition": { "x": 20, "y": 30 },
         "backgroundColor": "#0a0a0a",
         "theme": "Dark"
       }

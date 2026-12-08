@@ -29,7 +29,13 @@ claimable?: boolean,
 /**
  * Predictions: on-chain position account (Jupiter Predict position PDA), used for claim / sell.
  */
-positionPubkey?: string, };
+positionPubkey?: string, 
+/**
+ * Perps: active take-profit / stop-loss trigger prices on this position.
+ */
+takeProfit?: number, stopLoss?: number, };
+
+export type OpenOrderType = "limit" | "market" | "stop_market" | "stop_limit" | "take_profit_market" | "take_profit_limit";
 
 export type OpenOrder = { venue: VenueId, symbol: string, side: OrderSide, 
 /**
@@ -43,7 +49,11 @@ price?: number,
 /**
  * Remaining size (base units / shares).
  */
-size: number, status: OrderStatus, venueOrderId: string, clientId?: string, 
+size: number, status: OrderStatus, orderType: OpenOrderType, 
+/**
+ * Trigger orders: the price that fires them.
+ */
+triggerPrice?: number, venueOrderId: string, clientId?: string, 
 /**
  * Unix ms.
  */
@@ -189,6 +199,12 @@ export type OrderKind = { "type": "market", slippageBps?: number | null, } | { "
 
 export type Size = { "unit": "base", "value": string } | { "unit": "usd", "value": string };
 
+export type TpSl = { triggerPrice: string, 
+/**
+ * Limit price once triggered; None = market (venue slippage default).
+ */
+limitPrice?: string | null, };
+
 export type OrderRequest = { 
 /**
  * Set by the app, unique per order. Used to reconcile after `Error::Unknown`.
@@ -205,7 +221,12 @@ outcome?: Side | null, kind: OrderKind, size: Size, reduceOnly: boolean,
 /**
  * Perps only; venue default when None.
  */
-leverage?: number | null, };
+leverage?: number | null, 
+/**
+ * Perps only. Attached to the position this order opens. Fires on last trade price
+ * (Pacifica default) or mark price (Phoenix).
+ */
+takeProfit?: TpSl | null, stopLoss?: TpSl | null, };
 
 export type OrderStatus = "filled" | "partially_filled" | "open" | "pending" | "cancelled" | "rejected";
 

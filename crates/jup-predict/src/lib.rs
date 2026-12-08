@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OrderKind, OrderRequest, OrderResult,
+    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OpenOrderType, OrderKind, OrderRequest, OrderResult,
     OrderSide, OrderStatus, PredictionEvent, Pubkey, Result, Side, SignPurpose, Signer, Size,
     Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
@@ -649,6 +649,8 @@ impl Venue for JupPredict {
                 price: None,
                 size: o.contracts,
                 status: OrderStatus::Pending,
+                order_type: OpenOrderType::Market,
+                trigger_price: None,
                 venue_order_id: o.order_pubkey,
                 client_id: None,
                 created_at: o.created_at.map(|s| s * 1000),

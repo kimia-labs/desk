@@ -15,7 +15,9 @@ mod venue;
 
 pub use error::{Error, Result};
 pub use hilo::{HILO_EVERY, HiLoCache, high_low};
-pub use order::{OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Size, TimeInForce};
+pub use order::{
+    OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Size, TimeInForce, TpSl,
+};
 pub use rust_decimal::Decimal;
 pub use signer::{Pubkey, SignPurpose, Signature, Signer};
 pub use types::*; // includes OpenOrder

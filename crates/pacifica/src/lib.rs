@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_model::{
     Book, Candle, Decimal, Error, Event, Fill, Market, OrderKind, OrderRequest, OrderResult,
-    OrderStatus, Pubkey, Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount,
-    VenueId,
+    OrderStatus, Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Venue,
+    VenueAccount, VenueId,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, watch};
 
 pub use canonical::{canonical, message as signing_message};
@@ -269,6 +269,22 @@ impl Pacifica {
         })
     }
 
+    /// Stops and TP/SL cancel through their own op. If the lookup fails, falls back to a plain
+    /// cancel: right for every non-trigger order, and the venue refuses it for a trigger.
+    async fn is_trigger_order(&self, account: &Pubkey, venue_order_id: &str) -> bool {
+        let Ok(rows) = self
+            .rest
+            .get("/orders", &[("account", account.to_string())])
+            .await
+        else {
+            return false;
+        };
+        parse::orders_rest(&rows)
+            .unwrap_or_default()
+            .iter()
+            .any(|o| o.venue_order_id == venue_order_id && o.order_type.is_trigger())
+    }
+
     async fn send_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<Value> {
         let m = self.meta(&req.symbol).await?;
         let account = self.account_for(signer);
@@ -515,30 +531,51 @@ impl Venue for Pacifica {
         venue_order_id: &str,
         signer: &dyn Signer,
     ) -> Result<()> {
-        let id = match venue_order_id.parse::<u64>() {
-            Ok(n) => ("order_id", json!(n)),
-            Err(_) if order::valid_cloid(venue_order_id) => {
-                ("client_order_id", json!(venue_order_id))
-            }
-            Err(_) => {
-                return Err(Error::Rejected {
-                    code: "local_order_id".into(),
-                    message: format!("bad order id {venue_order_id}"),
-                });
-            }
-        };
-        let mut d = Map::new();
-        d.insert("symbol".into(), symbol.into());
-        d.insert(id.0.into(), id.1);
         let account = self.account_for(signer);
-        let op = Built {
-            path: "/orders/cancel",
-            op: "cancel_order",
-            data: d,
-        };
+        let is_trigger = self.is_trigger_order(&account, venue_order_id).await;
+        let op = order::build_cancel(symbol, venue_order_id, is_trigger)?;
         self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Critical)
             .await?;
         Ok(())
+    }
+
+    async fn set_position_tpsl(
+        &self,
+        symbol: &str,
+        position_side: Side,
+        take_profit: Option<&TpSl>,
+        stop_loss: Option<&TpSl>,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        let m = self.meta(symbol).await?;
+        let op = order::build_position_tpsl(
+            &m,
+            position_side,
+            take_profit,
+            stop_loss,
+            self.cfg.builder_code.as_deref(),
+        )?;
+        let account = self.account_for(signer);
+        self.signed_post(op, account, signer, SignPurpose::Trade, Prio::Critical)
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_all(&self, symbol: Option<&str>, signer: &dyn Signer) -> Result<u32> {
+        let account = self.account_for(signer);
+        let res = self
+            .signed_post(
+                order::build_cancel_all(symbol),
+                account,
+                signer,
+                SignPurpose::Trade,
+                Prio::Critical,
+            )
+            .await?;
+        Ok(res
+            .get("cancelled_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32)
     }
 
     /// `Ok(None)` only after this client id's signature expired (+ history lag) with no trace.
@@ -554,6 +591,7 @@ impl Venue for Pacifica {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn leverage_failure_never_looks_like_order_unknown() {
@@ -710,6 +748,46 @@ mod live {
             .await
             .unwrap();
         assert!(w.iter().all(|w| w.amount > Decimal::ZERO));
+    }
+
+    /// Public leaderboard wallet holding a take_profit_market order on a short (2026-12-08).
+    const WITH_TPSL: &str = "ADrHFm9418oZcBAvaqdtnfkRCh8B2vThAe1eAdyhvxDM";
+
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn trigger_rows_reach_positions() {
+        let a = p()
+            .account(&Pubkey::from_base58(WITH_TPSL).unwrap())
+            .await
+            .unwrap();
+        let triggers: Vec<_> = a
+            .open_orders
+            .iter()
+            .filter(|o| o.order_type.is_trigger())
+            .collect();
+        assert!(!triggers.is_empty(), "wallet no longer has a TP/SL: pick another");
+        assert!(triggers.iter().all(|o| o.trigger_price.is_some()));
+        let shown: Vec<f64> = a
+            .positions
+            .iter()
+            .flat_map(|p| [p.take_profit, p.stop_loss])
+            .flatten()
+            .collect();
+        assert!(
+            triggers.iter().any(|o| shown.contains(&o.trigger_price.unwrap())),
+            "{triggers:?} vs {:?}",
+            a.positions
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn fills_read() {
+        let f = p()
+            .fills(&Pubkey::from_base58(PUBLIC).unwrap())
+            .await
+            .unwrap();
+        assert!(f.iter().all(|f| f.price > 0.0 && f.size > 0.0));
     }
 
     #[tokio::test]

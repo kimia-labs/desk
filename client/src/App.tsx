@@ -14,6 +14,7 @@ import { DeskSidebar } from "@/shell/Sidebar";
 import { TopNav } from "@/shell/TopNav";
 import { TabStrip } from "@/shell/TabStrip";
 import { useShortcuts } from "@/shell/useShortcuts";
+import { TradingHotkeyConfirm } from "@/shell/tradingHotkeys";
 import { CommandPalette } from "@/overlays/CommandPalette";
 import { Onboarding } from "@/overlays/Onboarding";
 import { SettingsSheet } from "@/overlays/SettingsSheet";
@@ -60,6 +61,14 @@ export default function App() {
     };
   }, []);
 
+  const compact = useSettings((s) => s.compact);
+  const colorblind = useSettings((s) => s.colorblind);
+  useEffect(() => {
+    const root = document.documentElement.dataset;
+    root.density = compact ? "compact" : "comfortable";
+    root.palette = colorblind ? "cb" : "default";
+  }, [compact, colorblind]);
+
   useEffect(() => {
     if (useBoards.persist.hasHydrated()) seedDefaultBoard();
     return useBoards.persist.onFinishHydration(seedDefaultBoard);
@@ -70,12 +79,14 @@ export default function App() {
       <TooltipProvider delayDuration={300}>
         <div className="flex h-full flex-col bg-background">
           <h1 className="sr-only">Desk</h1>
-          <div data-tauri-drag-region className="h-10 shrink-0" />
+          {/* pl clears the macOS traffic lights (trafficLightPosition x=20) */}
+          <div data-tauri-drag-region className="shrink-0 pr-4 pl-[100px]">
+            <TopNav />
+          </div>
           <div className="min-h-0 flex-1 px-2 pb-2">
             <div className="flex h-full overflow-hidden rounded-window bg-surface">
               <DeskSidebar />
-              <div className="flex min-w-0 flex-1 flex-col gap-3 py-4 pr-4">
-                <TopNav />
+              <div className="flex min-w-0 flex-1 flex-col gap-3 px-4 py-4">
                 <TabStrip onCloseBoard={requestCloseBoard} />
                 <Board />
               </div>
@@ -88,6 +99,7 @@ export default function App() {
         <SettingsSheet />
         <Onboarding />
         <TouchIdDialog />
+        <TradingHotkeyConfirm />
         <Toaster position="bottom-right" duration={4000} />
         <ConfirmDialog
           open={!!closingBoard}
