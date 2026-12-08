@@ -82,5 +82,9 @@ export function bindingProblem(hotkeys: Hotkeys, action: HotkeyAction, combo: st
   return taken && taken !== action ? `${formatCombo(combo)} is already ${HOTKEY_LABEL[taken]}` : null;
 }
 
+/** A blocking dialog is open; the non-modal Add Widget drawer doesn't count. */
+export const MODAL_DIALOG = '[role="dialog"]:not([data-widget-drawer]), [role="alertdialog"]';
+export const isModalOpen = () => document.querySelector(MODAL_DIALOG) !== null;
+
 export const isTyping = (el: EventTarget | null) =>
   el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);

@@ -5,16 +5,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { VenueLogo } from "@/components/market";
-import { cn } from "@/lib/utils";
-import { formatCents, formatNumber } from "@/lib/format";
-import { VENUE_LABEL, type Level, type Market, type MarketRef, type Venue } from "@/model";
+import { formatNumber } from "@/lib/format";
+import { VENUE_LABEL, type Market, type MarketRef, type Venue } from "@/model";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
-import { resolveMarkets, useMarket } from "@/store/market";
+import { resolveMarkets } from "@/store/market";
 import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
 import { groupLevels, last, mirrorBook, withTotals, type Row } from "./book";
+import { Ladder, bookPriceFormatter, sizeDecimals } from "./Ladder";
+import { useBookLevels } from "./useBookLevels";
 import { useWidgetLink } from "@/store/boards";
-import { useSubs } from "@/data/connect";
 
 type Depth = 10 | 20 | 50;
 type Grouping = 1 | 2 | 5 | 10;
@@ -69,19 +69,7 @@ type BodyProps = { id: string; config: OrderbookConfig; markets: Market[]; merge
 function BookBody({ id, config, markets, merged, outcome }: BodyProps) {
   const link = useWidgetLink(id);
   const first = markets[0];
-  // merged: one shared stream per symbol (union of venues, max depth); trimmed to this widget's venues here
-  const bookId = merged ? `merged:${first.symbol}` : first.id;
-  useSubs([
-    merged
-      ? { type: "book", venue: "merged", symbol: first.symbol, depth: config.depth, venues: markets.map((m) => m.venue) }
-      : { type: "book", venue: first.venue, symbol: first.symbol, depth: config.depth },
-  ]);
-  const snapshot = useMarket((s) => s.books[bookId]);
-  const venues = new Set(markets.map((m) => m.venue));
-  const raw: { bids: Level[]; asks: Level[] } = {
-    bids: snapshot?.bids.filter((l) => venues.has(l.venue)) ?? [],
-    asks: snapshot?.asks.filter((l) => venues.has(l.venue)) ?? [],
-  };
+  const raw = useBookLevels(markets, merged, config.depth);
   const book = outcome === "no" ? mirrorBook(raw) : raw;
   // merged venues can quote on different ticks: bucket on the coarsest so their levels line up
   const step = Math.max(...markets.map((m) => m.tick)) * config.grouping;
@@ -90,7 +78,8 @@ function BookBody({ id, config, markets, merged, outcome }: BodyProps) {
 
   if (!bids.length && !asks.length) return <WidgetEmpty message="No orders on the book." />;
 
-  const fmt = (p: number) => (first.kind === "prediction" ? formatCents(p) : formatNumber(p, first.decimals));
+  const fmt = bookPriceFormatter(first);
+  const decimals = sizeDecimals(first);
   const pick = (row: Row) =>
     useUi.getState().sendTicketIntent({
       link,
@@ -100,105 +89,7 @@ function BookBody({ id, config, markets, merged, outcome }: BodyProps) {
     });
 
   if (config.view === "depth") return <DepthChart bids={bids} asks={asks} fmt={fmt} />;
-  return <Ladder bids={bids} asks={asks} merged={merged} fmt={fmt} sizeDecimals={sizeDecimals(first)} onPick={pick} />;
-}
-
-function sizeDecimals(m: Market) {
-  if (m.kind === "prediction") return 0;
-  return m.decimals >= 3 ? 0 : m.decimals === 1 ? 4 : 2;
-}
-
-type LadderProps = {
-  bids: Row[];
-  asks: Row[];
-  merged: boolean;
-  fmt: (p: number) => string;
-  sizeDecimals: number;
-  onPick: (row: Row) => void;
-};
-
-/** Each half scrolls on its own; wheel stays inside the book instead of scrolling the board. */
-const HALF = "min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-width:thin]";
-const MERGED_COLS = "grid-cols-[1fr_1fr_1fr_2.25rem]";
-
-function Ladder({ bids, asks, merged, fmt, sizeDecimals, onPick }: LadderProps) {
-  const max = Math.max(last(bids)?.total ?? 0, last(asks)?.total ?? 0);
-  const cols = merged ? MERGED_COLS : "grid-cols-3";
-  const row = (r: Row, side: "ask" | "bid") => (
-    <LadderRow key={r.price} row={r} side={side} max={max} cols={cols} merged={merged} fmt={fmt} sizeDecimals={sizeDecimals} onPick={onPick} />
-  );
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col font-mono text-[12px] tabular-nums">
-      <div className={cn("grid shrink-0 px-3 py-1.5 font-sans text-[11px] text-muted-foreground", cols)}>
-        <span>Price</span>
-        <span className="text-right">Size</span>
-        <span className="text-right">Total</span>
-        {merged ? <span className="sr-only">Venues</span> : null}
-      </div>
-      {/* column-reverse: best ask sits on the spread and the scroll starts there; scroll up for deeper asks */}
-      <div className={cn(HALF, "flex flex-col-reverse")}>{asks.map((r) => row(r, "ask"))}</div>
-      <SpreadRow bid={bids[0]?.price} ask={asks[0]?.price} fmt={fmt} />
-      <div className={HALF}>{bids.map((r) => row(r, "bid"))}</div>
-    </div>
-  );
-}
-
-type RowProps = {
-  row: Row;
-  side: "ask" | "bid";
-  max: number;
-  cols: string;
-  merged: boolean;
-  fmt: (p: number) => string;
-  sizeDecimals: number;
-  onPick: (row: Row) => void;
-};
-
-function LadderRow({ row, side, max, cols, merged, fmt, sizeDecimals, onPick }: RowProps) {
-  const venueNames = row.venues.map((v) => VENUE_LABEL[v]).join(" and ");
-  const label = `${side === "ask" ? "Ask" : "Bid"} ${fmt(row.price)}${merged ? ` on ${venueNames}` : ""}, set ticket price`;
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      onClick={() => onPick(row)}
-      className={cn("relative grid h-5 w-full shrink-0 items-center px-3 text-left outline-none hover:bg-panel-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset", cols)}
-    >
-      <span
-        aria-hidden
-        className={cn("absolute inset-y-0 right-0", side === "ask" ? "bg-neg/10" : "bg-pos/10")}
-        style={{ width: `${max ? (row.total / max) * 100 : 0}%` }}
-      />
-      <span className={cn("relative", side === "ask" ? "text-neg" : "text-pos")}>{fmt(row.price)}</span>
-      <span className="relative text-right">{formatNumber(row.size, sizeDecimals)}</span>
-      <span className="relative text-right text-muted-foreground">{formatNumber(row.total, sizeDecimals)}</span>
-      {merged ? (
-        <span aria-hidden className="relative flex justify-end -space-x-1">
-          {row.venues.map((v) => (
-            <VenueLogo key={v} venue={v} size={12} />
-          ))}
-        </span>
-      ) : null}
-    </button>
-  );
-}
-
-/** Merged books can cross (one venue's bid above another's ask): say so instead of a negative spread. */
-function SpreadRow({ bid, ask, fmt }: { bid?: number; ask?: number; fmt: (p: number) => string }) {
-  const isCrossed = bid !== undefined && ask !== undefined && bid > ask;
-  return (
-    <div className={cn("shrink-0 border-y border-line px-3 py-1 font-sans text-[11px]", isCrossed ? "text-warn" : "text-muted-foreground")}>
-      {spreadText(bid, ask, fmt)}
-    </div>
-  );
-}
-
-function spreadText(bid: number | undefined, ask: number | undefined, fmt: (p: number) => string) {
-  if (bid === undefined || ask === undefined) return "Spread —";
-  const pct = formatNumber((Math.abs(ask - bid) / ((ask + bid) / 2)) * 100, 2);
-  if (bid > ask) return `Crossed by ${fmt(bid - ask)} (${pct}%) · venues disagree`;
-  return `Spread ${fmt(ask - bid)} (${pct}%)`;
+  return <Ladder bids={bids} asks={asks} merged={merged} fmt={fmt} fmtSize={(n) => formatNumber(n, decimals)} onPick={pick} />;
 }
 
 function DepthChart({ bids, asks, fmt }: { bids: Row[]; asks: Row[]; fmt: (p: number) => string }) {

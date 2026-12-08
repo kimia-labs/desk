@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import type { OrderResult } from "@/model";
 import {
+  curvePos,
+  curveWeight,
   decimal,
+  scaleLadder,
+  sideLadder,
+  splitSize,
+  twapPlan,
   estLiq,
   insufficient,
   marginFor,
@@ -103,6 +109,53 @@ test("wire decimals", () => {
   expect(stepDecimals(0.001, 6)).toBe(3);
   expect(stepDecimals(1e-7, 6)).toBe(7);
   expect(stepDecimals(undefined, 6)).toBe(6);
+});
+
+const LINEAR = { shape: "linear", skew: 0.5 } as const;
+
+test("splitSize: floors to lot, remainder on the last, sum exact", () => {
+  expect(splitSize(1, [1, 1, 1], 0.01)).toEqual([0.33, 0.33, 0.34]);
+  expect(splitSize(0.3, [1, 1], 0.1)).toEqual([0.1, 0.2]);
+  expect(splitSize(1.005, [1, 1], 0.01)).toEqual([0.5, 0.5]);
+  expect(splitSize(1, [], 0.01)).toEqual([]);
+});
+
+test("curves: linear even, skew bunches", () => {
+  expect(curvePos(LINEAR, 0.25)).toBe(0.25);
+  expect(curveWeight(LINEAR, 0.9)).toBe(1);
+  expect(curvePos({ shape: "cubic", skew: 0 }, 0.5)).toBeCloseTo(0.125);
+  expect(curvePos({ shape: "cubic", skew: 1 }, 0.5)).toBeCloseTo(0.875);
+  expect(curveWeight({ shape: "cubic", skew: 1 }, 1)).toBeGreaterThan(curveWeight({ shape: "cubic", skew: 1 }, 0));
+  expect(curvePos({ shape: "exponential", skew: 0 }, 0.5)).toBeLessThan(curvePos({ shape: "cubic", skew: 0 }, 0.5));
+});
+
+test("scaleLadder: linear buy from low to high, mirrored for sells", () => {
+  const p = { priceA: 110, priceB: 100, orders: 3, size: 3, priceCurve: LINEAR, sizeCurve: LINEAR, tick: 0.01, lot: 0.01 };
+  expect(scaleLadder({ ...p, side: "buy" })).toEqual([
+    { price: 100, size: 1 },
+    { price: 105, size: 1 },
+    { price: 110, size: 1 },
+  ]);
+  expect(scaleLadder({ ...p, side: "sell" }).map((r) => r.price)).toEqual([110, 105, 100]);
+  const bunched = scaleLadder({ ...p, side: "buy", orders: 5, priceCurve: { shape: "cubic", skew: 1 } }).map((r) => r.price);
+  expect(bunched[3] - bunched[2]).toBeLessThan(bunched[1] - bunched[0]);
+  const sized = scaleLadder({ ...p, side: "buy", sizeCurve: { shape: "cubic", skew: 1 } });
+  expect(sized[2].size).toBeGreaterThan(sized[0].size);
+  expect(sized.reduce((a, r) => a + r.size, 0)).toBeCloseTo(3);
+});
+
+test("sideLadder: below the quote for buys, above for sells, rounded away", () => {
+  const p = { quote: 100, orders: 2, offsetBps: 25, rangeBps: 75, size: 1, priceCurve: LINEAR, sizeCurve: LINEAR, tick: 0.01, lot: 0.01 };
+  expect(sideLadder({ ...p, side: "buy" })).toEqual([
+    { price: 99.75, size: 0.5 },
+    { price: 99, size: 0.5 },
+  ]);
+  expect(sideLadder({ ...p, side: "sell" }).map((r) => r.price)).toEqual([100.25, 101]);
+  expect(sideLadder({ ...p, side: "buy", quote: 100.003, tick: 0.01 })[0].price).toBe(99.75);
+});
+
+test("twapPlan: slice floored to lot, interval = time / slices", () => {
+  expect(twapPlan(1, 3, 600, 0.01)).toEqual({ slice: 0.33, intervalSecs: 200 });
 });
 
 test("unknown balance is not zero", () => {

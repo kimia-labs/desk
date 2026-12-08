@@ -1,0 +1,146 @@
+import { useState } from "react";
+import { toast } from "sonner";
+import { IconBuildingBank, IconBug, IconDatabase, IconLogout, IconServer } from "@tabler/icons-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  DEFAULT_SERVER_URL,
+  DEV_ORDER_STATES,
+  source,
+  type DataSourceKind,
+  type DevOrderState,
+  type DevVenueState,
+} from "@/data/source";
+import { VENUE_LABEL } from "@/model";
+import { useAccount } from "@/store/account";
+import { VENUES, useMarket } from "@/store/market";
+import { useSettings } from "@/store/settings";
+import { SettingRow } from "@/overlays/settings/SettingRow";
+import { disconnectWallet } from "@/overlays/settings/walletActions";
+
+type DeskVenue = (typeof VENUES)[number];
+
+const RELOAD_DELAY_MS = 300;
+
+const ORDER_STATE_LABEL: Record<DevOrderState, string> = {
+  none: "None",
+  unknown: "Unknown (no confirm)",
+  pending: "Pending",
+  partially_filled: "Partially filled",
+  rejected: "Rejected",
+  geo_blocked: "Geo-blocked",
+  not_onboarded: "Not onboarded",
+  rate_limited: "Rate limited",
+  signer: "Touch ID cancelled",
+};
+
+const SOURCE_LABEL: Record<DataSourceKind, string> = { server: "Server", rust: "Direct", mock: "Mock" };
+const SOURCE_KINDS = Object.keys(SOURCE_LABEL) as DataSourceKind[];
+/** Mock is a dev tool: offered in vite dev and plain browsers, not in a release desktop build. */
+const OFFERS_MOCK = import.meta.env.DEV || !("__TAURI_INTERNALS__" in window);
+const HTTP_URL_RE = /^https?:\/\/\S+$/;
+
+// stores hold the old source's data; a fresh start is the honest switch
+const restartDataLayer = () => setTimeout(() => location.reload(), RELOAD_DELAY_MS);
+
+const isDataSourceKind = (v: string): v is DataSourceKind => v in SOURCE_LABEL;
+
+const switchSource = (v: string) => {
+  if (!isDataSourceKind(v)) return;
+  useSettings.getState().set({ dataSource: v });
+  restartDataLayer();
+};
+
+export function AdvancedSection() {
+  const dataSource = useSettings((s) => s.dataSource);
+  const hasWallet = useAccount((s) => s.wallet.kind !== "none");
+  return (
+    <>
+      <SettingRow icon={IconDatabase} title="Data source" description="Server: the Desk server. Direct: the desktop app talks to venues itself. Mock: fake data.">
+        <Select value={dataSource} onValueChange={switchSource}>
+          <SelectTrigger className="w-28" aria-label="Data source"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {SOURCE_KINDS.filter((k) => k !== "mock" || OFFERS_MOCK || dataSource === "mock").map((k) => (
+              <SelectItem key={k} value={k}>{SOURCE_LABEL[k]}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingRow>
+      <ServerUrlRow />
+      {source?.dev && <DevControls dev={source.dev} />}
+      <SettingRow icon={IconLogout} title="Wallet" description={hasWallet ? "Connected" : "None (account widgets ask to connect)"}>
+        <Button variant="secondary" size="xs" disabled={!hasWallet} onClick={() => void disconnectWallet()}>Disconnect</Button>
+      </SettingRow>
+    </>
+  );
+}
+
+/** Typed freely; on blur/Enter a valid http(s) URL is saved and the data layer restarts, anything else reverts. */
+function ServerUrlRow() {
+  const serverUrl = useSettings((s) => s.serverUrl);
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    const url = draft?.trim();
+    setDraft(null);
+    if (!url || url === serverUrl) return;
+    if (!HTTP_URL_RE.test(url)) return void toast.error("Server URL must start with http:// or https://");
+    useSettings.getState().set({ serverUrl: url });
+    restartDataLayer();
+  };
+  return (
+    <SettingRow icon={IconServer} title="Server URL" description={`Used when the data source is Server. Default ${DEFAULT_SERVER_URL}`}>
+      <Input
+        aria-label="Server URL"
+        spellCheck={false}
+        value={draft ?? serverUrl}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => (e.key === "Enter" ? commit() : null)}
+        className="w-56 font-mono text-[12px]"
+      />
+    </SettingRow>
+  );
+}
+
+function DevControls({ dev }: { dev: NonNullable<typeof source.dev> }) {
+  const feeds = useMarket((s) => s.feeds);
+  const [forcedOrder, setForcedOrder] = useState<DevOrderState>(() => dev.forcedOrder());
+  const [forced, setForced] = useState<Partial<Record<DeskVenue, DevVenueState>>>({});
+  const force = (venue: DeskVenue, state: DevVenueState) => {
+    dev.setVenue(venue, state);
+    setForced((f) => ({ ...f, [venue]: state }));
+  };
+  const forceOrder = (v: string) => {
+    dev.forceOrder(v as DevOrderState);
+    setForcedOrder(v as DevOrderState);
+  };
+  return (
+    <>
+      <SettingRow icon={IconBug} title="Force order result" description="Every order ends in this state until set back to None">
+        <Select value={forcedOrder} onValueChange={forceOrder}>
+          <SelectTrigger className="w-40" aria-label="Force order result"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {DEV_ORDER_STATES.map((s) => (
+              <SelectItem key={s} value={s}>{ORDER_STATE_LABEL[s]}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingRow>
+      {VENUES.map((venue) => (
+        <SettingRow
+          key={venue}
+          icon={IconBuildingBank}
+          title={`${VENUE_LABEL[venue]} feed`}
+          description={forced[venue] === "frozen" ? "Frozen (goes stale after 10s)" : `Simulate feed states · ${feeds[venue].status}`}
+        >
+          <div className="flex gap-1">
+            <Button variant="secondary" size="xs" onClick={() => force(venue, "frozen")}>Freeze</Button>
+            <Button variant="secondary" size="xs" onClick={() => force(venue, "error")}>Break</Button>
+            <Button variant="secondary" size="xs" onClick={() => force(venue, "live")}>Reconnect</Button>
+          </div>
+        </SettingRow>
+      ))}
+    </>
+  );
+}

@@ -82,6 +82,7 @@ mod tests {
         let mut t = Ticker {
             market_id: "x:SOL".into(),
             last: 75.0,
+            mark: None,
             change24h: 0.0,
             high24h: None,
             low24h: None,
@@ -89,6 +90,8 @@ mod tests {
             open_interest_usd: None,
             funding_long: None,
             funding_short: None,
+            index_price: None,
+            next_funding_at: None,
             updated_at: 0,
         };
         c.fill("SOL", &mut t);

@@ -2,7 +2,7 @@ import type { BarRange, DataProvider, OHLCV } from "@luxalgo/vela";
 import type { Candle } from "@/model";
 import { onCandle } from "@/data/connect";
 import { source, type Interval } from "@/data/source";
-import { marketById } from "@/store/market";
+import { marketById, useMarket } from "@/store/market";
 
 // Vela ↔ DataSource. Vela speaks ms + its timeframe codes; the source speaks unix seconds + intervals.
 // Predictions plot as Yes probability 0–100.
@@ -32,7 +32,50 @@ function toBar(c: Candle, scale: number): OHLCV {
 
 const scaleOf = (marketId: string) => (marketById(marketId)?.kind === "prediction" ? 100 : 1);
 
+/** Newest bar getBars returned per chart, so live ticks extend it instead of resetting its open. */
+const lastBars = new Map<string, OHLCV>();
+const barKey = (ticker: string, timeframe: string) => `${ticker}|${timeframe}`;
+
+/**
+ * Forming bar after a live price tick at `nowMs`. Venues send candles only on trades (some
+ * barely at all), so the ticker keeps the last bar moving between them.
+ */
+export function tickBar(bar: OHLCV | undefined, price: number, nowMs: number, barMs: number): OHLCV {
+  const time = Math.floor(nowMs / barMs) * barMs;
+  if (bar && bar.time === time) return { ...bar, close: price, high: Math.max(bar.high, price), low: Math.min(bar.low, price) };
+  const open = bar && bar.time < time ? bar.close : price;
+  return { time, open, high: Math.max(open, price), low: Math.min(open, price), close: price, volume: 0 };
+}
+
+/** Cap on filler bars per update, so a long sleep can't flood the chart. */
+const MAX_FILLERS = 1000;
+
+/** Flat bars (O=H=L=C=prev close, vol 0) for every interval skipped between `prev` and a bar at `time`. */
+export function gapFillers(prev: OHLCV | undefined, time: number, barMs: number): OHLCV[] {
+  if (!prev) return [];
+  const fillers: OHLCV[] = [];
+  const c = prev.close;
+  for (let t = prev.time + barMs; t < time && fillers.length < MAX_FILLERS; t += barMs) {
+    fillers.push({ time: t, open: c, high: c, low: c, close: c, volume: 0 });
+  }
+  return fillers;
+}
+
+/** A venue candle replaces the forming bar unless it is for an older bar (a late final update). */
+export const candleWins = (bar: OHLCV | undefined, candle: OHLCV) => !bar || candle.time >= bar.time;
+
+/** Price axis decimals follow the market's tick (BTC $1 → none, SOL 0.001 → 3). Unknown tick → 3. */
+const FALLBACK_MINTICK = 0.001;
+
 export const deskProvider: DataProvider = {
+  async getSymbolInfo(ticker: string) {
+    const market = marketById(toMarketId(ticker));
+    if (!market) return undefined;
+    // Predictions plot 0–100 with their own % formatter; leave their axis to the zoom formula.
+    const mintick = market.kind === "prediction" ? undefined : market.tick > 0 ? market.tick : FALLBACK_MINTICK;
+    return { ticker, timezone: "Etc/UTC", session: "24x7", mintick };
+  },
+
   async getBars(ticker: string, timeframe: string, range: BarRange) {
     const market = marketById(toMarketId(ticker));
     const tf = INTERVALS[timeframe];
@@ -41,6 +84,9 @@ export const deskProvider: DataProvider = {
     const from = range.from !== undefined ? Math.floor(range.from / 1000) : to - (range.limit ?? DEFAULT_BARS) * tf.s;
     const candles = await source.candles(market.venue, market.symbol, tf.interval, from, to).catch(() => []);
     const bars = candles.map((c) => toBar(c, scaleOf(market.id)));
+    const newest = bars.at(-1);
+    const key = barKey(ticker, timeframe);
+    if (newest && candleWins(lastBars.get(key), newest)) lastBars.set(key, newest);
     return range.limit ? bars.slice(-range.limit) : bars;
   },
 
@@ -48,6 +94,27 @@ export const deskProvider: DataProvider = {
     const marketId = toMarketId(ticker);
     const tf = INTERVALS[timeframe];
     if (!tf) return () => {};
-    return onCandle(marketId, tf.interval, (c) => onBar(toBar(c, scaleOf(marketId))));
+    const key = barKey(ticker, timeframe);
+    const scale = scaleOf(marketId);
+    const barMs = tf.s * 1000;
+    const emit = (bar: OHLCV) => {
+      gapFillers(lastBars.get(key), bar.time, barMs).forEach(onBar);
+      lastBars.set(key, bar);
+      onBar(bar);
+    };
+    const offCandle = onCandle(marketId, tf.interval, (c) => {
+      const bar = toBar(c, scale);
+      if (candleWins(lastBars.get(key), bar)) emit(bar);
+    });
+    // store writes are batched per flush (~50ms); act only when this market's price moved
+    const offTicker = useMarket.subscribe((s, prev) => {
+      const last = s.tickers[marketId]?.last;
+      if (last === undefined || last === prev.tickers[marketId]?.last) return;
+      emit(tickBar(lastBars.get(key), last * scale, Date.now(), barMs));
+    });
+    return () => {
+      offCandle();
+      offTicker();
+    };
   },
 };

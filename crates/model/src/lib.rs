@@ -6,6 +6,7 @@
 //!   `Decimal` so rounding to tick/lot is exact.
 //! - Venue crates depend on this crate only. They never see a secret key: they ask a `Signer`.
 
+pub mod candles;
 mod error;
 mod hilo;
 mod order;

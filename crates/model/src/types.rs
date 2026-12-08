@@ -219,8 +219,12 @@ impl VenueId {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Ticker {
     pub market_id: String,
-    /// Perps: USD. Predictions: Yes price 0–1.
+    /// Perps: USD, live top-of-book mid once the venue streams one (else mark).
+    /// Predictions: Yes price 0–1.
     pub last: f64,
+    /// Perps mark price (funding, uPnL, liquidation). None for predictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<f64>,
     /// Fraction: 0.0076 = +0.76%.
     pub change24h: f64,
     /// None until known. Pacifica/Phoenix: from cached 1h candles; Jupiter: never.
@@ -239,6 +243,12 @@ pub struct Ticker {
     pub funding_long: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding_short: Option<f64>,
+    /// Oracle / index price, perps only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_price: Option<f64>,
+    /// Unix ms of the next funding settlement. None when the venue has no published schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_funding_at: Option<i64>,
     /// Unix ms.
     pub updated_at: i64,
 }
@@ -275,6 +285,17 @@ pub struct Candle {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+}
+
+/// One settled funding rate (Funding chart tab).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct FundingRate {
+    /// Unix ms of settlement.
+    pub time: i64,
+    /// Hourly, as a fraction. Positive = longs pay shorts.
+    pub rate: f64,
 }
 
 /// One public print (tape row).

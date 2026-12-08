@@ -1,0 +1,17 @@
+[package]
+name = "desk-wire"
+description = "Desk stream protocol: what a client subscribes to (`Sub`), what it receives (`StreamEvent`), and the per-tick batch coalescer. Shared by the desktop app and desk-server."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+desk-model.workspace = true
+desk-engine = { path = "../engine" }
+serde.workspace = true
+serde_json.workspace = true
+tracing = "0.1"
+ts-rs = { version = "12", optional = true }
+
+[features]
+# TypeScript bindings for the app's generated client/src/gen types. Attributes only.
+ts = ["dep:ts-rs", "desk-model/ts", "desk-engine/ts"]

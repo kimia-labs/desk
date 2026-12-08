@@ -53,7 +53,102 @@ pub(crate) fn current_leverage(settings: &serde_json::Value, m: &MarketMeta) -> 
         .map_or(m.max_leverage, |l| *l as u32)
 }
 
-/// `ref_price`: current mark for market orders (sizing USD + notional check); ignored for limits.
+/// `OrderKind` with prices rounded to tick.
+enum Priced {
+    Market {
+        slippage_bps: Option<u32>,
+    },
+    Limit {
+        price: Decimal,
+        tif: TimeInForce,
+    },
+    Stop {
+        trigger: Decimal,
+        limit: Option<Decimal>,
+    },
+}
+
+impl Priced {
+    fn new(kind: &OrderKind, m: &MarketMeta, buy: bool) -> Result<Self> {
+        Ok(match kind {
+            OrderKind::Market { slippage_bps } => Self::Market {
+                slippage_bps: *slippage_bps,
+            },
+            OrderKind::Limit { price, tif } => Self::Limit {
+                price: round_passive(*price, m, buy, "local_price")?,
+                tif: *tif,
+            },
+            OrderKind::Stop {
+                trigger_price,
+                limit_price,
+            } => Self::Stop {
+                trigger: round_passive(*trigger_price, m, buy, "local_price")?,
+                limit: limit_price
+                    .map(|p| round_passive(p, m, buy, "local_price"))
+                    .transpose()?,
+            },
+        })
+    }
+
+    /// Price for USD sizing and the notional checks. A stop market sizes at its trigger.
+    fn sizing_price(&self, ref_price: Decimal) -> Decimal {
+        match self {
+            Self::Market { .. } => ref_price,
+            Self::Limit { price, .. } => *price,
+            Self::Stop { trigger, limit } => limit.unwrap_or(*trigger),
+        }
+    }
+}
+
+/// Pacifica op that rests a stop: `client_order_id` and `amount` live inside `stop_order`.
+fn stop_order(trigger: Decimal, limit: Option<Decimal>, amount: Decimal, cloid: &str) -> Value {
+    let mut o = Map::new();
+    o.insert("stop_price".into(), trigger.to_string().into());
+    if let Some(l) = limit {
+        o.insert("limit_price".into(), l.to_string().into());
+    }
+    o.insert("amount".into(), amount.to_string().into());
+    o.insert("client_order_id".into(), cloid.into());
+    Value::Object(o)
+}
+
+/// Client order id of a create op, wherever its shape keeps it.
+pub(crate) fn client_order_id(b: &Built) -> Option<&str> {
+    b.data
+        .get("client_order_id")
+        .or_else(|| b.data.get("stop_order")?.get("client_order_id"))
+        .and_then(Value::as_str)
+}
+
+/// `update_leverage` op when `want` differs from the account's current leverage on `m`
+/// (`settings` = `/account/settings`). Returns the op and the current leverage.
+pub(crate) fn build_leverage(
+    m: &MarketMeta,
+    want: u32,
+    settings: &Value,
+) -> Result<Option<(Built, u32)>> {
+    if want == 0 || want > m.max_leverage {
+        return Err(reject(
+            "local_leverage",
+            format!("leverage {want} outside 1..={}", m.max_leverage),
+        ));
+    }
+    let cur = current_leverage(settings, m);
+    if cur == want {
+        return Ok(None);
+    }
+    let mut d = Map::new();
+    d.insert("symbol".into(), m.symbol.clone().into());
+    d.insert("leverage".into(), want.into());
+    let op = Built {
+        path: "/account/leverage",
+        op: "update_leverage",
+        data: d,
+    };
+    Ok(Some((op, cur)))
+}
+
+/// `ref_price`: current mark for market orders (sizing USD + notional check); ignored otherwise.
 pub(crate) fn build(
     req: &OrderRequest,
     m: &MarketMeta,
@@ -68,11 +163,8 @@ pub(crate) fn build(
     }
     let buy = req.side == OrderSide::Buy;
 
-    let limit = match &req.kind {
-        OrderKind::Limit { price, tif } => Some((round_passive(*price, m, buy, "local_price")?, *tif)),
-        OrderKind::Market { .. } => None,
-    };
-    let px = limit.map_or(ref_price, |(p, _)| p);
+    let priced = Priced::new(&req.kind, m, buy)?;
+    let px = priced.sizing_price(ref_price);
     if px <= Decimal::ZERO {
         return Err(reject(
             "local_price",
@@ -125,18 +217,29 @@ pub(crate) fn build(
         ));
     }
     let mut d = Map::new();
-    insert_tpsl(&mut d, m, !buy, req.take_profit.as_ref(), req.stop_loss.as_ref())?;
     d.insert("symbol".into(), m.symbol.clone().into());
-    d.insert("amount".into(), amount.to_string().into());
     d.insert("side".into(), if buy { "bid" } else { "ask" }.into());
     d.insert("reduce_only".into(), req.reduce_only.into());
-    d.insert("client_order_id".into(), req.client_id.clone().into());
     if let Some(code) = builder_code {
         d.insert("builder_code".into(), code.into());
     }
-    Ok(match (limit, &req.kind) {
-        (Some((p, tif)), _) => {
-            d.insert("price".into(), p.to_string().into());
+    let (op, path) = match priced {
+        Priced::Stop { trigger, limit } => {
+            if has_tpsl {
+                return Err(reject(
+                    "local_tpsl",
+                    "TP/SL can't be attached to a stop order".into(),
+                ));
+            }
+            d.insert(
+                "stop_order".into(),
+                stop_order(trigger, limit, amount, &req.client_id),
+            );
+            ("create_stop_order", "/orders/stop/create")
+        }
+        Priced::Limit { price, tif } => {
+            insert_order_fields(&mut d, req, m, amount)?;
+            d.insert("price".into(), price.to_string().into());
             d.insert(
                 "tif".into(),
                 match tif {
@@ -146,25 +249,38 @@ pub(crate) fn build(
                 }
                 .into(),
             );
-            Built {
-                op: "create_order",
-                path: "/orders/create",
-                data: d,
-            }
+            ("create_order", "/orders/create")
         }
-        (None, OrderKind::Market { slippage_bps }) => {
+        Priced::Market { slippage_bps } => {
+            insert_order_fields(&mut d, req, m, amount)?;
             d.insert(
                 "slippage_percent".into(),
                 slippage_percent(slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS))?.into(),
             );
-            Built {
-                op: "create_market_order",
-                path: "/orders/create_market",
-                data: d,
-            }
+            ("create_market_order", "/orders/create_market")
         }
-        (None, OrderKind::Limit { .. }) => unreachable!(),
-    })
+    };
+    Ok(Built { op, path, data: d })
+}
+
+/// Top-level `amount`, `client_order_id` and attached TP/SL of limit and market creates.
+fn insert_order_fields(
+    d: &mut Map<String, Value>,
+    req: &OrderRequest,
+    m: &MarketMeta,
+    amount: Decimal,
+) -> Result<()> {
+    let closing_buy = req.side == OrderSide::Sell;
+    insert_tpsl(
+        d,
+        m,
+        closing_buy,
+        req.take_profit.as_ref(),
+        req.stop_loss.as_ref(),
+    )?;
+    d.insert("amount".into(), amount.to_string().into());
+    d.insert("client_order_id".into(), req.client_id.clone().into());
+    Ok(())
 }
 
 /// Rounds to tick toward passive: never pay more (buy) / receive less (sell) than asked.
@@ -238,7 +354,10 @@ pub(crate) fn build_position_tpsl(
         return Err(reject("local_tpsl", "no TP or SL given".into()));
     }
     d.insert("symbol".into(), m.symbol.clone().into());
-    d.insert("side".into(), if closing_buy { "bid" } else { "ask" }.into());
+    d.insert(
+        "side".into(),
+        if closing_buy { "bid" } else { "ask" }.into(),
+    );
     if let Some(code) = builder_code {
         d.insert("builder_code".into(), code.into());
     }
@@ -369,11 +488,100 @@ mod tests {
         assert!(matches!(e, Err(Error::Rejected { code, .. }) if code == "local_tpsl"));
     }
 
+    fn stop(trigger: &str, limit: Option<&str>) -> OrderKind {
+        OrderKind::Stop {
+            trigger_price: d(trigger),
+            limit_price: limit.map(d),
+        }
+    }
+
+    #[test]
+    fn stop_limit_builds_create_stop_order() {
+        let b = build(
+            &req(
+                stop("105.004", Some("105.509")),
+                Size::Base(d("1.239")),
+                OrderSide::Buy,
+                false,
+            ),
+            &sol(),
+            Decimal::ZERO,
+            Some("DESK"),
+        )
+        .unwrap();
+        assert_eq!((b.op, b.path), ("create_stop_order", "/orders/stop/create"));
+        assert_eq!(client_order_id(&b), Some(CLOID));
+        assert_eq!(
+            Value::Object(b.data),
+            json!({"symbol":"SOL","side":"bid","reduce_only":false,"builder_code":"DESK",
+                "stop_order":{"stop_price":"105","limit_price":"105.5","amount":"1.23","client_order_id":CLOID}})
+        );
+    }
+
+    #[test]
+    fn stop_market_sizes_usd_at_trigger_and_omits_limit() {
+        let b = build(
+            &req(stop("50", None), Size::Usd(d("10")), OrderSide::Sell, true),
+            &sol(),
+            Decimal::ZERO,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            Value::Object(b.data),
+            json!({"symbol":"SOL","side":"ask","reduce_only":true,
+                "stop_order":{"stop_price":"50","amount":"0.2","client_order_id":CLOID}})
+        );
+    }
+
+    #[test]
+    fn stop_rejects_nonsense() {
+        let reject_code = |r: OrderRequest| match build(&r, &sol(), Decimal::ZERO, None) {
+            Err(Error::Rejected { code, .. }) => code,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("expected a rejection"),
+        };
+        let base = |k| req(k, Size::Base(d("1")), OrderSide::Buy, false);
+        assert_eq!(reject_code(base(stop("0", None))), "local_price");
+        assert_eq!(reject_code(base(stop("100", Some("-1")))), "local_price");
+        let mut with_tp = base(stop("100", None));
+        with_tp.take_profit = Some(leg("120", None));
+        assert_eq!(reject_code(with_tp), "local_tpsl");
+        // $5 notional at the trigger is under the $10 minimum.
+        assert_eq!(
+            reject_code(req(
+                stop("5", None),
+                Size::Base(d("1")),
+                OrderSide::Buy,
+                false
+            )),
+            "local_min_notional"
+        );
+    }
+
+    #[test]
+    fn leverage_op_only_when_changed() {
+        let s = json!({"margin_settings":[{"symbol":"SOL","leverage":"5"}]});
+        assert!(build_leverage(&sol(), 5, &s).unwrap().is_none());
+        let (op, cur) = build_leverage(&sol(), 10, &s).unwrap().unwrap();
+        assert_eq!(cur, 5);
+        assert_eq!((op.op, op.path), ("update_leverage", "/account/leverage"));
+        assert_eq!(
+            Value::Object(op.data),
+            json!({"symbol":"SOL","leverage":10})
+        );
+        assert!(build_leverage(&sol(), 0, &s).is_err());
+        assert!(build_leverage(&sol(), 21, &s).is_err());
+    }
+
     #[test]
     fn position_tpsl_uses_closing_side() {
         let tp = leg("130", None);
         let long = build_position_tpsl(&sol(), Side::Long, Some(&tp), None, None).unwrap();
-        assert_eq!((long.op, long.path), ("set_position_tpsl", "/positions/tpsl"));
+        assert_eq!(
+            (long.op, long.path),
+            ("set_position_tpsl", "/positions/tpsl")
+        );
         assert_eq!(long.data["side"], "ask");
         assert_eq!(long.data["take_profit"], json!({"stop_price":"130"}));
         assert!(long.data.get("stop_loss").is_none());
@@ -389,7 +597,10 @@ mod tests {
         assert_eq!((plain.op, plain.path), ("cancel_order", "/orders/cancel"));
         assert_eq!(plain.data["order_id"], 42);
         let stop = build_cancel("SOL", CLOID, true).unwrap();
-        assert_eq!((stop.op, stop.path), ("cancel_stop_order", "/orders/stop/cancel"));
+        assert_eq!(
+            (stop.op, stop.path),
+            ("cancel_stop_order", "/orders/stop/cancel")
+        );
         assert_eq!(stop.data["client_order_id"], CLOID);
         assert!(build_cancel("SOL", "nope", false).is_err());
     }

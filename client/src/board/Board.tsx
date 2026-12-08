@@ -1,17 +1,18 @@
 import ReactGridLayout, { useContainerWidth, type Compactor, type LayoutItem } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
-import { AnimatePresence, motion } from "motion/react";
 import { IconPlus } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { WidgetFrame } from "@/board/WidgetFrame";
 import { createDefaultBoard } from "@/board/defaultBoard";
+import { followResizedEdge, undoCollisionPush } from "@/board/splitter";
 import { useActiveBoard, useBoards, type Board as BoardModel, type GridItem } from "@/store/boards";
+import { BOARD_COLS } from "@/store/boardLayout";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { REGISTRY } from "@/widgets/registry";
 
-const GRID = { cols: 12, margin: [8, 8] as [number, number], containerPadding: [0, 0] as [number, number] };
+const GRID = { cols: BOARD_COLS, margin: [8, 8] as [number, number], containerPadding: [0, 0] as [number, number] };
 const ROW_HEIGHT = 32;
 const ROW_HEIGHT_COMPACT = 28;
 
@@ -25,6 +26,22 @@ const overlaps = (a: LayoutItem, b: LayoutItem) =>
  */
 let homes = new Map<string, LayoutItem>();
 let activeId: string | null = null;
+let isResizing = false;
+
+/** Where a widget other than the active one wants to be: its home, or following the resized edge. */
+function wantedSpot(item: LayoutItem, layout: readonly LayoutItem[]): LayoutItem {
+  const home = { ...item, ...pick(homes.get(item.i) ?? item) };
+  const activeHome = activeId ? homes.get(activeId) : undefined;
+  const active = layout.find((l) => l.i === activeId);
+  if (!isResizing || !activeHome || !active) return home;
+  return followResizedEdge(activeHome, undoCollisionPush(activeHome, active), home);
+}
+
+/** The active widget as the user means it: a resize never shoves it down (see undoCollisionPush). */
+function activeSpot(item: LayoutItem): LayoutItem {
+  const home = homes.get(item.i);
+  return isResizing && home ? undoCollisionPush(home, item) : { ...item };
+}
 
 /**
  * Free placement without overlap: widgets stay where put (no pull-up into gaps).
@@ -40,8 +57,7 @@ const pushDownCompactor: Compactor = {
     const order = [...layout].sort((a, b) => rank(a) - rank(b));
     const placed: LayoutItem[] = [];
     for (const item of order) {
-      const home = item.i === activeId ? item : { ...item, ...pick(homes.get(item.i) ?? item) };
-      const next = { ...home };
+      const next = item.i === activeId ? activeSpot(item) : wantedSpot(item, layout);
       while (placed.some((p) => overlaps(p, next))) next.y += 1;
       placed.push(next);
     }
@@ -51,7 +67,7 @@ const pushDownCompactor: Compactor = {
 
 const pick = ({ i, x, y, w, h }: LayoutItem): GridItem => ({ i, x, y, w, h });
 
-const RESIZE_HANDLES =["s", "e", "w", "n", "se", "sw", "ne", "nw"] as const;
+const RESIZE_HANDLES = ["s", "e", "w", "n", "se", "sw", "ne", "nw"] as const;
 
 export function Board() {
   const board = useActiveBoard();
@@ -62,7 +78,6 @@ export function Board() {
 
 /** Own component so useContainerWidth measures a container that exists on mount. */
 function Grid({ board }: { board: BoardModel }) {
-  const editMode = useBoards((s) => s.editMode);
   const compact = useSettings((s) => s.compact);
   const { width, containerRef, mounted } = useContainerWidth();
 
@@ -72,32 +87,44 @@ function Grid({ board }: { board: BoardModel }) {
     return { ...item, minW: min?.w, minH: min?.h };
   });
 
-  homes = new Map(board.layout.map((l) => [l.i, l]));
+  homes = new Map(layout.map((l) => [l.i, l]));
 
-  const begin = (_: unknown, item: LayoutItem | null) => {
+  const beginDrag = (_: unknown, item: LayoutItem | null) => {
     activeId = item?.i ?? null;
+    isResizing = false;
   };
-  // Only the moved widget gets a new home (and top priority); others keep theirs.
-  const place = (_: unknown, __: unknown, item: LayoutItem | null) => {
+  const beginResize = (_: unknown, item: LayoutItem | null) => {
+    activeId = item?.i ?? null;
+    isResizing = true;
+  };
+  // The moved widget gets a new home (and top priority); on resize, neighbours on the shared edge too.
+  const settle = (item: LayoutItem | null, wasResize: boolean) => {
     activeId = null;
+    isResizing = false;
     if (!item) return;
-    useBoards.getState().setLayout([pick(item), ...board.layout.filter((l) => l.i !== item.i)]);
+    const home = homes.get(item.i);
+    const final = wasResize && home ? undoCollisionPush(home, item) : item;
+    const follow = (l: LayoutItem) => (wasResize && home ? followResizedEdge(home, final, l) : l);
+    const others = layout.filter((l) => l.i !== item.i).map((l) => pick(follow(l)));
+    useBoards.getState().setLayout([pick(final), ...others]);
   };
+  const endDrag = (_: unknown, __: unknown, item: LayoutItem | null) => settle(item, false);
+  const endResize = (_: unknown, __: unknown, item: LayoutItem | null) => settle(item, true);
 
   return (
-    <div ref={containerRef} className="relative min-h-0 flex-1 overflow-y-auto pb-2">
+    <div ref={containerRef} className="relative min-h-0 flex-1 overflow-y-auto">
       {mounted && (
         <ReactGridLayout
           width={width}
           layout={layout}
           gridConfig={{ ...GRID, rowHeight: compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT }}
-          dragConfig={{ enabled: editMode, handle: ".widget-drag-handle", cancel: "button, input, [role=menuitem]" }}
-          resizeConfig={{ enabled: editMode, handles: [...RESIZE_HANDLES] }}
+          dragConfig={{ enabled: true, handle: ".widget-drag-handle", cancel: "button, input, [role=menuitem]" }}
+          resizeConfig={{ enabled: true, handles: [...RESIZE_HANDLES] }}
           compactor={pushDownCompactor}
-          onDragStart={begin}
-          onResizeStart={begin}
-          onDragStop={place}
-          onResizeStop={place}
+          onDragStart={beginDrag}
+          onResizeStart={beginResize}
+          onDragStop={endDrag}
+          onResizeStop={endResize}
         >
           {board.widgets.map((widget) => {
             const module = REGISTRY[widget.type];
@@ -105,26 +132,11 @@ function Grid({ board }: { board: BoardModel }) {
           })}
         </ReactGridLayout>
       )}
-      <AnimatePresence>{editMode && <AddWidgetButton />}</AnimatePresence>
     </div>
   );
 }
 
-function AddWidgetButton() {
-  return (
-    <motion.div
-      className="fixed right-8 bottom-8 z-20"
-      initial={{ opacity: 0, y: 16 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: 16 }}
-      transition={{ duration: 0.18, ease: "easeOut" }}
-    >
-      <Button className="h-11 rounded-chip px-5 shadow-xl" onClick={() => useUi.getState().set({ widgetPaletteOpen: true })}>
-        <IconPlus aria-hidden /> Add widget
-      </Button>
-    </motion.div>
-  );
-}
+const openWidgetPalette = () => useUi.getState().set({ widgetPaletteOpen: true });
 
 function EmptyBoard() {
   const loadDefault = () => {
@@ -138,7 +150,7 @@ function EmptyBoard() {
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 rounded-panel bg-panel">
       <p className="text-[15px] font-medium">Add your first widget</p>
       <div className="flex gap-2">
-        <Button onClick={() => useUi.getState().set({ widgetPaletteOpen: true })}>
+        <Button onClick={openWidgetPalette}>
           <IconPlus aria-hidden /> Add widget
         </Button>
         <Button variant="secondary" onClick={loadDefault}>

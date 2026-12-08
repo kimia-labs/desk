@@ -6,9 +6,10 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { source, toErrorDto } from "@/data/source";
+import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import type { WalletStatus } from "@/model";
-import { setWallet } from "@/store/account";
+import { setWallet, useAccount } from "@/store/account";
 
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -17,6 +18,7 @@ export function WalletSetup({ onDone }: { onDone?: () => void }) {
   const [secret, setSecret] = useState("");
   const [watchKey, setWatchKey] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const saved = useAccount((s) => s.wallet.saved);
 
   /** Keys are generated / stored by the source (Rust: Keychain); the UI only keeps the status. */
   const finish = async (run: () => Promise<WalletStatus>, message: string) => {
@@ -32,6 +34,12 @@ export function WalletSetup({ onDone }: { onDone?: () => void }) {
   const create = async () => {
     if (!(await authorize("Create a new wallet in Keychain"))) return;
     await finish(() => source.walletCreate(), "Wallet created");
+  };
+
+  /** walletCreate reconnects the saved key rather than making a new one. */
+  const reconnect = async () => {
+    if (!(await authorize("Reconnect your saved wallet"))) return;
+    await finish(() => source.walletCreate(), "Wallet reconnected");
   };
 
   const importKey = async (e: FormEvent) => {
@@ -55,14 +63,24 @@ export function WalletSetup({ onDone }: { onDone?: () => void }) {
   return (
     <Tabs defaultValue="create" onValueChange={() => setError(null)}>
       <TabsList className="w-full">
-        <TabsTrigger value="create">Create</TabsTrigger>
+        <TabsTrigger value="create">{saved ? "Reconnect" : "Create"}</TabsTrigger>
         <TabsTrigger value="import">Import</TabsTrigger>
         <TabsTrigger value="watch">Watch-only</TabsTrigger>
       </TabsList>
 
       <TabsContent value="create" className="flex flex-col gap-3 pt-2">
-        <p className="text-[12px] text-muted-foreground">A new keypair is generated and stored in your macOS Keychain, unlocked by Touch ID.</p>
-        <Button onClick={create}>Create wallet</Button>
+        {saved ? (
+          <>
+            <p className="text-[12px] text-muted-foreground">Your wallet is still saved in the macOS Keychain. Reconnect it with Touch ID.</p>
+            <Button onClick={reconnect}>Reconnect {shortKey(saved)}</Button>
+            <p className="text-[11px] text-muted-foreground">To create a new wallet, remove the saved one first in Settings › Wallet.</p>
+          </>
+        ) : (
+          <>
+            <p className="text-[12px] text-muted-foreground">A new keypair is generated and stored in your macOS Keychain, unlocked by Touch ID.</p>
+            <Button onClick={create}>Create wallet</Button>
+          </>
+        )}
       </TabsContent>
 
       <TabsContent value="import">

@@ -6,7 +6,7 @@ import { CoinIcon, FlashNumber, VenueLogo } from "@/components/market";
 import { cn } from "@/lib/utils";
 import { formatCents, formatNumber } from "@/lib/format";
 import type { Market, MarketRef, Venue } from "@/model";
-import { MarketPicker } from "@/board/MarketPicker";
+import { MarketPicker } from "@/board/marketPicker/MarketPicker";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useBoards, useWidgetLink } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";

@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::time::Duration;
 
-use desk_model::{Event, Market, Pubkey, Result, Subscription, VenueId, VenueStatus};
+use desk_model::{Event, Market, Pubkey, Result, Subscription, Ticker, VenueId, VenueStatus};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -23,7 +23,19 @@ const STALE_AFTER: Duration = Duration::from_secs(5);
 const DEAD_AFTER: Duration = Duration::from_secs(40);
 /// Hard server cap is 24h; recycle before it.
 const MAX_LIFETIME: Duration = Duration::from_secs(23 * 3600);
+/// A `/kline` costs 12 of the 100 credits/min IP quota: one hi/lo read per gap caps
+/// background use at ~36%, so user reads (chart candles, book) never queue behind it.
+const HILO_MIN_GAP: Duration = Duration::from_secs(20);
+/// Upper bound on the REST account seed (5 parallel reads, limiter queue included).
+const ACCOUNT_SEED_TIMEOUT: Duration = Duration::from_secs(20);
+/// Account events wait for the seed, so a failed one is retried after this.
+const ACCOUNT_SEED_RETRY: Duration = Duration::from_secs(5);
+/// No Pacifica account yet (never deposited): re-check rarely, it only changes on a deposit.
+const NOT_ONBOARDED_RETRY: Duration = Duration::from_secs(60);
 type HiLoFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type AccountSeed<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (Pubkey, Result<AccountState>)> + Send + 'a>,
+>;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_CAP_MS: u64 = 30_000;
 
@@ -54,6 +66,13 @@ pub(crate) struct WsState {
     pub acct: AccountState,
     have_info: bool,
     have_positions: bool,
+    /// The REST seed landed, so `acct.orders` is the real open-orders list. Until then no
+    /// account goes out: an empty list would read as "every order filled".
+    seeded: bool,
+    /// Latest `prices` ticker per wanted symbol, as parsed (last = mark).
+    priced: HashMap<String, Ticker>,
+    /// Latest `bbo` mid per wanted symbol: drives `Ticker.last`.
+    mids: HashMap<String, f64>,
 }
 
 impl WsState {
@@ -69,6 +88,7 @@ impl WsState {
             match s {
                 Subscription::Ticker { symbol } => {
                     self.tickers.insert(symbol.clone());
+                    wire.insert(json!({"source":"bbo","symbol":symbol}).to_string());
                 }
                 Subscription::Book { symbol } => {
                     self.books.insert(symbol.clone());
@@ -95,6 +115,8 @@ impl WsState {
                 }
             }
         }
+        self.priced.retain(|s, _| self.tickers.contains(s));
+        self.mids.retain(|s, _| self.tickers.contains(s));
         if let Some(owner) = account {
             let a = owner.to_string();
             wire.insert(json!({"source":"account_info","account":a}).to_string());
@@ -105,6 +127,7 @@ impl WsState {
             self.account = account;
             self.have_info = false;
             self.have_positions = false;
+            self.seeded = false;
             self.acct.info = Default::default();
             self.acct.positions.clear();
             self.acct.orders.clear();
@@ -116,14 +139,50 @@ impl WsState {
         wire
     }
 
+    /// REST snapshot under whatever the stream already delivered (the stream is newer).
     pub fn seed(&mut self, st: AccountState) {
-        self.acct = st;
+        if !self.have_info {
+            self.acct.info = st.info;
+        }
+        if !self.have_positions {
+            self.acct.positions = st.positions;
+        }
+        for (symbol, mark) in st.marks {
+            self.acct.marks.entry(symbol).or_insert(mark);
+        }
+        self.acct.leverage = st.leverage;
+        // ponytail: order updates streamed while the seed was in flight (~1s) are replaced;
+        // merge by order id if that window ever shows.
+        self.acct.orders = st.orders;
         self.have_info = true;
         self.have_positions = true;
+        self.seeded = true;
+    }
+
+    /// Prices ticker with `last` from the live bbo mid when there is one.
+    fn on_prices_ticker(&mut self, symbol: &str, mut t: Ticker) -> Ticker {
+        self.priced.insert(symbol.to_string(), t.clone());
+        if let Some(mid) = self.mids.get(symbol) {
+            t.last = *mid;
+        }
+        t
+    }
+
+    /// A ticker only when a wanted symbol's mid moved and its prices row is known.
+    fn on_bbo(&mut self, d: &Value) -> Option<Ticker> {
+        let (symbol, mid) = parse::bbo_mid(d)?;
+        if !self.tickers.contains(symbol) || self.mids.insert(symbol.to_string(), mid) == Some(mid)
+        {
+            return None;
+        }
+        let mut t = self.priced.get(symbol)?.clone();
+        t.last = mid;
+        t.updated_at = d.get("t").and_then(Value::as_i64).unwrap_or(t.updated_at);
+        Some(t)
     }
 
     fn account_event(&self) -> Option<Event> {
-        (self.account.is_some() && self.have_info && self.have_positions)
+        (self.account.is_some() && self.seeded && self.have_info && self.have_positions)
             .then(|| Event::Account(self.acct.snapshot()))
     }
 
@@ -161,22 +220,23 @@ impl WsState {
             }
             Some("prices") => {
                 let rows = d.as_array().map(Vec::as_slice).unwrap_or_default();
-                let mut out: Vec<Event> = rows
-                    .iter()
-                    .filter(|r| {
-                        r.get("symbol")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| self.tickers.contains(s))
-                    })
-                    .filter_map(parse::ticker)
-                    .map(Event::Ticker)
-                    .collect();
+                let mut out: Vec<Event> = vec![];
+                for r in rows {
+                    let wanted = r.get("symbol").and_then(Value::as_str);
+                    let Some(symbol) = wanted.filter(|s| self.tickers.contains(*s)) else {
+                        continue;
+                    };
+                    if let Some(t) = parse::ticker(r) {
+                        out.push(Event::Ticker(self.on_prices_ticker(symbol, t)));
+                    }
+                }
                 if self.account.is_some() {
                     self.acct.marks.extend(parse::marks(d));
                     out.extend(self.account_event());
                 }
                 out
             }
+            Some("bbo") => self.on_bbo(d).map(Event::Ticker).into_iter().collect(),
             Some("candle") => {
                 let (Some(s), Some(i)) = (
                     d.get("s").and_then(Value::as_str),
@@ -332,6 +392,9 @@ async fn session(
     let mut changed = true; // apply the current set on connect
     // Single-flight 24h high/low refresh, one symbol at a time.
     let mut hilo_fetch: Option<HiLoFetch<'_>> = None;
+    let mut last_hilo: Option<Instant> = None;
+    // Runs beside the socket so a slow/queued REST seed never stalls WS reads.
+    let mut account_seed: Option<AccountSeed<'_>> = None;
 
     loop {
         if changed {
@@ -354,20 +417,10 @@ async fn session(
             }
             active = wire;
             // Fresh REST snapshot for a new account stream (and on every reconnect, since state is per session).
-            if let Some(owner) = st.account.filter(|o| Some(*o) != prev_owner) {
-                match p.account_state(&owner).await {
-                    Ok(s) => {
-                        st.seed(s);
-                        if let Some(e) = st.account_event()
-                            && tx.send(e).await.is_err()
-                        {
-                            return Exit::Done;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, "pacifica ws: account seed failed; waiting for stream")
-                    }
-                }
+            if st.account != prev_owner {
+                account_seed = st
+                    .account
+                    .map(|owner| seed_future(p, owner, Duration::ZERO));
             }
         }
         tokio::select! {
@@ -401,8 +454,29 @@ async fn session(
                     stale = true;
                     if status(tx, VenueStatus::Stale).await.is_err() { return Exit::Done; }
                 }
-                if hilo_fetch.is_none() && let Some(sym) = p.hilo.stale(&st.tickers) {
+                let hilo_due = last_hilo.is_none_or(|t| t.elapsed() >= HILO_MIN_GAP);
+                if hilo_fetch.is_none() && hilo_due && let Some(sym) = p.hilo.stale(&st.tickers) {
+                    last_hilo = Some(Instant::now());
                     hilo_fetch = Some(Box::pin(p.refresh_hilo(sym)));
+                }
+            }
+            (owner, r) = async { account_seed.as_mut().expect("guarded").await }, if account_seed.is_some() => {
+                account_seed = None;
+                match r {
+                    Ok(s) if st.account == Some(owner) => {
+                        st.seed(s);
+                        if let Some(e) = st.account_event()
+                            && tx.send(e).await.is_err()
+                        {
+                            return Exit::Done;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let retry = seed_retry_after(&e);
+                        tracing::warn!(%e, ?retry, "pacifica ws: account seed failed; retrying");
+                        account_seed = st.account.map(|o| seed_future(p, o, retry));
+                    }
                 }
             }
             r = async { hilo_fetch.as_mut().expect("guarded").await }, if hilo_fetch.is_some() => {
@@ -421,9 +495,36 @@ async fn session(
     }
 }
 
+fn seed_retry_after(e: &desk_model::Error) -> Duration {
+    match e {
+        desk_model::Error::NotOnboarded => NOT_ONBOARDED_RETRY,
+        _ => ACCOUNT_SEED_RETRY,
+    }
+}
+
+fn seed_future(p: &Pacifica, owner: Pubkey, delay: Duration) -> AccountSeed<'_> {
+    Box::pin(async move {
+        sleep(delay).await;
+        let r = tokio::time::timeout(ACCOUNT_SEED_TIMEOUT, p.account_state(&owner)).await;
+        (owner, r.unwrap_or(Err(desk_model::Error::Timeout)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_onboarded_seed_retries_slowly() {
+        assert_eq!(
+            seed_retry_after(&desk_model::Error::NotOnboarded),
+            NOT_ONBOARDED_RETRY
+        );
+        assert_eq!(
+            seed_retry_after(&desk_model::Error::Timeout),
+            ACCOUNT_SEED_RETRY
+        );
+    }
     use crate::Config;
     use desk_model::Venue;
     use tokio::net::TcpListener;
@@ -462,7 +563,7 @@ mod tests {
                 symbol: "SOL".into(),
             },
         ]);
-        assert_eq!(w1.len(), 2); // book SOL + one shared prices
+        assert_eq!(w1.len(), 4); // book SOL + one shared prices + bbo BTC/SOL
         let w2 = st.set_desired(&[
             Subscription::Candles {
                 symbol: "SOL".into(),
@@ -476,9 +577,10 @@ mod tests {
         assert_eq!(st.account, Some(owner));
         let added: Vec<_> = w2.difference(&w1).collect();
         let removed: Vec<_> = w1.difference(&w2).collect();
-        assert_eq!(
-            removed,
-            vec![&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
+        assert_eq!(removed.len(), 3);
+        assert!(removed.contains(&&json!({"source":"bbo","symbol":"BTC"}).to_string()));
+        assert!(
+            removed.contains(&&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string())
         );
         assert_eq!(added.len(), 4); // candle + account_info/positions/orders; prices kept
         assert!(w2.contains(&json!({"source":"prices"}).to_string()));
@@ -552,8 +654,13 @@ mod tests {
         let ev = st.handle(prices);
         assert!(matches!(&ev[..], [Event::Ticker(t)] if t.market_id == "pacifica:SOL"));
         assert!(st.handle(r#"{"channel":"account_info","data":{"b":"1000","ae":"1010","as":"900","mu":"100"}}"#).is_empty());
-        let ev = st.handle(r#"{"channel":"account_positions","data":[{"s":"SOL","d":"bid","a":"1","p":"100","m":"0","i":false,"l":null,"li":3}]}"#);
-        match &ev[..] {
+        let positions = r#"{"channel":"account_positions","data":[{"s":"SOL","d":"bid","a":"1","p":"100","m":"0","i":false,"l":null,"li":3}]}"#;
+        assert!(
+            st.handle(positions).is_empty(),
+            "open orders unknown until the REST seed: no account yet"
+        );
+        st.seed(AccountState::default());
+        match &st.account_event().into_iter().collect::<Vec<_>>()[..] {
             [Event::Account(a)] => {
                 assert_eq!(a.equity_usd, 1010.0);
                 assert_eq!(a.positions[0].u_pnl, 10.0);
@@ -576,6 +683,62 @@ mod tests {
             st.handle(r#"{"channel":"account_info","data":{"b":"1"}}"#)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn bbo_mid_drives_last_and_mark_stays() {
+        let mut st = WsState::default();
+        st.set_desired(&[Subscription::Ticker {
+            symbol: "SOL".into(),
+        }]);
+        let bbo = |b: &str, a: &str| {
+            format!(
+                r#"{{"channel":"bbo","data":{{"s":"SOL","i":1,"li":2,"t":9,"b":"{b}","B":"1","a":"{a}","A":"1"}}}}"#
+            )
+        };
+        assert!(
+            st.handle(&bbo("59.74", "59.75")).is_empty(),
+            "no prices row yet"
+        );
+        let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"59.7","yesterday_price":"50","timestamp":5}]}"#;
+        assert!(
+            matches!(&st.handle(prices)[..], [Event::Ticker(t)] if t.last == 59.745 && t.mark == Some(59.7))
+        );
+        assert!(
+            st.handle(&bbo("59.74", "59.75")).is_empty(),
+            "unchanged mid"
+        );
+        match &st.handle(&bbo("59.75", "59.76"))[..] {
+            [Event::Ticker(t)] => {
+                assert_eq!((t.last, t.mark, t.updated_at), (59.755, Some(59.7), 9));
+            }
+            x => panic!("{x:?}"),
+        }
+        assert!(st.handle(&bbo("1", "2").replace("SOL", "BTC")).is_empty());
+        st.set_desired(&[]);
+        assert!(st.mids.is_empty() && st.priced.is_empty());
+    }
+
+    #[test]
+    fn seed_keeps_streamed_account_parts() {
+        let mut st = WsState::default();
+        st.set_desired(&[Subscription::Account {
+            owner: Pubkey([1; 32]),
+        }]);
+        st.handle(r#"{"channel":"account_info","data":{"b":"5","ae":"7","as":"6","mu":"1"}}"#);
+        st.handle(r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"120"}]}"#);
+        st.seed(AccountState {
+            info: parse::Info {
+                equity: 1.0,
+                ..Default::default()
+            },
+            marks: HashMap::from([("SOL".into(), 100.0), ("BTC".into(), 1.0)]),
+            ..Default::default()
+        });
+        assert_eq!(st.acct.info.equity, 7.0);
+        assert_eq!(st.acct.marks["SOL"], 120.0);
+        assert_eq!(st.acct.marks["BTC"], 1.0);
+        assert!(st.account_event().is_some());
     }
 
     /// Fake server: conn 1 sends a book, goes silent (→ Stale), closes (→ Disconnected);

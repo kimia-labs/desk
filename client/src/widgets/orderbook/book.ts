@@ -31,7 +31,10 @@ export function withTotals(levels: BookLevel[]): Row[] {
   return levels.map((l) => ({ ...l, total: (total += l.size) }));
 }
 
-export const last = <T,>(rows: T[]): T | undefined => rows[rows.length - 1];
+/** Sizes in quote currency (USDC): base size × price per level. */
+export const inQuote = (levels: BookLevel[]): BookLevel[] => levels.map((l) => ({ ...l, size: l.size * l.price }));
+
+export const last =<T,>(rows: T[]): T | undefined => rows[rows.length - 1];
 
 /** No book of a binary market: No bids = 1 − Yes asks, No asks = 1 − Yes bids. */
 export function mirrorBook(yes: Pick<Book, "bids" | "asks">): Pick<Book, "bids" | "asks"> {

@@ -374,7 +374,7 @@ function Settings({ config, onChange }: { config: Config; onChange: (c: Config) 
 const positions: WidgetModule<Config> = {
   type: "positions",
   title: "Positions",
-  group: "Account",
+  group: "Your activity",
   usesMarket: false,
   defaultConfig: { groupByVenue: false },
   defaultSize: { w: 8, h: 6 },

@@ -1,0 +1,26 @@
+# Dynamic inventory: running desk-server ASG instances, reached over SSM (no SSH).
+# Groups: desk_staging, desk_prod. Host vars come from the instance tags set in
+# terraform/compute.tf. Region: set AWS_REGION (or add `regions: [...]` here).
+# `ec2_tags`, not `tags`: the `tags` host var is deprecated in amazon.aws (removal after 2026-12-01).
+plugin: amazon.aws.aws_ec2
+filters:
+  instance-state-name: running
+  tag:aws:autoscaling:groupName:
+    - desk-server-staging
+    - desk-server-prod
+hostnames:
+  - instance-id
+keyed_groups:
+  - key: ec2_tags.Environment
+    prefix: desk
+compose:
+  ansible_host: instance_id
+  ansible_connection: "'amazon.aws.aws_ssm'"
+  ansible_aws_ssm_region: placement.region
+  ansible_aws_ssm_bucket_name: ec2_tags['desk:ssm_bucket']
+  desk_region: placement.region
+  desk_app_secret_arn: ec2_tags['desk:app_secret_arn']
+  desk_db_secret_arn: ec2_tags['desk:db_secret_arn']
+  desk_db_endpoint: ec2_tags['desk:db_endpoint']
+  desk_ecr_repo_url: ec2_tags['desk:ecr_repo_url']
+  desk_log_group: ec2_tags['desk:log_group']

@@ -1,0 +1,104 @@
+import { useState } from "react";
+import { toast } from "sonner";
+import { IconCopy, IconDownload, IconKey, IconLogout, IconPlugConnected, IconTrash, IconWallet } from "@tabler/icons-react";
+import { Button } from "@/components/ui/button";
+import { shortKey } from "@/lib/format";
+import { useAccount } from "@/store/account";
+import { WalletSetup } from "@/overlays/WalletSetup";
+import { SettingRow } from "@/overlays/settings/SettingRow";
+import { disconnectWallet, exportSecret, reconnectWallet, removeWallet } from "@/overlays/settings/walletActions";
+import { RemoveWalletDialog } from "@/overlays/settings/sections/RemoveWalletDialog";
+import { SecretDialog } from "@/overlays/settings/sections/SecretDialog";
+
+export function WalletSection() {
+  const wallet = useAccount((s) => s.wallet);
+  const walletLoaded = useAccount((s) => s.walletLoaded);
+  if (!walletLoaded) {
+    return <SettingRow icon={IconWallet} title="Wallet" description={<span role="status">Looking for your wallet in Keychain…</span>} />;
+  }
+  if (wallet.pubkey && wallet.kind !== "none") return <ConnectedWallet pubkey={wallet.pubkey} isWatchOnly={wallet.kind === "watch_only"} />;
+  if (wallet.saved) return <SavedWallet pubkey={wallet.saved} hasKey={wallet.savedKind === "key"} />;
+  return (
+    <SettingRow icon={IconWallet} title="Connect a wallet" description="Create a new Keychain wallet, import one, or watch a public key" isStacked>
+      <WalletSetup />
+    </SettingRow>
+  );
+}
+
+/** Export + Remove, shared by the connected and the disconnected-but-saved wallet. */
+function useWalletRemoval() {
+  const [isConfirming, setConfirming] = useState(false);
+  const [secret, setSecret] = useState<string | null>(null);
+  const exportKey = async () => setSecret((await exportSecret()) ?? null);
+  const remove = async () => {
+    if (await removeWallet()) toast.info("Wallet removed");
+  };
+  return { isConfirming, setConfirming, secret, setSecret, exportKey, remove };
+}
+
+function ConnectedWallet({ pubkey, isWatchOnly }: { pubkey: string; isWatchOnly: boolean }) {
+  const removal = useWalletRemoval();
+  const copy = async () => {
+    await navigator.clipboard.writeText(pubkey);
+    toast.success("Public key copied");
+  };
+
+  return (
+    <>
+      <SettingRow
+        icon={IconWallet}
+        title={isWatchOnly ? "Watch-only wallet" : "Local keypair"}
+        description={isWatchOnly ? "Public key only, can't sign" : "Stored in macOS Keychain"}
+      >
+        <Button variant="secondary" size="sm" onClick={copy} aria-label="Copy public key">
+          <span className="font-mono">{shortKey(pubkey)}</span> <IconCopy aria-hidden />
+        </Button>
+      </SettingRow>
+      {!isWatchOnly && (
+        <SettingRow icon={IconDownload} title="Export secret key" description="Always asks for Touch ID">
+          <Button variant="secondary" size="sm" onClick={removal.exportKey}>Export</Button>
+        </SettingRow>
+      )}
+      <SettingRow icon={IconLogout} title="Disconnect" description="Stop using this wallet. The key stays in Keychain so you can reconnect.">
+        <Button variant="secondary" size="sm" onClick={() => void disconnectWallet()}>Disconnect</Button>
+      </SettingRow>
+      <RemoveRow removal={removal} canExport={!isWatchOnly} />
+    </>
+  );
+}
+
+/** `hasKey`: a saved Keychain secret (Export works); false for a saved watch-only pubkey. */
+function SavedWallet({ pubkey, hasKey }: { pubkey: string; hasKey: boolean }) {
+  const removal = useWalletRemoval();
+  const reconnect = async () => {
+    if (await reconnectWallet()) toast.success("Wallet reconnected");
+  };
+
+  return (
+    <>
+      <SettingRow icon={IconPlugConnected} title="Saved wallet" description={`${shortKey(pubkey)} is still in your Keychain. Reconnect to use it again.`}>
+        <Button size="sm" onClick={reconnect}>Reconnect {shortKey(pubkey)}</Button>
+      </SettingRow>
+      <SettingRow icon={IconKey} title="New wallet" description="To create or import a different wallet, remove the saved one first." />
+      <RemoveRow removal={removal} canExport={hasKey} />
+    </>
+  );
+}
+
+function RemoveRow({ removal, canExport }: { removal: ReturnType<typeof useWalletRemoval>; canExport: boolean }) {
+  return (
+    <>
+      <SettingRow icon={IconTrash} title="Remove wallet" description="Deletes the key from this Mac forever">
+        <Button variant="destructive" size="sm" onClick={() => removal.setConfirming(true)}>Remove</Button>
+      </SettingRow>
+      <RemoveWalletDialog
+        open={removal.isConfirming}
+        onOpenChange={removal.setConfirming}
+        canExport={canExport}
+        onExport={() => void removal.exportKey()}
+        onRemove={() => void removal.remove()}
+      />
+      <SecretDialog secret={removal.secret} onClose={() => removal.setSecret(null)} />
+    </>
+  );
+}

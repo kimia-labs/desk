@@ -121,10 +121,21 @@ pub struct OrderPlan {
 }
 
 impl OrderPlan {
-    pub fn ixs(self) -> Vec<Instruction> {
-        std::iter::once(self.ix).chain(self.then).collect()
+    pub fn ixs(&self) -> Vec<Instruction> {
+        std::iter::once(self.ix.clone())
+            .chain(self.then.clone())
+            .collect()
     }
 }
+
+/// Orders packed into one tx by `place_orders`. Bound by CU, not size: a limit order simulated
+/// at 0.5–0.65M CU on a busy mainnet trader (2026-12-08, `live_simulate_packed_scale`), so 2 fit
+/// under `MAX_CU` and 3 ran out. Simulation still runs before Touch ID, so an over-budget pair is
+/// refused unsent.
+/// ponytail: fixed count; pack by simulated CU if lighter accounts should take more per tx.
+pub const MAX_ORDERS_PER_TX: usize = 2;
+/// Solana packet limit for a serialized transaction.
+pub const MAX_TX_BYTES: usize = 1232;
 
 /// `ref_ticks` = best opposite price in ticks; needed only for market orders.
 /// `last_valid_slot` applies to taking orders (market / IOC) only: on a resting order it is the
@@ -204,6 +215,12 @@ pub fn order_ix(
     };
 
     let (ix, then) = match &req.kind {
+        OrderKind::Stop { .. } => {
+            return Err(reject(
+                "unsupported",
+                "Phoenix has no stop entry orders: its conditional orders only close an open position (use TP/SL)",
+            ));
+        }
         OrderKind::Market { slippage_bps } => {
             let r = ref_ticks.ok_or_else(|| reject("no_liquidity", "empty book side"))?;
             taking(market(slippage_cap(
@@ -1885,6 +1902,53 @@ pub(crate) mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn stop_orders_are_unsupported() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let stop = OrderKind::Stop {
+            trigger_price: Decimal::from(70),
+            limit_price: None,
+        };
+        let r = order_ix(
+            &req(stop, OrderSide::Buy, "1", false),
+            &sol_market(),
+            &keys(),
+            auth,
+            None,
+            None,
+        );
+        assert!(matches!(r, Err(Error::Rejected { code, .. }) if code == "unsupported"));
+    }
+
+    /// A full pack of GTC limits with TP/SL (the largest order ix) plus compute budget, signed,
+    /// fits one packet.
+    #[test]
+    fn packed_orders_fit_one_packet() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let ixs: Vec<Instruction> = (0..MAX_ORDERS_PER_TX)
+            .flat_map(|i| {
+                let mut r = req(
+                    OrderKind::Limit {
+                        price: Decimal::from(60 - i as i64),
+                        tif: TimeInForce::Gtc,
+                    },
+                    OrderSide::Buy,
+                    "1",
+                    false,
+                );
+                r.client_id = format!("0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6{i}");
+                r.stop_loss = Some(leg("40", None));
+                order_ix(&r, &sol_market(), &keys(), auth, None, None)
+                    .unwrap()
+                    .ixs()
+            })
+            .collect();
+        let full = with_budget(MAX_CU, 1, &ixs);
+        let m = compile(&auth, &full, Hash::new_from_array([9; 32])).unwrap();
+        let size = wire(&[[0u8; 64]], &message_bytes(&m)).len();
+        assert!(size <= MAX_TX_BYTES, "{size} bytes");
     }
 
     /// Build -> sign -> serialize, then decode the wire with the Solana SDK and check it.

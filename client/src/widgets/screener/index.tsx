@@ -1,3 +1,4 @@
+import { useSampledTickers } from "@/store/useSampledTickers";
 import { useState } from "react";
 import { IconArrowDown, IconArrowUp } from "@tabler/icons-react";
 import { Input } from "@/components/ui/input";
@@ -30,7 +31,7 @@ function View({ id, config }: { id: string; config: Config }) {
   const link = useWidgetLink(id);
   const [query, setQuery] = useState("");
   const all = useMarket((s) => s.markets);
-  const tickers = useMarket((s) => s.tickers);
+  const tickers = useSampledTickers();
   const markets = all.filter((m) => m.kind === "perp" && (config.venue === "all" || m.venue === config.venue));
   useSubs(markets.map(tickerSub));
 

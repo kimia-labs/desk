@@ -101,9 +101,14 @@ isolatedOnly: boolean, };
 
 export type Ticker = { marketId: string, 
 /**
- * Perps: USD. Predictions: Yes price 0–1.
+ * Perps: USD, live top-of-book mid once the venue streams one (else mark).
+ * Predictions: Yes price 0–1.
  */
 last: number, 
+/**
+ * Perps mark price (funding, uPnL, liquidation). None for predictions.
+ */
+mark?: number, 
 /**
  * Fraction: 0.0076 = +0.76%.
  */
@@ -124,6 +129,14 @@ openInterestUsd?: number,
  * Hourly funding as a fraction, perps only. Positive = longs pay shorts.
  */
 fundingLong?: number, fundingShort?: number, 
+/**
+ * Oracle / index price, perps only.
+ */
+indexPrice?: number, 
+/**
+ * Unix ms of the next funding settlement. None when the venue has no published schedule.
+ */
+nextFundingAt?: number, 
 /**
  * Unix ms.
  */
@@ -150,6 +163,16 @@ export type Candle = {
  * Unix seconds, bar open.
  */
 time: number, open: number, high: number, low: number, close: number, volume: number, };
+
+export type FundingRate = { 
+/**
+ * Unix ms of settlement.
+ */
+time: number, 
+/**
+ * Hourly, as a fraction. Positive = longs pay shorts.
+ */
+rate: number, };
 
 export type Trade = { price: number, 
 /**
@@ -195,7 +218,7 @@ export type OrderSide = "buy" | "sell";
 
 export type TimeInForce = "gtc" | "ioc" | "post_only";
 
-export type OrderKind = { "type": "market", slippageBps?: number | null, } | { "type": "limit", price: string, tif: TimeInForce, };
+export type OrderKind = { "type": "market", slippageBps?: number | null, } | { "type": "limit", price: string, tif: TimeInForce, } | { "type": "stop", triggerPrice: string, limitPrice?: string | null, };
 
 export type Size = { "unit": "base", "value": string } | { "unit": "usd", "value": string };
 
@@ -240,6 +263,85 @@ txSignature: string | null,
  */
 message: string | null, };
 
+export type Schedule = { durationSecs: number, slices: number, 
+/**
+ * Each fire time moves by a random ±this % of the interval. 0 = off.
+ */
+jitterPct: number, 
+/**
+ * Random slice sizes (0.5–1.5× the even share).
+ */
+irregular: boolean, };
+
+export type TwapSlice = "market" | "touch";
+
+export type Fallback = "market" | "add_to_next";
+
+export type Shape = "linear" | "cubic" | "exponential";
+
+export type Curve = { shape: Shape, skew: number, };
+
+export type AlgoKind = { "type": "chase", 
+/**
+ * Stop when the quote moves this far against the start quote ("Chase To").
+ */
+maxDistanceBps?: number | null, timeoutSecs?: number | null, } | { "type": "twap", schedule: Schedule, slice: TwapSlice, } | { "type": "chase_twap", schedule: Schedule, chasePct: number, 
+/**
+ * What happens to a slice's unfilled part when its chase ends. The last slice always
+ * goes to market.
+ */
+fallback: Fallback, maxDistanceBps?: number | null, } | { "type": "swarm", lots: number, irregular: boolean, } | { "type": "scale_side", orders: number, 
+/**
+ * Gap from the quote to the nearest order.
+ */
+offsetBps: number, 
+/**
+ * From the nearest to the farthest order.
+ */
+rangeBps: number, priceCurve: Curve, sizeCurve: Curve, postOnly: boolean, };
+
+export type AlgoSpec = { venue: VenueId, 
+/**
+ * Canonical perp symbol ("SOL").
+ */
+symbol: string, side: OrderSide, 
+/**
+ * Total, base units. Rounded down to the lot on start.
+ */
+size: string, reduceOnly: boolean, kind: AlgoKind, };
+
+export type AlgoStatus = "running" | "paused" | "done" | "cancelled" | "failed";
+
+export type Resting = { venueOrderId: string, clientId: string, price: string, size: string, 
+/**
+ * Filled so far (already counted in `AlgoState::filled`).
+ */
+filled: string, 
+/**
+ * Seen in an account snapshot: from then on, gone from the book = filled.
+ */
+seen: boolean, };
+
+export type AlgoState = { id: string, spec: AlgoSpec, status: AlgoStatus, filled: string, avgPrice?: number | null, 
+/**
+ * Child orders sent; also the next child client-id sequence number.
+ */
+childOrders: number, slicesDone: number, resting?: Resting | null, 
+/**
+ * Scale Side orders still on the book, cancelled with the algo.
+ */
+ladder: Array<Resting>, 
+/**
+ * Chase start quote, kept so "Chase To" survives pause/resume.
+ */
+anchor?: string | null, message?: string | null, 
+/**
+ * Unix ms.
+ */
+startedAt: number, updatedAt: number, };
+
+export type OrderOutcome = { result?: OrderResult, error?: ErrorDto, };
+
 export type ErrorKind = "network" | "timeout" | "http" | "rate_limited" | "rejected" | "geo_blocked" | "not_onboarded" | "auth" | "signer" | "decode" | "unknown" | "other";
 
 export type ErrorDto = { kind: ErrorKind, message: string, 
@@ -254,9 +356,28 @@ export type WalletStatus = { kind: WalletKind, pubkey?: string,
 /**
  * Pacifica agent key bound to the main wallet (trades sign with it).
  */
-pacificaAgent?: string, };
+pacificaAgent?: string, 
+/**
+ * Kind `none` only: a wallet still stored in the Keychain after Disconnect.
+ * `wallet_create` ("Connect") reconnects it instead of making a new one.
+ */
+saved?: string, 
+/**
+ * With `saved`: `key` (Export works while disconnected) or `watch_only` (nothing to export).
+ */
+savedKind?: WalletKind, };
 
-export type SecurityMode = { "mode": "every_trade" } | { "mode": "window", minutes: number, };
+export type VenueEquity = { venue: VenueId, equityUsd: number, };
+
+export type EquityPoint = { 
+/**
+ * Unix ms.
+ */
+time: number, totalEquityUsd: number, uPnl: number, venues: Array<VenueEquity>, };
+
+export type SecurityMode = { "mode": "every_trade" } | { "mode": "session", minutes: number | null, };
+
+export type SessionStatus = { unlocked: boolean, lockAt?: number, };
 
 export type Merged = "merged";
 
@@ -264,7 +385,7 @@ export type BookVenue = VenueId | Merged;
 
 export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, } | { "type": "trades", venue: VenueId, symbol: string, };
 
-export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk };
+export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk } | { "type": "algo", "data": AlgoState };
 
 export type BookUpdate = { marketId: string, book: Book, };
 

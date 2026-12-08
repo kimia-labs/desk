@@ -14,7 +14,7 @@ import { VENUE_LABEL, type Venue } from "@/model";
 import { useBoards } from "@/store/boards";
 import { useMarket } from "@/store/market";
 import { useSettings } from "@/store/settings";
-import { useUi } from "@/store/ui";
+import { openSettings, useUi } from "@/store/ui";
 import { CATALOG, REGISTRY } from "@/widgets/registry";
 import { addWidgetToBoard } from "@/overlays/WidgetPalette";
 import { runTradingHotkey } from "@/shell/tradingHotkeys";
@@ -80,15 +80,12 @@ export function CommandPalette() {
         </CommandGroup>
         <CommandSeparator />
         <CommandGroup heading="App">
-          <CommandItem value="open settings" onSelect={run(() => useUi.getState().set({ settingsOpen: true }))}>
+          <CommandItem value="open settings" onSelect={run(() => openSettings())}>
             Open settings
+            <span className="ml-auto font-mono text-[11px] text-muted-foreground">⌘,</span>
           </CommandItem>
-          <CommandItem
-            value="toggle edit mode"
-            onSelect={run(() => useBoards.getState().setEditMode(!useBoards.getState().editMode))}
-          >
-            Toggle edit mode
-            <span className="ml-auto font-mono text-[11px] text-muted-foreground">⌘E</span>
+          <CommandItem value="open portfolio" onSelect={run(() => useUi.getState().set({ view: "portfolio" }))}>
+            Open portfolio
           </CommandItem>
         </CommandGroup>
       </CommandList>

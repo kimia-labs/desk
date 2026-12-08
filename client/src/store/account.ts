@@ -7,15 +7,17 @@ import { STALE_AFTER_MS, VENUES, useMarket, type Feed } from "@/store/market";
 
 type AccountStore = {
   wallet: WalletStatus;
+  /** false until the source has answered once: "none" before that means unknown, not absent */
+  walletLoaded: boolean;
   /** null until the first desk event (or with no wallet) */
   desk: Desk | null;
 };
 
-export const useAccount = create<AccountStore>()(() => ({ wallet: { kind: "none" }, desk: null }));
+export const useAccount = create<AccountStore>()(() => ({ wallet: { kind: "none" }, walletLoaded: false, desk: null }));
 
 /** Wallet changes drop the old desk; the stream sends the new one. */
 export function setWallet(wallet: WalletStatus) {
-  useAccount.setState({ wallet, ...(wallet.kind === "none" ? { desk: null } : {}) });
+  useAccount.setState({ wallet, walletLoaded: true, ...(wallet.kind === "none" ? { desk: null } : {}) });
 }
 
 export const hasWallet = (w: WalletStatus) => w.kind !== "none";

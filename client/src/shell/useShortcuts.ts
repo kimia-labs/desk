@@ -1,8 +1,7 @@
 import { useEffect } from "react";
 import { createDefaultBoard } from "@/board/defaultBoard";
 import { useBoards } from "@/store/boards";
-import { useSettings } from "@/store/settings";
-import { useUi } from "@/store/ui";
+import { openSettings, useUi } from "@/store/ui";
 import { requestPanic } from "@/shell/PanicMenu";
 import { handleTradingHotkey } from "@/shell/tradingHotkeys";
 
@@ -11,10 +10,6 @@ export function useShortcuts(onCloseBoard: (id: string) => void) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const boards = useBoards.getState();
-      if (e.key === "Escape" && boards.editMode && !document.querySelector("[role=dialog]")) {
-        boards.setEditMode(false);
-        return;
-      }
       if (!e.metaKey) return handleTradingHotkey(e);
 
       const digit = Number(e.key);
@@ -28,12 +23,8 @@ export function useShortcuts(onCloseBoard: (id: string) => void) {
         if (board) boards.setActiveBoard(board.id);
       } else if (e.key === "k") {
         useUi.getState().set({ commandOpen: !useUi.getState().commandOpen });
-      } else if (e.key === "e") {
-        boards.setEditMode(!boards.editMode);
-      } else if (e.key === "\\") {
-        useSettings.getState().set({ sidebarOpen: !useSettings.getState().sidebarOpen });
       } else if (e.key === ",") {
-        useUi.getState().set({ settingsOpen: true });
+        openSettings();
       } else if (e.key === "t") {
         boards.addBoard(createDefaultBoard(`Board ${boards.boards.length + 1}`));
       } else if (e.key === "w" && boards.activeBoardId) {

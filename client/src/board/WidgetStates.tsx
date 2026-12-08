@@ -63,38 +63,33 @@ export function NeedsWallet({ action = "see your account" }: { action?: string }
 }
 
 /**
- * Shows loading / error until every venue feed the widget needs is live.
- * `partial`: multi-venue widgets render as soon as one venue is live, flagging broken venues per row.
+ * Shows loading until the venue feeds the widget needs are live (`partial`: until one is, for
+ * multi-venue widgets). A broken feed never unmounts the widget (a chart would lose its state):
+ * it keeps the last data under a Retry notice.
  */
 export function FeedGate({ venues, partial, children }: { venues: Venue[]; partial?: boolean; children: ReactNode }) {
   const feeds = useMarket((s) => s.feeds);
-  if (partial) {
-    if (!venues.some((v) => feeds[v].status === "live") && venues.some((v) => feeds[v].status === "loading")) return <WidgetLoading />;
-    const down = venues.filter((v) => feeds[v].status === "error");
-    // disconnect notices float over the bottom edge so live rows never shift
-    return (
-      <div className="relative h-full">
-        {children}
-        <div className="absolute inset-x-0 bottom-0 flex flex-col">
-          {down.map((v) => (
-            <div key={v} role="alert" className="flex h-[var(--row-h)] items-center gap-2 border-t border-line bg-panel/95 px-3 text-[12px] text-muted-foreground">
-              <span className={cn("h-2 w-2 rounded-full", STATUS_DOT.disconnected)} aria-hidden />
-              <span className="min-w-0 flex-1">{VENUE_LABEL[v]} feed disconnected.</span>
-              <Button size="xs" variant="secondary" onClick={() => retryVenue(v)}>
-                Retry
-              </Button>
-            </div>
-          ))}
-        </div>
+  const down = venues.filter((v) => feeds[v].status === "error");
+  const anyLoading = venues.some((v) => feeds[v].status === "loading");
+  const loading = partial ? anyLoading && !venues.some((v) => feeds[v].status === "live") : anyLoading && !down.length;
+  if (loading) return <WidgetLoading />;
+  // same wrapper either way, so a feed going down or up never remounts the children
+  return (
+    <div className="relative h-full">
+      {children}
+      <div className="absolute inset-x-0 bottom-0 flex flex-col">
+        {down.map((v) => (
+          <div key={v} role="alert" className="flex h-[var(--row-h)] items-center gap-2 border-t border-line bg-panel/95 px-3 text-[12px] text-muted-foreground">
+            <span className={cn("h-2 w-2 rounded-full", STATUS_DOT.disconnected)} aria-hidden />
+            <span className="min-w-0 flex-1">{VENUE_LABEL[v]} feed disconnected.</span>
+            <Button size="xs" variant="secondary" onClick={() => retryVenue(v)}>
+              Retry
+            </Button>
+          </div>
+        ))}
       </div>
-    );
-  }
-  const broken = venues.find((v) => feeds[v].status === "error");
-  if (broken) {
-    return <WidgetError message={`${VENUE_LABEL[broken]} feed disconnected.`} onRetry={() => retryVenue(broken)} />;
-  }
-  if (venues.some((v) => feeds[v].status === "loading")) return <WidgetLoading />;
-  return children;
+    </div>
+  );
 }
 
 /** Account widgets: Connect wallet CTA until a key or watch-only pubkey exists. */

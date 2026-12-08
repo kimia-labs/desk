@@ -11,8 +11,9 @@ use desk_signer::{Keystore, Secret, SystemClock, Vault};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
-use crate::app::{App, Setup};
+use crate::app::{App, Setup, batched_sink};
 use crate::dto::*;
+use desk_wire::{BATCH_EVERY, ErrorKind, Merged};
 
 #[derive(Default)]
 struct FakeVault(Mutex<HashMap<String, Vec<u8>>>);
@@ -96,7 +97,20 @@ impl Venue for FakeVenue {
         self.id
     }
     async fn markets(&self) -> Result<Vec<Market>> {
-        Ok(vec![])
+        Ok(vec![Market {
+            id: format!("{}:SOL", self.id.as_str()),
+            venue: self.id,
+            kind: MarketKind::Perp,
+            symbol: "SOL".into(),
+            name: "SOL-PERP".into(),
+            decimals: 2,
+            tick: 0.01,
+            lot: Some(0.01),
+            min_size: Some(0.01),
+            max_leverage: None,
+            event_id: None,
+            isolated_only: false,
+        }])
     }
     async fn tickers(&self) -> Result<Vec<Ticker>> {
         Ok(vec![])
@@ -418,13 +432,21 @@ fn ipc_json_shapes() {
         }
     );
     assert_eq!(
-        serde_json::to_value(SecurityMode::Window { minutes: 15 }).unwrap(),
-        json!({"mode": "window", "minutes": 15})
+        serde_json::to_value(SecurityMode::Session { minutes: Some(15) }).unwrap(),
+        json!({"mode": "session", "minutes": 15})
+    );
+    assert_eq!(
+        serde_json::from_value::<desk_signer::TouchIdMode>(json!({"mode": "window", "minutes": 5}))
+            .unwrap(),
+        desk_signer::TouchIdMode::Session { minutes: Some(5) },
+        "old saved pref (security.json) still loads"
     );
     let w = WalletStatus {
         kind: WalletKind::WatchOnly,
         pubkey: Some("x".into()),
         pacifica_agent: None,
+        saved: None,
+        saved_kind: None,
     };
     assert_eq!(
         serde_json::to_value(w).unwrap(),
@@ -741,7 +763,9 @@ async fn orders_sign_with_main_or_pacifica_agent() {
         WalletStatus {
             kind: WalletKind::None,
             pubkey: None,
-            pacifica_agent: None
+            pacifica_agent: None,
+            saved: None,
+            saved_kind: None,
         }
     );
     assert_eq!(*r.setup.main.lock().unwrap(), None);
@@ -804,6 +828,73 @@ async fn tpsl_and_cancel_all_sign_with_trade_key() {
 }
 
 #[tokio::test]
+async fn stored_wallet_is_found_and_never_replaced() {
+    let ks = keys();
+    let r = rig_with(0, ks.clone(), temp_dir());
+    // Stored after startup (as if the startup Keychain read failed): status must find it.
+    let stored = ks.create(desk_signer::MAIN).unwrap().to_string();
+    let found = r.app.wallet_status_fresh().await.unwrap();
+    assert_eq!(found.pubkey.as_deref(), Some(stored.as_str()));
+    // "Create" with a wallet present reconnects it instead of making a new one.
+    let again = r.app.wallet_create().await.unwrap();
+    assert_eq!(again.pubkey.as_deref(), Some(stored.as_str()));
+    // The cached pubkey must not outlive its key: remove + create shows the new one.
+    r.app.wallet_delete().await.unwrap();
+    let fresh = r.app.wallet_create().await.unwrap();
+    assert_ne!(fresh.pubkey.as_deref(), Some(stored.as_str()));
+    assert_eq!(
+        ks.pubkey(desk_signer::MAIN).unwrap().map(|p| p.to_string()),
+        fresh.pubkey
+    );
+}
+
+#[tokio::test]
+async fn disconnect_keeps_the_key_and_connect_brings_it_back() {
+    let ks = keys();
+    let dir = temp_dir();
+    let r = rig_with(0, ks.clone(), dir.clone());
+    let made = r.app.wallet_create().await.unwrap();
+    let off = r.app.wallet_disconnect().await.unwrap();
+    assert_eq!(off.kind, WalletKind::None);
+    assert_eq!(off.saved, made.pubkey, "UI can offer to reconnect it");
+    assert_eq!(off.saved_kind, Some(WalletKind::Key));
+    assert!(ks.can_sign(desk_signer::MAIN).unwrap(), "key still stored");
+    assert!(
+        r.app.wallet_export().await.is_ok(),
+        "Export first works while disconnected"
+    );
+    // Survives a restart.
+    let restarted = rig_with(0, ks.clone(), dir);
+    let st = restarted.app.wallet_status_fresh().await.unwrap();
+    assert_eq!(
+        (st.kind, st.saved.clone()),
+        (WalletKind::None, made.pubkey.clone())
+    );
+    // Connect = the same wallet, never a new one.
+    let back = restarted.app.wallet_create().await.unwrap();
+    assert_eq!((back.kind, back.pubkey), (WalletKind::Key, made.pubkey));
+    assert!(back.saved.is_none() && back.saved_kind.is_none());
+}
+
+#[tokio::test]
+async fn disconnected_watch_only_is_saved_as_watch_only() {
+    let r = rig_with(0, keys(), temp_dir());
+    let pk = Pubkey([7; 32]).to_string();
+    r.app.wallet_watch(pk.clone()).await.unwrap();
+    let off = r.app.wallet_disconnect().await.unwrap();
+    assert_eq!(
+        (off.saved, off.saved_kind),
+        (Some(pk), Some(WalletKind::WatchOnly))
+    );
+    let back = r.app.wallet_create().await.unwrap();
+    assert_eq!(
+        back.kind,
+        WalletKind::WatchOnly,
+        "reconnects, never a new key"
+    );
+}
+
+#[tokio::test]
 async fn wallet_import_export_and_security_persist() {
     let ks = keys();
     let dir = temp_dir();
@@ -820,22 +911,35 @@ async fn wallet_import_export_and_security_persist() {
         made.pubkey
     );
 
-    assert_eq!(r.app.security_get(), SecurityMode::EveryTrade);
+    assert_eq!(
+        r.app.security_get(),
+        SecurityMode::Session { minutes: Some(30) },
+        "default: session, 30 min idle"
+    );
     assert!(
         r.app
-            .security_set(SecurityMode::Window { minutes: 0 })
+            .security_set(SecurityMode::Session { minutes: Some(0) })
             .is_err()
     );
     r.app
-        .security_set(SecurityMode::Window { minutes: 15 })
+        .security_set(SecurityMode::Session { minutes: Some(15) })
         .unwrap();
+    // Session: one unlock, then status reports it until lock.
+    r.app.session_unlock().await.unwrap();
+    assert!(r.app.session_status().unlocked);
+    r.app.session_activity();
+    r.app.lock();
+    assert!(!r.app.session_status().unlocked);
     // Restart: mode and wallet come back.
     let r2 = rig_with(
         0,
         Keystore::new(Box::new(FakeVault::default()), Box::new(SystemClock)),
         r.dir.clone(),
     );
-    assert_eq!(r2.app.security_get(), SecurityMode::Window { minutes: 15 });
+    assert_eq!(
+        r2.app.security_get(),
+        SecurityMode::Session { minutes: Some(15) }
+    );
     let r3 = rig_with(0, ks, dir);
     assert_eq!(r3.app.wallet_status().kind, WalletKind::Key);
 }
@@ -863,4 +967,179 @@ async fn venue_run_restarts_with_backoff() {
         .filter(|e| matches!(e, StreamEvent::Status(s) if s.venue == VenueId::Pacifica && s.status == VenueStatus::Disconnected))
         .count();
     assert_eq!(disconnects, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn venue_restart_skips_backoff_and_reconnects_live_runs() {
+    let r = rig_with(2, keys(), temp_dir());
+    r.app.start();
+    let runs = || r.venues[0].runs.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1500)).await; // failed at 0 and 1; next retry at 3
+    assert_eq!(runs(), 2);
+    r.app.venue_restart(VenueId::Pacifica).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(runs(), 3, "restart cuts the backoff wait short");
+    r.app.venue_restart(VenueId::Pacifica).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(runs(), 4, "a healthy run is dropped and reconnected");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(runs(), 4);
+}
+
+fn book_ev(market_id: &str, updated_at: i64) -> StreamEvent {
+    StreamEvent::from(Event::Book {
+        market_id: market_id.into(),
+        book: Book {
+            bids: vec![],
+            asks: vec![],
+            updated_at,
+        },
+    })
+}
+
+// Batch coalescing itself is tested in desk-wire.
+fn parse_chunks(chunks: &[String]) -> Vec<serde_json::Value> {
+    chunks
+        .iter()
+        .flat_map(|c| serde_json::from_str::<Vec<serde_json::Value>>(c).unwrap())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn batched_sink_sends_once_per_tick_and_stops_when_replaced() {
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let out = sent.clone();
+    let (sink, pump) = batched_sink(move |json| out.lock().unwrap().push(json));
+    let pump = tokio::spawn(pump);
+    for i in 0..100 {
+        sink(book_ev("phoenix:SOL", i));
+    }
+    tokio::time::sleep(BATCH_EVERY * 2).await;
+    let msgs = parse_chunks(&sent.lock().unwrap());
+    assert_eq!(msgs.len(), 1, "100 updates of one book → one event");
+    assert_eq!(msgs[0]["data"]["book"]["updatedAt"], 99);
+    drop(sink);
+    tokio::time::sleep(BATCH_EVERY * 2).await;
+    assert!(pump.is_finished());
+}
+
+// ---------- batches and algos ----------
+
+#[tokio::test]
+async fn place_orders_returns_one_outcome_per_request() {
+    let r = rig();
+    let st = r.app.wallet_create().await.unwrap();
+    let main = Pubkey::from_base58(st.pubkey.as_deref().unwrap()).unwrap();
+    let mut second = req();
+    second.client_id = "c2".into();
+    let res = r
+        .app
+        .place_orders(VenueId::Phoenix, &[req(), second])
+        .await
+        .unwrap();
+    let ids: Vec<String> = res.into_iter().map(|o| o.unwrap().client_id).collect();
+    assert_eq!(ids, vec!["c1", "c2"]);
+    assert_eq!(*r.venues[1].signed_by.lock().unwrap(), vec![main; 2]);
+
+    let ok = serde_json::to_value(OrderOutcome::from(Ok(OrderResult {
+        client_id: "c1".into(),
+        venue_order_id: None,
+        status: OrderStatus::Open,
+        filled_size: 0.0,
+        avg_price: None,
+        tx_signature: None,
+        message: None,
+    })))
+    .unwrap();
+    assert_eq!(ok["result"]["clientId"], "c1");
+    assert!(ok.get("error").is_none());
+    let err = serde_json::to_value(OrderOutcome::from(Err(Error::Unknown("t".into())))).unwrap();
+    assert_eq!(
+        err,
+        json!({"error": {"kind": "unknown", "message": "outcome unknown: t"}})
+    );
+}
+
+fn twap_spec(size: &str) -> desk_engine::algo::AlgoSpec {
+    use desk_engine::algo::*;
+    AlgoSpec {
+        venue: VenueId::Pacifica,
+        symbol: "SOL".into(),
+        side: OrderSide::Buy,
+        size: size.parse().unwrap(),
+        reduce_only: false,
+        kind: AlgoKind::Twap {
+            schedule: Schedule {
+                duration_secs: 600,
+                slices: 2,
+                jitter_pct: 0,
+                irregular: false,
+            },
+            slice: TwapSlice::Market,
+        },
+    }
+}
+
+#[tokio::test]
+async fn algos_need_a_signing_wallet() {
+    let r = rig();
+    r.app
+        .wallet_watch("11111111111111111111111111111111".into())
+        .await
+        .unwrap();
+    let e = r.app.algo_start(twap_spec("4")).await.unwrap_err();
+    assert!(e.to_string().contains("watch-only"), "{e}");
+    assert!(r.app.algo_list().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn algo_streams_follows_its_book_persists_and_restores_paused() {
+    use desk_engine::algo::AlgoStatus;
+    let dir = temp_dir();
+    let r = rig_with(0, keys(), dir.clone());
+    r.app.wallet_create().await.unwrap();
+    r.app.start();
+    let s = r.app.algo_start(twap_spec("4")).await.unwrap();
+    // The fake fills 1 per order: one slice in, then it waits 300s for the next.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let book = Subscription::Book {
+        symbol: "SOL".into(),
+    };
+    assert!(
+        r.venues[0].subs.lock().unwrap().contains(&book),
+        "running algo keeps its book subscribed"
+    );
+    let streamed: Vec<_> = r
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Algo(a) if a.id == s.id => Some(a.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(streamed.last().is_some_and(|a| a.slices_done == 1));
+    let v = serde_json::to_value(StreamEvent::Algo(streamed[0].clone())).unwrap();
+    assert_eq!(v["type"], "algo");
+    assert_eq!(v["data"]["spec"]["kind"]["type"], "twap");
+
+    // Relaunch on the same data dir: back as paused, never trading on its own.
+    let again = rig_with(0, keys(), dir);
+    let restored = again.app.algo_list();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].id, s.id);
+    assert_eq!(restored[0].status, AlgoStatus::Paused);
+    assert_eq!(restored[0].filled, Decimal::ONE);
+
+    r.app.algo_cancel(&s.id).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(r.app.algo_list()[0].status, AlgoStatus::Cancelled);
+    assert!(
+        !r.venues[0].subs.lock().unwrap().contains(&book),
+        "book dropped once no algo needs it"
+    );
+    let saved: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(r.dir.join("algos.json")).unwrap()).unwrap();
+    assert!(saved.is_empty(), "finished algos are not persisted");
 }

@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use desk_model::{
-    Book, Candle, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType, OrderSide,
-    OrderStatus, Position, Result, Side, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
+    OrderSide, OrderStatus, Position, Result, Side, VenueAccount, VenueId, VenueStatus,
 };
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -20,6 +20,16 @@ use crate::tx::{Leg, conditional_order_id, leg_direction};
 use crate::units::Units;
 
 const MAX_429_RETRIES: u32 = 2;
+
+tokio::task_local! {
+    static BACKGROUND: ();
+}
+
+/// Run `f` as background work: its requests only take idle send slots, so user requests
+/// (chart candles, book, orders) never queue behind hi/lo, account or meta refreshes.
+pub(crate) async fn background<F: std::future::Future>(f: F) -> F::Output {
+    BACKGROUND.scope((), f).await
+}
 
 pub struct Http {
     client: reqwest::Client,
@@ -42,8 +52,12 @@ impl Http {
         }
     }
 
-    /// Reserve the next send slot and wait for it.
+    /// Wait for a send slot. User requests reserve the next one; background ones never
+    /// reserve ahead, they take a slot only when it is free now.
     async fn throttle(&self) {
+        if BACKGROUND.try_with(|_| ()).is_ok() {
+            return self.throttle_idle().await;
+        }
         let slot = {
             let mut next = self.next.lock().await;
             let slot = (*next).max(Instant::now());
@@ -51,6 +65,21 @@ impl Http {
             slot
         };
         tokio::time::sleep_until(slot).await;
+    }
+
+    async fn throttle_idle(&self) {
+        loop {
+            let free_at = {
+                let mut next = self.next.lock().await;
+                let now = Instant::now();
+                if *next <= now {
+                    *next = now + self.interval;
+                    return;
+                }
+                *next
+            };
+            tokio::time::sleep_until(free_at).await;
+        }
     }
 
     /// Push every later request back after a 429.
@@ -219,15 +248,47 @@ pub struct ApiBook {
     pub asks: Vec<(f64, f64)>,
 }
 
-/// Snap float-noisy prices to the tick grid; sizes are base units.
+/// Nearest grid point as the f64 closest to its exact decimal (`steps as f64 * step` would
+/// bring the noise back: 5955.0 * 0.01 = 59.550000000000004). Off-grid input passes through.
+pub(crate) fn snap(x: f64, step: Decimal) -> f64 {
+    let steps = step
+        .to_f64()
+        .filter(|s| *s > 0.0)
+        .map(|s| (x / s).round())
+        .and_then(Decimal::from_f64);
+    steps
+        .and_then(|n| n.checked_mul(step))
+        .and_then(|d| d.to_f64())
+        .unwrap_or(x)
+}
+
+pub(crate) fn snap_price(p: f64, u: &Units) -> f64 {
+    snap(p, u.tick_usd())
+}
+
+pub(crate) fn snap_size(s: f64, u: &Units) -> f64 {
+    snap(s, u.lot())
+}
+
+pub(crate) fn snap_candle(c: Candle, u: &Units) -> Candle {
+    Candle {
+        open: snap_price(c.open, u),
+        high: snap_price(c.high, u),
+        low: snap_price(c.low, u),
+        close: snap_price(c.close, u),
+        volume: snap_size(c.volume, u),
+        ..c
+    }
+}
+
+/// Prices snapped to the tick grid, sizes (base units) to the lot grid.
 pub fn book_to_model(bids: &[(f64, f64)], asks: &[(f64, f64)], u: &Units, now_ms: i64) -> Book {
-    let tick = u.tick_usd().to_f64().unwrap_or(0.0);
     let lv = |side: &[(f64, f64)]| {
         side.iter()
             .filter(|(_, s)| *s > 0.0)
             .map(|&(p, s)| Level {
-                price: u.f64_to_ticks(p).map_or(p, |t| t as f64 * tick),
-                size: s,
+                price: snap_price(p, u),
+                size: snap_size(s, u),
                 venue: VenueId::Phoenix,
             })
             .collect()
@@ -710,6 +771,24 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn user_requests_overtake_background() {
+        let http = std::sync::Arc::new(Http::new("http://unused", 10.0));
+        http.throttle().await; // slot taken: the next one is 100 ms out
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (h, t) = (http.clone(), tx.clone());
+        let bg = tokio::spawn(background(async move {
+            h.throttle().await;
+            t.send("background").unwrap();
+        }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        http.throttle().await;
+        tx.send("user").unwrap();
+        bg.await.unwrap();
+        assert_eq!(rx.recv().await, Some("user"));
+        assert_eq!(rx.recv().await, Some("background"));
+    }
+
     fn units() -> HashMap<String, Units> {
         HashMap::from([
             (
@@ -784,8 +863,31 @@ mod tests {
         .unwrap();
         let m = book_to_model(&b.bids, &b.asks, &u, 5);
         assert_eq!(m.bids.len(), 2);
-        assert_eq!(m.bids[1].price, 6105.0 * 0.01);
+        assert_eq!(m.bids[1].price, 61.05);
         assert_eq!(m.asks[0].size, 144.13);
+    }
+
+    #[test]
+    fn snaps_float_noise_to_grid() {
+        let u = Units {
+            tick_size: 100,
+            base_lots_decimals: 2,
+        };
+        assert_eq!(snap_price(5955.0 * 0.01, &u), 59.55);
+        assert_eq!(snap_size(0.1 + 0.2, &u), 0.3);
+        assert_eq!(snap(1.5, Decimal::ZERO), 1.5);
+        let c = snap_candle(
+            Candle {
+                time: 7,
+                open: 61.53999999999999,
+                high: 62.0,
+                low: 61.0,
+                close: 6155.0 * 0.01,
+                volume: 0.1 + 0.2,
+            },
+            &u,
+        );
+        assert_eq!((c.time, c.open, c.close, c.volume), (7, 61.54, 61.55, 0.3));
     }
 
     #[test]

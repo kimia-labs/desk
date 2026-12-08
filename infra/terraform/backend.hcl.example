@@ -1,0 +1,7 @@
+# Copy to backend.hcl (one per environment), then:
+#   terraform init -backend-config=backend.hcl          (-reconfigure when switching env)
+bucket         = "REPLACE-state-bucket-from-bootstrap"
+key            = "desk-server/staging/terraform.tfstate"
+region         = "REPLACE-region"
+dynamodb_table = "desk-server-terraform-lock"
+encrypt        = true

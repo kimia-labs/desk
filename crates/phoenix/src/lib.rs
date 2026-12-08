@@ -242,10 +242,17 @@ impl Phoenix {
     /// Read-only pre-trade check: build the order for `authority` and simulate it unsigned.
     /// Returns compute units, or the mapped program error. Never signs or sends.
     pub async fn simulate_order(&self, req: &OrderRequest, authority: &Pubkey) -> Result<u64> {
-        let plan = self.build_order(req, authority).await?;
-        self.simulate(&plan.ixs(), authority)
+        self.simulate_orders(std::slice::from_ref(req), authority)
             .await
-            .map(|(cu, _)| cu)
+    }
+
+    /// `simulate_order` for orders packed into one tx, as `place_orders` sends them.
+    pub async fn simulate_orders(&self, reqs: &[OrderRequest], authority: &Pubkey) -> Result<u64> {
+        let mut ixs = Vec::new();
+        for req in reqs {
+            ixs.extend(self.build_order(req, authority).await?.ixs());
+        }
+        self.simulate(&ixs, authority).await.map(|(cu, _)| cu)
     }
 
     async fn conditional_orders(&self, authority: &SPubkey) -> Result<Option<Vec<u8>>> {
@@ -364,6 +371,7 @@ impl Phoenix {
                 )
             }
             OrderKind::Limit { tif, .. } => (None, tif == desk_model::TimeInForce::Ioc),
+            OrderKind::Stop { .. } => (None, false),
         };
         let last_valid_slot = match taking {
             true => Some(self.rpc.slot().await? + self.cfg.order_slot_window),
@@ -377,6 +385,92 @@ impl Phoenix {
             ref_ticks,
             last_valid_slot,
         )
+    }
+
+    /// Claims the id atomically (a concurrent duplicate is rejected before anything is built),
+    /// then builds. A failed build frees the id for a retry.
+    async fn claim_and_build(
+        &self,
+        req: &OrderRequest,
+        authority: &Pubkey,
+    ) -> Result<tx::OrderPlan> {
+        self.journal.claim(&req.client_id, &req.symbol).await?;
+        let plan = self.build_order(req, authority).await;
+        if plan.is_err() {
+            self.journal.release_unsigned(&req.client_id).await;
+        }
+        plan
+    }
+
+    /// Every built order in one tx. The journal maps each client id to the tx before it's sent.
+    async fn send_packed(
+        &self,
+        built: &[(&OrderRequest, &tx::OrderPlan)],
+        signer: &dyn Signer,
+    ) -> Result<String> {
+        let mut ixs: Vec<Instruction> = built.iter().flat_map(|(_, p)| p.ixs()).collect();
+        if built
+            .iter()
+            .any(|(r, _)| r.take_profit.is_some() || r.stop_loss.is_some())
+        {
+            ixs = self
+                .ensure_conditional_account(ixs, tx::spk(&signer.pubkey()))
+                .await?;
+        }
+        let (sig, _) = self
+            .submit(
+                &ixs,
+                signer,
+                SignPurpose::Trade,
+                async |sig: &str, last_valid: u64| {
+                    for (r, p) in built {
+                        self.journal
+                            .record(&r.client_id, sig, last_valid, p.lots)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(sig)
+    }
+
+    /// One result per request, in order. A build failure is that order's alone; a tx failure
+    /// (they land or fail together) is every built order's.
+    async fn place_packed(
+        &self,
+        reqs: &[OrderRequest],
+        signer: &dyn Signer,
+    ) -> Vec<Result<OrderResult>> {
+        let authority = signer.pubkey();
+        let mut plans = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            plans.push(self.claim_and_build(req, &authority).await);
+        }
+        let built: Vec<(&OrderRequest, &tx::OrderPlan)> = reqs
+            .iter()
+            .zip(&plans)
+            .filter_map(|(r, p)| Some((r, p.as_ref().ok()?)))
+            .collect();
+        let sent = match built.is_empty() {
+            true => Err(Error::Other("no order could be built".into())),
+            false => self.send_packed(&built, signer).await,
+        };
+        let mut out = Vec::with_capacity(reqs.len());
+        for (req, plan) in reqs.iter().zip(&plans) {
+            out.push(match (plan, &sent) {
+                (Err(e), _) => Err(e.clone()),
+                (Ok(_), Err(e)) => {
+                    self.journal.release_unsigned(&req.client_id).await;
+                    Err(e.clone())
+                }
+                (Ok(p), Ok(sig)) => {
+                    self.result_from_chain(sig, &req.symbol, Some(p.lots), &req.client_id)
+                        .await
+                }
+            });
+        }
+        out
     }
 
     /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned.
@@ -652,6 +746,30 @@ fn rejected(client_id: &str, sig: &str, msg: &str) -> OrderResult {
     }
 }
 
+/// Places `reqs` in packs of `MAX_ORDERS_PER_TX`. Once the user declines Touch ID no later pack
+/// is offered: they all fail with that error, so approving a later prompt can't leave a partial
+/// batch.
+async fn in_packs<'a, F, Fut>(reqs: &'a [OrderRequest], mut place: F) -> Vec<Result<OrderResult>>
+where
+    F: FnMut(&'a [OrderRequest]) -> Fut,
+    Fut: std::future::Future<Output = Vec<Result<OrderResult>>>,
+{
+    let mut out = Vec::with_capacity(reqs.len());
+    for chunk in reqs.chunks(tx::MAX_ORDERS_PER_TX) {
+        let results = place(chunk).await;
+        let declined = results.iter().find_map(|r| match r {
+            Err(e @ Error::Signer(_)) => Some(e.clone()),
+            _ => None,
+        });
+        out.extend(results);
+        if let Some(e) = declined {
+            out.extend((out.len()..reqs.len()).map(|_| Err(e.clone())));
+            break;
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl Venue for Phoenix {
     fn id(&self) -> VenueId {
@@ -704,9 +822,14 @@ impl Venue for Phoenix {
                 to * 1000
             ))
             .await?;
+        let units = self.cached_units(symbol);
         let mut v: Vec<Candle> = c
             .iter()
             .map(|c| c.to_model(1000))
+            .map(|c| match &units {
+                Some(u) => rest::snap_candle(c, u),
+                None => c,
+            })
             .filter(|c| c.time >= from && c.time <= to)
             .collect();
         v.sort_by_key(|c| c.time);
@@ -726,38 +849,18 @@ impl Venue for Phoenix {
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
-        // Claim the id atomically; a concurrent duplicate is rejected before anything is built.
-        self.journal.claim(&req.client_id, &req.symbol).await?;
-        let r = async {
-            let plan = self.build_order(req, &signer.pubkey()).await?;
-            let lots = plan.lots;
-            let ixs = match req.take_profit.is_some() || req.stop_loss.is_some() {
-                true => {
-                    self.ensure_conditional_account(plan.ixs(), tx::spk(&signer.pubkey()))
-                        .await?
-                }
-                false => plan.ixs(),
-            };
-            let (sig, _) = self
-                .submit(
-                    &ixs,
-                    signer,
-                    SignPurpose::Trade,
-                    async |sig: &str, last_valid: u64| {
-                        self.journal
-                            .record(&req.client_id, sig, last_valid, lots)
-                            .await
-                    },
-                )
-                .await?;
-            self.result_from_chain(&sig, &req.symbol, Some(lots), &req.client_id)
-                .await
-        }
-        .await;
-        if r.is_err() {
-            self.journal.release_unsigned(&req.client_id).await;
-        }
-        r
+        self.place_packed(std::slice::from_ref(req), signer)
+            .await
+            .remove(0)
+    }
+
+    /// Up to `MAX_ORDERS_PER_TX` orders per tx: one Touch ID and one landing per chunk.
+    async fn place_orders(
+        &self,
+        reqs: &[OrderRequest],
+        signer: &dyn Signer,
+    ) -> Vec<Result<OrderResult>> {
+        in_packs(reqs, |chunk| self.place_packed(chunk, signer)).await
     }
 
     async fn cancel_order(
@@ -922,6 +1025,7 @@ mod tests {
             symbol: "SOL".into(),
             timestamp: 1,
             mark_price: 75.0,
+            oracle_price: 0.0,
             prev_day_mark_price: 70.0,
             day_volume_usd: 0.0,
             open_interest: 0.0,
@@ -1070,5 +1174,51 @@ mod tests {
         // A place that fails before signing frees its id for a retry.
         assert!(p.place_order(&req("fresh"), &s).await.is_err());
         assert!(p.journal.get("fresh").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn declined_touch_id_stops_the_remaining_packs() {
+        let reqs: Vec<OrderRequest> = (0..6).map(|i| req(&format!("r{i}"))).collect();
+        let mut packs = 0;
+        let out = in_packs(&reqs, |chunk| {
+            packs += 1;
+            let n = packs;
+            async move {
+                chunk
+                    .iter()
+                    .map(|_| match n {
+                        2 => Err(Error::Signer("cancelled".into())),
+                        _ => Err(Error::Other("sent".into())),
+                    })
+                    .collect()
+            }
+        })
+        .await;
+        assert_eq!(packs, 2, "pack 3 never prompts");
+        assert_eq!(out.len(), 6);
+        let declined = out
+            .iter()
+            .filter(|r| matches!(r, Err(Error::Signer(_))))
+            .count();
+        assert_eq!(declined, 6 - tx::MAX_ORDERS_PER_TX);
+    }
+
+    #[tokio::test]
+    async fn batch_results_follow_request_order_and_keep_foreign_claims() {
+        let p = offline();
+        let s = FakeSigner::new();
+        p.journal.claim("busy", "SOL").await.unwrap();
+        let out = p.place_orders(&[req("a"), req("busy"), req("b")], &s).await;
+        assert_eq!(out.len(), 3);
+        assert!(
+            matches!(&out[1], Err(Error::Rejected { code, .. }) if code == "duplicate_client_id"),
+            "{:?}",
+            out[1]
+        );
+        assert!(out[0].is_err() && out[2].is_err(), "offline: nothing built");
+        // The other place_order's claim survives; ours is released for a retry.
+        assert!(p.journal.get("busy").await.is_some());
+        assert!(p.journal.get("a").await.is_none());
+        assert!(p.journal.get("b").await.is_none());
     }
 }

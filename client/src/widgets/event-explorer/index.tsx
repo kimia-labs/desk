@@ -96,7 +96,7 @@ const eventExplorer: WidgetModule<Record<string, never>> = {
   minSize: { w: 3, h: 6 },
   Settings: () => <p className="text-[12px] text-muted-foreground">Click an event to show it in linked widgets.</p>,
   View,
-  group: "Prediction",
+  group: "Market data",
   usesMarket: false,
 };
 

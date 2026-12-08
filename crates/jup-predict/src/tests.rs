@@ -464,6 +464,14 @@ async fn local_validation() {
         code(v.place_order(&r, &s).await.unwrap_err()),
         "market_only"
     );
+    r.kind = OrderKind::Stop {
+        trigger_price: Decimal::new(5, 1),
+        limit_price: None,
+    };
+    assert_eq!(
+        code(v.place_order(&r, &s).await.unwrap_err()),
+        "market_only"
+    );
     let mut r = buy("10");
     r.outcome = None;
     assert_eq!(

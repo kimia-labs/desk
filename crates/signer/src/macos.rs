@@ -270,6 +270,17 @@ impl Vault for KeychainVault {
         }
     }
 
+    fn exists(&self, account: &str) -> Result<bool> {
+        let q = dict(&password_query(account));
+        match unsafe { SecItemCopyMatching(q.as_concrete_TypeRef(), ptr::null_mut()) } {
+            0 => Ok(true),
+            ERR_NOT_FOUND => Ok(false),
+            s => Err(Error::Signer(format!(
+                "keychain lookup {account}: OSStatus {s}"
+            ))),
+        }
+    }
+
     fn set(&self, account: &str, data: &[u8]) -> Result<()> {
         let value = cf_nocopy(data);
         let mut add = password_query(account);
@@ -333,19 +344,50 @@ impl Vault for KeychainVault {
     }
 
     fn open(&self, blob: &[u8], reason: &str) -> Result<Secret<Vec<u8>>> {
-        match (blob.first(), &self.se) {
-            (Some(&TAG_SE), Some(_)) => {
-                // Evaluate the key's access control with OUR reason, then hand that context to
-                // the key lookup so the decrypt does not prompt a second time.
-                let ac = wrap_key_access().map_err(Error::Signer)?;
-                let ctx = authenticate(reason, Some(&ac))?;
-                let key = find_se_key(Some(&ctx))
-                    .map_err(Error::Signer)?
-                    .ok_or_else(|| Error::Signer("Secure Enclave wrap key missing".into()))?;
-                let input = CFData::from_buffer(&blob[1..]); // ciphertext, not secret
+        Ok(self.open_many(&[blob], reason)?.remove(0))
+    }
+
+    /// One prompt for every blob: the evaluated context is reused for each decrypt.
+    fn open_many(&self, blobs: &[&[u8]], reason: &str) -> Result<Vec<Secret<Vec<u8>>>> {
+        let mut any_se = false;
+        for b in blobs {
+            match (b.first(), &self.se) {
+                (Some(&TAG_SE), Some(_)) => any_se = true,
+                (Some(&TAG_SE), None) => {
+                    return Err(Error::Signer(
+                        "key is sealed by the Secure Enclave; this build cannot use it (unsigned dev build?)".into(),
+                    ));
+                }
+                (Some(&TAG_PLAIN), _) => {}
+                _ => return Err(Error::Signer("unknown key blob format".into())),
+            }
+        }
+        if !any_se {
+            authenticate(reason, None)?;
+            return Ok(blobs.iter().map(|b| Secret::new(b[1..].to_vec())).collect());
+        }
+        // Evaluate the key's access control with OUR reason, then hand that context to the key
+        // lookup so the decrypts do not prompt again.
+        let ac = wrap_key_access().map_err(Error::Signer)?;
+        let ctx = authenticate(reason, Some(&ac))?;
+        let key = find_se_key(Some(&ctx))
+            .map_err(Error::Signer)?
+            .ok_or_else(|| Error::Signer("Secure Enclave wrap key missing".into()))?;
+        blobs
+            .iter()
+            .map(|b| {
+                if b[0] == TAG_PLAIN {
+                    return Ok(Secret::new(b[1..].to_vec()));
+                }
+                let input = CFData::from_buffer(&b[1..]); // ciphertext, not secret
                 let mut err = ptr::null_mut();
                 let pt = unsafe {
-                    SecKeyCreateDecryptedData(key.as_concrete_TypeRef(), ALG.into(), input.as_concrete_TypeRef(), &mut err)
+                    SecKeyCreateDecryptedData(
+                        key.as_concrete_TypeRef(),
+                        ALG.into(),
+                        input.as_concrete_TypeRef(),
+                        &mut err,
+                    )
                 };
                 if pt.is_null() {
                     let e = unsafe { CFError::wrap_under_create_rule(err) };
@@ -353,16 +395,8 @@ impl Vault for KeychainVault {
                 }
                 // SAFETY: +1 CFData from SecKeyCreateDecryptedData.
                 Ok(unsafe { take_secret(pt) })
-            }
-            (Some(&TAG_SE), None) => Err(Error::Signer(
-                "key is sealed by the Secure Enclave; this build cannot use it (unsigned dev build?)".into(),
-            )),
-            (Some(&TAG_PLAIN), _) => {
-                authenticate(reason, None)?;
-                Ok(Secret::new(blob[1..].to_vec()))
-            }
-            _ => Err(Error::Signer("unknown key blob format".into())),
-        }
+            })
+            .collect()
     }
 
     fn stale(&self, blob: &[u8]) -> bool {

@@ -1,0 +1,8 @@
+# Copy to staging.tfvars / prod.tfvars (git-ignored). No secrets here, ever.
+environment = "staging"
+region      = "REPLACE-region"            # e.g. the region nearest your users
+domain_name = "REPLACE-api.example.com"
+
+# instance_type     = "t4g.small"
+# db_instance_class = "db.t4g.micro"
+# waf_rate_limit    = 2000

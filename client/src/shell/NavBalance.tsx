@@ -1,40 +1,39 @@
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Separator } from "@/components/ui/separator";
 import { formatSignedUsd, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { hasWallet, useAccount, useDesk } from "@/store/account";
-import { NAV_CHIP } from "@/shell/navClasses";
-import { VenueSummary } from "@/shell/VenueSummary";
+import { useSettings } from "@/store/settings";
+import { useUi } from "@/store/ui";
+import { BALANCE_MASK, NAV_CHIP } from "@/shell/navClasses";
 
-/** Desk equity + uPnL with a per-venue popover. Hidden without a wallet: WalletChip offers Connect. */
+const openPortfolio = () => useUi.getState().set({ view: "portfolio" });
+
+/** Desk equity + uPnL; opens the Portfolio page. Hidden without a wallet: the account menu offers Connect. */
 export function NavBalance() {
   const isConnected = useAccount((s) => hasWallet(s.wallet));
   const isLoaded = useAccount((s) => s.desk !== null);
+  const isHidden = useSettings((s) => s.hideBalances);
+  const isPortfolioOpen = useUi((s) => s.view === "portfolio");
   const desk = useDesk();
   if (!isConnected) return null;
 
   return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <button type="button" aria-label="Desk balance by venue" className={cn(NAV_CHIP, "font-mono tabular-nums")}>
-          {isLoaded ? (
-            <>
-              <span>{formatUsd(desk.totalEquityUsd)}</span>
-              <span className={desk.uPnl >= 0 ? "text-pos" : "text-neg"}>{formatSignedUsd(desk.uPnl)}</span>
-            </>
-          ) : (
-            <span className="text-muted-foreground">—</span>
-          )}
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="flex w-64 flex-col gap-3">
-        {desk.venues.map((account, i) => (
-          <div key={account.venue} className="flex flex-col gap-3">
-            {i > 0 ? <Separator /> : null}
-            <VenueSummary account={account} />
-          </div>
-        ))}
-      </PopoverContent>
-    </Popover>
+    <button
+      type="button"
+      onClick={openPortfolio}
+      aria-label="Open portfolio"
+      aria-pressed={isPortfolioOpen}
+      className={cn(NAV_CHIP, "font-mono tabular-nums", isPortfolioOpen && "skeuo bg-panel-2")}
+    >
+      {!isLoaded ? (
+        <span className="text-muted-foreground">—</span>
+      ) : isHidden ? (
+        <span>{BALANCE_MASK}</span>
+      ) : (
+        <>
+          <span>{formatUsd(desk.totalEquityUsd)}</span>
+          <span className={desk.uPnl >= 0 ? "text-pos" : "text-neg"}>{formatSignedUsd(desk.uPnl)}</span>
+        </>
+      )}
+    </button>
   );
 }

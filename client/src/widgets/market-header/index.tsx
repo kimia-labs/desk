@@ -33,7 +33,7 @@ function Header({ market }: { market: Market }) {
       <span className="text-[15px]">
         <LastPrice market={market} ticker={ticker} className="inline-block min-w-[10ch] text-[40px] leading-none font-semibold" />
       </span>
-      <MarketStats market={market} ticker={ticker} variant="header" />
+      <MarketStats market={market} ticker={ticker} />
     </div>
   );
 }

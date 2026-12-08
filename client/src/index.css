@@ -17,7 +17,8 @@
   --foreground: var(--color-neutral-100);
   --card: var(--color-neutral-800);
   --card-foreground: var(--color-neutral-100);
-  --popover: var(--color-neutral-700);
+  /* one neutral surface for every overlay (dialogs, menus, popovers, palette): ui-brief-4 */
+  --popover: var(--color-neutral-800);
   --popover-foreground: var(--color-neutral-100);
   --primary: #4c9be8;
   --primary-foreground: var(--color-neutral-950);
@@ -191,7 +192,8 @@
     0 10px 24px -14px oklch(0 0 0 / 70%);
 }
 
-/* Edit-mode resize: whole edges are grab areas, SE corner shows a grip.
+/* Resize (always on): whole edges are grab areas, SE corner shows a grip. An edge shared with a
+   neighbour acts as a splitter (board/splitter.ts). Edges tint on hover so they read as handles.
    `.react-grid-layout` prefix out-specifies RGL's rotated 20px handles. */
 .react-grid-layout .react-grid-item > .react-resizable-handle {
   z-index: 10;
@@ -202,6 +204,13 @@
 }
 .react-grid-layout .react-grid-item > .react-resizable-handle::after {
   content: none;
+}
+.react-grid-layout .react-grid-item > .react-resizable-handle:is(.react-resizable-handle-n, .react-resizable-handle-s, .react-resizable-handle-e, .react-resizable-handle-w) {
+  border-radius: 4px;
+  transition: background-color 150ms;
+}
+.react-grid-layout .react-grid-item > .react-resizable-handle:is(.react-resizable-handle-n, .react-resizable-handle-s, .react-resizable-handle-e, .react-resizable-handle-w):hover {
+  background-color: color-mix(in oklch, var(--color-up) 35%, transparent);
 }
 .react-grid-layout .react-grid-item > .react-resizable-handle.react-resizable-handle-n,
 .react-grid-layout .react-grid-item > .react-resizable-handle.react-resizable-handle-s {

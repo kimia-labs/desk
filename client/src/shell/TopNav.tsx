@@ -1,108 +1,109 @@
-import type { ReactNode } from "react";
 import {
-  IconLayoutSidebarLeftCollapse,
-  IconLayoutSidebarLeftExpand,
-  IconLock,
-  IconLockOpen,
-  IconSearch,
+  IconEye,
+  IconEyeOff,
+  IconPlus,
+  IconPointer,
   IconSettings,
+  IconVolume,
+  IconVolumeOff,
+  type Icon,
 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { useBoards } from "@/store/boards";
 import { useSettings } from "@/store/settings";
-import { useUi } from "@/store/ui";
-import { NAV_CHIP } from "@/shell/navClasses";
+import { openSettings, useUi } from "@/store/ui";
+import { AccountMenu } from "@/shell/AccountMenu";
+import { BoardTabs } from "@/shell/BoardTabs";
+import { HotkeysPopover } from "@/shell/HotkeysPopover";
 import { NavBalance } from "@/shell/NavBalance";
+import { NavTip } from "@/shell/NavTip";
 import { PanicMenu } from "@/shell/PanicMenu";
-import { WalletChip } from "@/shell/WalletChip";
+import { SessionChip } from "@/shell/SessionChip";
+import { FOCUS_RING } from "@/shell/navClasses";
 import kimiaMark from "@/assets/brand/kimia-mark.png";
 
-const openSearch = () => useUi.getState().set({ commandOpen: true });
-const openSettings = () => useUi.getState().set({ settingsOpen: true });
-const toggleSidebar = () => useSettings.getState().set({ sidebarOpen: !useSettings.getState().sidebarOpen });
-const toggleLayoutLock = () => useBoards.getState().setEditMode(!useBoards.getState().editMode);
+const ICON_BTN = "text-muted-foreground";
+const ICON_BTN_ON = "skeuo bg-panel text-foreground";
+/** HotkeysPopover renders its own trigger; match the ghost icon buttons around it. */
+const HOTKEYS_TRIGGER = cn(
+  "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-panel hover:text-foreground",
+  FOCUS_RING,
+);
 
-const LOGO = <img src={kimiaMark} alt="Desk" width={22} height={22} className="h-[22px] w-[22px] shrink-0" />;
+const toggleDesigner = () => useUi.getState().set({ designerMode: !useUi.getState().designerMode });
+const toggleHideBalances = () => useSettings.getState().set({ hideBalances: !useSettings.getState().hideBalances });
+const toggleFillSound = () => useSettings.getState().set({ fillSound: !useSettings.getState().fillSound });
+const toggleWidgetPalette = () => useUi.getState().set({ widgetPaletteOpen: !useUi.getState().widgetPaletteOpen });
 
-export function TopNav() {
+export function TopNav({ onCloseBoard }: { onCloseBoard: (id: string) => void }) {
+  const isDesigner = useUi((s) => s.designerMode);
+  const isHidden = useSettings((s) => s.hideBalances);
+  const isSoundOn = useSettings((s) => s.fillSound);
+  const isPaletteOpen = useUi((s) => s.widgetPaletteOpen);
+
   return (
-    <div data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-4">
-      <div className="flex items-center gap-1.5">
-        {LOGO}
-        <SidebarToggle />
-      </div>
-      <button
-        type="button"
-        onClick={openSearch}
-        aria-label="Search markets, widgets and boards (⌘K)"
-        className={cn(NAV_CHIP, "w-[320px] gap-2.5 text-muted-foreground hover:text-foreground")}
-      >
-        <IconSearch className="h-4 w-4" aria-hidden />
-        <span className="flex-1 text-left">Search markets, widgets…</span>
-        <kbd className="rounded-md bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">⌘K</kbd>
-      </button>
+    <div data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-3">
+      <img src={kimiaMark} alt="Desk" width={20} height={20} className="h-5 w-5 shrink-0" />
+      <BoardTabs onCloseBoard={onCloseBoard} />
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto flex shrink-0 items-center gap-1">
         <NavBalance />
-        <WalletChip />
+        <SessionChip />
         <PanicMenu />
-        <ShortcutTip label="Settings" keys="⌘,">
-          <Button variant="ghost" size="icon" aria-label="Settings" onClick={openSettings} className="text-muted-foreground">
+        <HotkeysPopover className={HOTKEYS_TRIGGER} />
+        <NavToggle
+          icon={IconPointer}
+          label="Designer mode: draw orders on the chart"
+          isOn={isDesigner}
+          onToggle={toggleDesigner}
+        />
+        <NavToggle
+          icon={isHidden ? IconEyeOff : IconEye}
+          label={isHidden ? "Show balances" : "Hide balances"}
+          isOn={isHidden}
+          onToggle={toggleHideBalances}
+        />
+        <NavToggle
+          icon={isSoundOn ? IconVolume : IconVolumeOff}
+          label={isSoundOn ? "Mute fill sound" : "Unmute fill sound"}
+          isOn={isSoundOn}
+          onToggle={toggleFillSound}
+        />
+        <NavTip label="Settings" keys="⌘,">
+          <Button variant="ghost" size="icon" aria-label="Settings" onClick={() => openSettings()} className={ICON_BTN}>
             <IconSettings aria-hidden />
           </Button>
-        </ShortcutTip>
-        <LayoutLock />
+        </NavTip>
+        <NavTip label="Add widget">
+          <Button variant="ghost" size="icon" aria-label="Add widget"
+            aria-expanded={isPaletteOpen}
+            onClick={toggleWidgetPalette}
+            className={ICON_BTN}
+          >
+            <IconPlus aria-hidden />
+          </Button>
+        </NavTip>
+        <AccountMenu />
       </div>
     </div>
   );
 }
 
-function SidebarToggle() {
-  const isOpen = useSettings((s) => s.sidebarOpen);
+type ToggleProps = { icon: Icon; label: string; isOn: boolean; onToggle: () => void };
+
+function NavToggle({ icon: ToggleIcon, label, isOn, onToggle }: ToggleProps) {
   return (
-    <ShortcutTip label={isOpen ? "Collapse sidebar" : "Expand sidebar"} keys="⌘\">
+    <NavTip label={label}>
       <Button
         variant="ghost"
         size="icon"
-        aria-label={isOpen ? "Collapse sidebar (⌘\\)" : "Expand sidebar (⌘\\)"}
-        aria-expanded={isOpen}
-        onClick={toggleSidebar}
-        className="text-muted-foreground"
+        aria-label={label}
+        aria-pressed={isOn}
+        onClick={onToggle}
+        className={cn(ICON_BTN, isOn && ICON_BTN_ON)}
       >
-        {isOpen ? <IconLayoutSidebarLeftCollapse aria-hidden /> : <IconLayoutSidebarLeftExpand aria-hidden />}
+        <ToggleIcon aria-hidden />
       </Button>
-    </ShortcutTip>
-  );
-}
-
-/** editMode off = locked (default): drag/resize disabled. */
-function LayoutLock() {
-  const isUnlocked = useBoards((s) => s.editMode);
-  return (
-    <ShortcutTip label={isUnlocked ? "Lock layout" : "Unlock layout"} keys="⌘E">
-      <Button
-        variant="ghost"
-        size="icon"
-        aria-pressed={isUnlocked}
-        aria-label={isUnlocked ? "Lock layout (⌘E)" : "Unlock layout (⌘E)"}
-        onClick={toggleLayoutLock}
-        className={cn("text-muted-foreground", isUnlocked ? "skeuo bg-panel text-foreground" : null)}
-      >
-        {isUnlocked ? <IconLockOpen aria-hidden /> : <IconLock aria-hidden />}
-      </Button>
-    </ShortcutTip>
-  );
-}
-
-function ShortcutTip({ label, keys, children }: { label: string; keys: string; children: ReactNode }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>{children}</TooltipTrigger>
-      <TooltipContent>
-        {label} <kbd className="font-mono">{keys}</kbd>
-      </TooltipContent>
-    </Tooltip>
+    </NavTip>
   );
 }

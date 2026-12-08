@@ -1,4 +1,10 @@
-//! Cross-venue views computed once in Rust: the unified account (`Desk`) and merged orderbooks.
+//! Cross-venue views computed once in Rust: the unified account (`Desk`) and merged orderbooks,
+//! plus the algo order runner (`algo`) and the venue stream supervisor (`run_venue`).
+
+pub mod algo;
+mod supervise;
+
+pub use supervise::run_venue;
 
 use desk_model::{Book, Desk, Level, VenueAccount, VenueId, VenueStatus};
 

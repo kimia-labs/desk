@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OpenOrderType, OrderKind, OrderRequest, OrderResult,
-    OrderSide, OrderStatus, PredictionEvent, Pubkey, Result, Side, SignPurpose, Signer, Size,
-    Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OpenOrderType, OrderKind, OrderRequest,
+    OrderResult, OrderSide, OrderStatus, PredictionEvent, Pubkey, Result, Side, SignPurpose,
+    Signer, Size, Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::RoundingStrategy::ToZero;
 use rust_decimal::prelude::ToPrimitive;

@@ -225,6 +225,42 @@ async fn live_simulate_orders() {
     assert!(matches!(e, desk_model::Error::Rejected { .. }), "{e:?}");
 }
 
+/// Read-only: 1..=MAX_ORDERS_PER_TX+1 scale limits packed in one tx, simulated unsigned.
+/// Prints CU per pack size so `MAX_ORDERS_PER_TX` can be rechecked against the 1.4M budget.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_simulate_packed_scale() {
+    use desk_model::{Decimal, OrderKind, OrderRequest, OrderSide, Size, TimeInForce};
+    let p = px();
+    let owner = Pubkey::from_base58(ACTIVE_TRADER).unwrap();
+    let mid = p.book("SOL").await.unwrap().bids[0].price;
+    let reqs: Vec<OrderRequest> = (0..=desk_phoenix::tx::MAX_ORDERS_PER_TX)
+        .map(|i| OrderRequest {
+            client_id: format!("0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6{i}"),
+            symbol: "SOL".into(),
+            side: OrderSide::Buy,
+            outcome: None,
+            kind: OrderKind::Limit {
+                price: Decimal::from_f64_retain(mid * (0.97 - i as f64 * 0.005))
+                    .unwrap()
+                    .round_dp(2),
+                tif: TimeInForce::PostOnly,
+            },
+            size: Size::Base(Decimal::new(1, 2)),
+            reduce_only: false,
+            leverage: None,
+            take_profit: None,
+            stop_loss: None,
+        })
+        .collect();
+    for n in 1..=reqs.len() {
+        match p.simulate_orders(&reqs[..n], &owner).await {
+            Ok(cu) => println!("{n} packed orders sim ok, {cu} CU"),
+            Err(e) => println!("{n} packed orders sim rejected: {e}"),
+        }
+    }
+}
+
 /// Read-only: Phoenix builds the register instructions; we compile, never sign or send.
 #[tokio::test]
 #[ignore = "live mainnet"]

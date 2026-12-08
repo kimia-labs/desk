@@ -1,0 +1,23 @@
+[Unit]
+Description=desk-server
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+ExecStartPre=-/usr/bin/docker rm -f desk-server
+ExecStart=/usr/bin/docker run --rm --name desk-server \
+  --env-file /etc/desk-server/env \
+  -p 8080:8080 \
+  --log-driver awslogs \
+  --log-opt awslogs-region={{ desk_region }} \
+  --log-opt awslogs-group={{ desk_log_group }} \
+  --log-opt awslogs-stream={{ inventory_hostname }} \
+  {{ desk_image }}
+# SIGTERM -> graceful shutdown (close 1001 to clients).
+ExecStop=/usr/bin/docker stop -t 30 desk-server
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

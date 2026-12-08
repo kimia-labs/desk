@@ -104,7 +104,7 @@ function Fills() {
 const fills: WidgetModule<Record<string, never>> = {
   type: "fills",
   title: "Fills / PnL",
-  group: "Account",
+  group: "Your activity",
   usesMarket: false,
   defaultConfig: {},
   defaultSize: { w: 8, h: 6 },

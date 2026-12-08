@@ -1,6 +1,7 @@
 mod app;
 mod commands;
 mod dto;
+mod equity;
 #[cfg(target_os = "macos")]
 mod lifecycle;
 #[cfg(test)]
@@ -16,7 +17,7 @@ use desk_jup_predict::JupPredict;
 use desk_model::{Decimal, Pubkey, Result, Signer, Venue};
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use app::{App, Setup};
 
@@ -131,6 +132,12 @@ pub fn run() {
                     c.lock();
                 });
             }
+            let handle = app.handle().clone();
+            core.on_session_locked(move || {
+                if let Err(e) = handle.emit("session-locked", ()) {
+                    tracing::warn!(error = %e, "session-locked event not sent");
+                }
+            });
             app.manage(core);
             let news = Arc::new(desk_news::News::new(desk_news::Config {
                 // build-time like HELIUS_RPC_URL; absent = RSS only
@@ -147,17 +154,26 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::stream_open,
             commands::stream_set,
+            commands::venue_restart,
             commands::markets,
             commands::tickers,
             commands::events,
             commands::book,
             commands::candles,
+            commands::funding_history,
             commands::news,
             commands::calendar,
             commands::account,
             commands::fills,
             commands::desk,
+            commands::equity_history,
             commands::place_order,
+            commands::place_orders,
+            commands::algo_start,
+            commands::algo_pause,
+            commands::algo_resume,
+            commands::algo_cancel,
+            commands::algo_list,
             commands::cancel_order,
             commands::set_position_tpsl,
             commands::cancel_all,
@@ -167,9 +183,14 @@ pub fn run() {
             commands::wallet_import,
             commands::wallet_watch,
             commands::wallet_export,
+            commands::wallet_disconnect,
             commands::wallet_delete,
             commands::security_get,
             commands::security_set,
+            commands::session_unlock,
+            commands::session_lock,
+            commands::session_status,
+            commands::session_activity,
             commands::phoenix_register,
             commands::phoenix_deposit,
             commands::phoenix_withdraw,

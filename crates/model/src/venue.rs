@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Book, Candle, Error, Fill, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey, Result,
-    Signer, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Error, Fill, FundingRate, Market, OrderRequest, OrderResult, PredictionEvent,
+    Pubkey, Result, Signer, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
 };
 
 /// What the app wants streamed. The full desired set is sent on a `watch` channel;
@@ -93,6 +93,20 @@ pub trait Venue: Send + Sync {
         Err(Error::Other("fills not supported on this venue".into()))
     }
 
+    /// Settled funding rates in `[from, to]` (unix ms), oldest first. Venues without a
+    /// history source keep this default (`Rejected`, code `unsupported`).
+    async fn funding_history(
+        &self,
+        _symbol: &str,
+        _from: i64,
+        _to: i64,
+    ) -> Result<Vec<FundingRate>> {
+        Err(Error::Rejected {
+            code: "unsupported".into(),
+            message: "funding history not available on this venue".into(),
+        })
+    }
+
     /// Long-running: connects, follows `subs`, reconnects with backoff, pushes `Event`s.
     /// Returns when `tx` is closed or `subs` sender is dropped. Errors only if unrecoverable.
     async fn run(
@@ -104,6 +118,19 @@ pub trait Venue: Send + Sync {
     /// Rounds to tick/lot, builds, signs via `signer`, sends, and confirms.
     /// On ambiguous failure returns `Error::Unknown`; caller then calls `order_status`.
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult>;
+    /// Several orders for one click (scale orders), one result per request in order. Venues
+    /// override to sign once; the default places them one by one.
+    async fn place_orders(
+        &self,
+        reqs: &[OrderRequest],
+        signer: &dyn Signer,
+    ) -> Vec<Result<OrderResult>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.place_order(req, signer).await);
+        }
+        out
+    }
     /// Venues without cancel (Jupiter Predict) return `Error::Rejected`.
     async fn cancel_order(
         &self,

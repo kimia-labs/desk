@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
-    OrderResult,
-    OrderSide, OrderStatus, Position, Result, Side, Ticker, Trade, VenueAccount, VenueId,
-    VenueStatus,
+    Book, Candle, Decimal, Error, Fill, FundingRate, Level, Market, MarketKind, OpenOrder,
+    OpenOrderType, OrderResult, OrderSide, OrderStatus, Position, Result, Side, Ticker, Trade,
+    VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
 
 const V: VenueId = VenueId::Pacifica;
+const HOUR_MS: i64 = 3_600_000;
 
 pub(crate) fn num(v: &Value, k: &str) -> Option<f64> {
     match v.get(k)? {
@@ -114,9 +114,11 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
     let mark = num(r, "mark")?;
     let yesterday = num(r, "yesterday_price").unwrap_or(-1.0);
     let funding = num(r, "funding");
+    let ts = r.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
     Some(Ticker {
         market_id: Market::make_id(V, symbol),
         last: mark,
+        mark: Some(mark),
         change24h: if yesterday > 0.0 {
             mark / yesterday - 1.0
         } else {
@@ -128,8 +130,17 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
         open_interest_usd: open_interest_usd(r),
         funding_long: funding,
         funding_short: funding.map(|f| -f),
-        updated_at: r.get("timestamp").and_then(Value::as_i64).unwrap_or(0),
+        index_price: num(r, "oracle"),
+        // Pacifica settles funding every hour, on the hour.
+        next_funding_at: (ts > 0).then(|| (ts / HOUR_MS + 1) * HOUR_MS),
+        updated_at: ts,
     })
+}
+
+/// WS `bbo` data `{s, b, B, a, A, t, i, li}` → (symbol, exact decimal mid of best bid/ask).
+pub(crate) fn bbo_mid(d: &Value) -> Option<(&str, f64)> {
+    let mid = (dec(d, "b")? + dec(d, "a")?) / Decimal::TWO;
+    Some((str_of(d, "s")?, mid.to_f64()?))
 }
 
 /// `open_interest` is base units despite the docs saying USD (live + Kimia) → × mark.
@@ -436,7 +447,11 @@ enum TriggerLeg {
 impl AccountState {
     /// Trigger price of the resting TP or SL order that closes this position.
     fn trigger_price(&self, symbol: &str, long: bool, leg: TriggerLeg) -> Option<f64> {
-        let closing_side = if long { OrderSide::Sell } else { OrderSide::Buy };
+        let closing_side = if long {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
         self.orders
             .iter()
             .filter(|o| o.symbol == symbol && o.side == closing_side)
@@ -555,6 +570,22 @@ pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult
 }
 
 /// REST `/trades/history` rows. `entry_price` is the fill price; `price` is the current mark.
+/// REST `/funding_rate/history` rows (newest first) → rates in `[from, to]`, oldest first.
+pub(crate) fn funding_history(data: &Value, from: i64, to: i64) -> Result<Vec<FundingRate>> {
+    let mut out = vec![];
+    for r in arr(data)? {
+        let time = r.get("created_at").and_then(Value::as_i64);
+        let (Some(time), Some(rate)) = (time, num(r, "funding_rate")) else {
+            return Err(Error::Decode(format!("funding rate: {}", short(r))));
+        };
+        if (from..=to).contains(&time) {
+            out.push(FundingRate { time, rate });
+        }
+    }
+    out.sort_by_key(|f| f.time);
+    Ok(out)
+}
+
 pub(crate) fn fills(data: &Value) -> Result<Vec<Fill>> {
     arr(data)?
         .iter()
@@ -629,6 +660,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_funding_history_in_range_oldest_first() {
+        // Shape captured live (newest first).
+        let d = json!([
+            {"oracle_price":"59.49","funding_rate":"0.0000125","next_funding_rate":"0.00000617","created_at":3000},
+            {"oracle_price":"59.87","funding_rate":"-0.00000567","next_funding_rate":"0.0000125","created_at":2000},
+            {"oracle_price":"59.90","funding_rate":"0.0000125","next_funding_rate":"0.00000567","created_at":1000}
+        ]);
+        let f = funding_history(&d, 2000, 3000).unwrap();
+        assert_eq!(
+            f,
+            [
+                FundingRate {
+                    time: 2000,
+                    rate: -0.00000567
+                },
+                FundingRate {
+                    time: 3000,
+                    rate: 0.0000125
+                }
+            ]
+        );
+        assert!(funding_history(&json!([{"created_at": 1}]), 0, 9).is_err());
+    }
+
+    #[test]
     fn parses_ticker_and_oi() {
         let r = json!({"funding":"0.0000125","mark":"110","mid":"110","next_funding":"0.0000125","open_interest":"2","oracle":"110","symbol":"SOL","timestamp":1796652765234i64,"volume_24h":"5705.5","yesterday_price":"100"});
         let t = ticker(&r).unwrap();
@@ -637,10 +693,24 @@ mod tests {
         assert_eq!(t.funding_long, Some(0.0000125));
         assert_eq!(t.funding_short, Some(-0.0000125));
         assert_eq!(t.updated_at, 1796652765234);
+        assert_eq!(t.index_price, Some(110.0));
+        assert_eq!(
+            t.next_funding_at,
+            Some(1796655600000),
+            "next top of the hour"
+        );
         assert_eq!(open_interest_usd(&r), Some(220.0));
         // Testnet sends yesterday_price "-1".
         let r = json!({"symbol":"X","mark":"1","yesterday_price":"-1"});
         assert_eq!(ticker(&r).unwrap().change24h, 0.0);
+    }
+
+    #[test]
+    fn parses_bbo_mid_exactly() {
+        // Shape captured live.
+        let d = json!({"s":"SOL","i":15566777386i64,"li":18116574727i64,"t":1796707203002i64,"b":"59.74","B":"81.09","a":"59.75","A":"653.52"});
+        assert_eq!(bbo_mid(&d), Some(("SOL", 59.745)));
+        assert_eq!(bbo_mid(&json!({"s":"SOL","b":"1"})), None);
     }
 
     #[test]
@@ -735,7 +805,6 @@ mod tests {
         assert_eq!(o.order_type, OpenOrderType::StopMarket);
         assert!(o.order_type.is_trigger());
         assert!(
-
             orders_rest(&json!([{"order_id":1,"symbol":"X","side":"long","initial_amount":"1"}]))
                 .is_err()
         );

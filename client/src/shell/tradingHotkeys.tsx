@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { actionForCombo, isTyping, keyCombo, type HotkeyAction } from "@/lib/hotkeys";
+import { actionForCombo, isModalOpen, isTyping, keyCombo, type HotkeyAction } from "@/lib/hotkeys";
 import { cancelAllOrders, closePosition, isCancellable, plural, reversePosition } from "@/lib/tradeActions";
 import type { MarketRef, Position, Venue } from "@/model";
 import { canTrade, useAccount } from "@/store/account";
@@ -126,7 +126,7 @@ export function runTradingHotkey(action: HotkeyAction) {
 
 /** Global keydown hook: ignored while typing or with a dialog open. */
 export function handleTradingHotkey(e: KeyboardEvent) {
-  if (e.repeat || isTyping(e.target) || document.querySelector("[role=dialog]")) return;
+  if (e.repeat || isTyping(e.target) || isModalOpen()) return;
   const action = actionForCombo(useSettings.getState().hotkeys, keyCombo(e));
   if (!action) return;
   e.preventDefault();

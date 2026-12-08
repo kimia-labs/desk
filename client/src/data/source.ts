@@ -20,12 +20,15 @@ import type {
   VenueAccount,
   WalletStatus,
 } from "@/model";
+import type { AlgoSpec, AlgoState, EquityPoint, FundingRate, OrderOutcome, SessionStatus } from "@/gen";
 
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
 
 export type Interval ="1m" | "5m" | "15m" | "1h" | "4h" | "1d";
-export type DataSourceKind = "mock" | "rust";
+/** server = market data from desk-server, everything else from rust. */
+export type DataSourceKind = "mock" | "rust" | "server";
+export const DEFAULT_SERVER_URL = "http://localhost:8080";
 export type DevVenueState = "live" | "frozen" | "error";
 export const DEV_ORDER_STATES = [
   "none",
@@ -49,12 +52,16 @@ export interface DataSource {
   book(venue: Venue, symbol: string): Promise<Book>;
   /** from/to: unix seconds */
   candles(venue: Venue, symbol: string, interval: Interval, from: number, to: number): Promise<Candle[]>;
+  /** Settled hourly rates over [from, to] (unix ms), oldest first. Venues without history reject ("rejected", code unsupported). */
+  fundingHistory(venue: Venue, symbol: string, from: number, to: number): Promise<FundingRate[]>;
   news(): Promise<NewsItem[]>;
   /** from/to: unix ms; soonest first */
   calendar(from: number, to: number): Promise<CalendarEvent[]>;
   // account
   account(venue: Venue): Promise<VenueAccount>;
   desk(): Promise<Desk>;
+  /** Connected wallet's summed equity over [from, to] (unix ms). Only covers time the app was open; [] with no wallet. */
+  equityHistory(from: number, to: number): Promise<EquityPoint[]>;
   /** own recent fills, newest first; rejects on venues without a history source */
   fills(venue: Venue): Promise<Fill[]>;
   // trading
@@ -69,6 +76,15 @@ export interface DataSource {
   cancelAll(venue: Venue, symbol?: string): Promise<number>;
   /** null = provably dead (safe to re-place); rejects "unknown" = keep checking */
   orderStatus(venue: Venue, clientId: string): Promise<OrderResult | null>;
+  /** One signing for the batch; one outcome per request, in order. Unknown errors: check with orderStatus. */
+  placeOrders(venue: Venue, reqs: OrderRequest[]): Promise<OrderOutcome[]>;
+  // algos (run in Rust; die with the app, restored paused)
+  algoStart(spec: AlgoSpec): Promise<AlgoState>;
+  algoPause(id: string): Promise<void>;
+  /** Paused or restored algos; signs like a new start. */
+  algoResume(id: string): Promise<AlgoState>;
+  algoCancel(id: string): Promise<void>;
+  algoList(): Promise<AlgoState[]>;
   // wallet
   walletStatus(): Promise<WalletStatus>;
   walletCreate(): Promise<WalletStatus>;
@@ -76,10 +92,23 @@ export interface DataSource {
   walletWatch(pubkey: string): Promise<WalletStatus>;
   /** always prompts in Rust */
   walletExport(): Promise<string>;
+  /** Stop using the wallet; the key stays stored (status.saved). walletCreate reconnects it. */
+  walletDisconnect(): Promise<WalletStatus>;
+  /** Deletes the key for good: confirm in the UI and offer Export first. */
   walletDelete(): Promise<WalletStatus>;
   // security
   securityGet(): Promise<SecurityMode>;
   securitySet(mode: SecurityMode): Promise<void>;
+  /** One Touch ID loads every trade key. No-op if unlocked / every_trade / watch-only. Rejects "signer" "cancelled". */
+  unlockSession(): Promise<void>;
+  /** Wipes trade keys from memory now; fires onSessionLocked. */
+  lockSession(): Promise<void>;
+  /** lockAt: unix ms the idle auto-lock fires (absent when locked or until quit). */
+  sessionStatus(): Promise<SessionStatus>;
+  /** UI input: restarts the idle timer. Throttle (≤1/30s); signatures also reset it. */
+  sessionActivity(): Promise<void>;
+  /** Trade keys left memory (idle, sleep, screen lock, lockSession, mode change). Returns unsubscribe. */
+  onSessionLocked(cb: () => void): () => void;
   // venue setup
   phoenixRegister(): Promise<void>;
   /** amount: decimal string. Resolves to the tx signature. */
@@ -95,6 +124,8 @@ export interface DataSource {
   openStream(onEvent: (e: StreamEvent) => void): () => void;
   /** Full desired set every time; the source diffs. */
   setSubs(subs: Sub[]): void;
+  /** Drop the venue's live connection and reconnect now (feed Retry). */
+  reconnect(venue: Venue): Promise<void>;
   /** Mock only: force venue feed states and order outcomes for the Dev tab. */
   dev?: {
     setVenue(venue: Venue, state: DevVenueState): void;
@@ -106,11 +137,18 @@ export interface DataSource {
 /** Active source. Live binding: set once by `initSource` before the app renders data. */
 export let source: DataSource;
 
-export async function initSource(kind: DataSourceKind) {
+export async function initSource(kind: DataSourceKind, serverUrl = DEFAULT_SERVER_URL) {
   // lazy: the mock path never loads @tauri-apps/api
-  source = kind === "rust" ? (await import("./tauri")).tauriSource : (await import("./mock")).mockSource;
+  if (kind === "mock") source = (await import("./mock")).mockSource;
+  else {
+    const local = (await import("./tauri")).tauriSource;
+    source = kind === "rust" ? local : (await import("./server")).serverSource(serverUrl, { local });
+  }
   return source;
 }
+
+/** Desktop app (Rust signs, Touch ID is native): true for both rust and server. */
+export const isDesktopSource = (s: DataSource | undefined) => s !== undefined && s.kind !== "mock";
 
 export function isErrorDto(e: unknown): e is ErrorDto {
   return typeof e === "object" && e !== null && "kind" in e && "message" in e;

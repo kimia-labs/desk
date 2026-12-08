@@ -1,0 +1,9 @@
+# Provision (idempotent) + deploy one image tag, then wait for /health = 200.
+#   ansible-playbook deploy.yml -e env=staging -e image_tag=<tag>
+# ponytail: one instance, so "rolling" = restart in place (seconds of downtime; clients
+# reconnect on close 1001). With more instances add `serial: 1` (needs NATS first, see README).
+- name: Deploy desk-server
+  hosts: "desk_{{ env }}"
+  become: true
+  roles:
+    - desk_server

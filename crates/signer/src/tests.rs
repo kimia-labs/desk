@@ -46,6 +46,16 @@ impl Vault for Arc<FakeVault> {
             _ => blob[1..].to_vec(),
         }))
     }
+    /// One "Touch ID sheet" for the whole batch, like the Keychain vault.
+    fn open_many(&self, blobs: &[&[u8]], reason: &str) -> Result<Vec<Secret<Vec<u8>>>> {
+        let opened = blobs
+            .iter()
+            .map(|b| self.open(b, reason))
+            .collect::<Result<Vec<_>>>();
+        self.prompts
+            .fetch_sub(blobs.len().saturating_sub(1), Ordering::SeqCst);
+        opened
+    }
     fn stale(&self, blob: &[u8]) -> bool {
         blob[0] == 2
     }
@@ -98,10 +108,15 @@ impl Rig {
 
 const ALL_ALL: &str = "all all all all all all all all all all all all";
 
+fn session(minutes: Option<u32>) -> TouchIdMode {
+    TouchIdMode::Session { minutes }
+}
+
 #[test]
 fn every_trade_prompts_each_time() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
     for _ in 0..3 {
         r.sign(SignPurpose::Trade).unwrap();
     }
@@ -109,27 +124,111 @@ fn every_trade_prompts_each_time() {
 }
 
 #[test]
-fn window_caches_trade_and_login_then_expires() {
+fn session_is_the_default_with_30_min_idle_lock() {
+    assert_eq!(Rig::new().ks.mode(), session(Some(30)));
+}
+
+#[test]
+fn session_caches_trade_and_login_and_activity_extends_it() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 15 }).unwrap();
-    r.sign(SignPurpose::Trade).unwrap();
+    r.ks.set_mode(session(Some(15))).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
     r.sign(SignPurpose::Login).unwrap();
     assert_eq!(r.prompts(), 1);
     r.advance(14);
     r.sign(SignPurpose::Trade).unwrap();
-    assert_eq!(r.prompts(), 1);
-    r.advance(1);
+    r.advance(14);
+    r.ks.touch();
+    r.advance(14);
     r.sign(SignPurpose::Trade).unwrap();
-    assert_eq!(r.prompts(), 2, "window over -> prompt again");
+    assert_eq!(
+        r.prompts(),
+        1,
+        "each signature / touch restarts the idle timer"
+    );
+    r.advance(15);
+    r.sign(SignPurpose::Trade).unwrap();
+    assert_eq!(
+        r.prompts(),
+        2,
+        "15 idle minutes -> locked -> prompt, then sends"
+    );
+}
+
+#[test]
+fn unlock_loads_every_session_key_with_one_prompt() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.create(PACIFICA_AGENT).unwrap();
+    assert!(!r.ks.status().unlocked);
+    r.ks.unlock().unwrap();
+    assert_eq!((r.prompts(), r.cached()), (1, 2));
+    r.sign(SignPurpose::Trade).unwrap();
+    r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade)
+        .unwrap();
+    r.ks.unlock().unwrap();
+    assert_eq!(r.prompts(), 1, "already unlocked: no prompt");
+    let st = r.ks.status();
+    assert!(st.unlocked);
+    assert_eq!(
+        st.lock_at,
+        Some(guard(&r.time).1 + Duration::from_secs(30 * 60))
+    );
+}
+
+#[test]
+fn locked_trade_prompts_once_and_unlocks_the_whole_session() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.create(PACIFICA_AGENT).unwrap();
+    r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade)
+        .unwrap();
+    r.sign(SignPurpose::Trade).unwrap();
+    assert_eq!((r.prompts(), r.cached()), (1, 2));
+}
+
+#[test]
+fn unlock_without_prompt_in_every_trade_or_watch_only() {
+    let r = Rig::new();
+    r.ks.unlock().unwrap();
+    r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
+    r.ks.unlock().unwrap();
+    assert_eq!((r.prompts(), r.cached()), (0, 0));
+}
+
+#[test]
+fn idle_lock_fires_on_lock_once_and_until_quit_never_idles() {
+    let r = Rig::new();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let f = fired.clone();
+    r.ks.on_lock(move || {
+        f.fetch_add(1, Ordering::SeqCst);
+    });
+    r.ks.create(MAIN).unwrap();
+    r.ks.unlock().unwrap();
+    r.advance(30);
+    assert!(!r.ks.status().unlocked);
+    assert!(!r.ks.status().unlocked);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    r.ks.lock();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "nothing held: no event");
+
+    r.ks.set_mode(session(None)).unwrap();
+    r.ks.unlock().unwrap();
+    r.advance(24 * 60);
+    let st = r.ks.status();
+    assert!(st.unlocked && st.lock_at.is_none());
+    r.ks.lock();
+    assert_eq!(fired.load(Ordering::SeqCst), 2);
 }
 
 #[test]
 fn approve_deposit_withdraw_always_prompt_and_never_open_window() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    r.ks.set_mode(session(Some(60))).unwrap();
     for p in [
         SignPurpose::Approve,
         SignPurpose::Deposit,
@@ -149,7 +248,7 @@ fn lock_wipes_unlocked_keys() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
     r.ks.create(PACIFICA_AGENT).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 5 }).unwrap();
+    r.ks.set_mode(session(Some(5))).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
     r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade)
         .unwrap();
@@ -157,7 +256,7 @@ fn lock_wipes_unlocked_keys() {
     r.ks.lock();
     assert_eq!(r.cached(), 0);
     r.sign(SignPurpose::Trade).unwrap();
-    assert_eq!(r.prompts(), 3);
+    assert_eq!(r.prompts(), 2);
     // Mode change also wipes.
     r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
     assert_eq!(r.cached(), 0);
@@ -167,19 +266,22 @@ fn lock_wipes_unlocked_keys() {
 fn cancel_is_signer_error_and_caches_nothing() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 5 }).unwrap();
+    r.ks.set_mode(session(Some(5))).unwrap();
     r.vault.cancel.store(true, Ordering::SeqCst);
     assert!(matches!(r.sign(SignPurpose::Trade), Err(Error::Signer(_))));
     assert_eq!(r.cached(), 0);
 }
 
 #[test]
-fn window_bounds() {
+fn session_bounds_and_old_window_pref_loads() {
     let r = Rig::new();
-    assert!(r.ks.set_mode(TouchIdMode::Window { minutes: 0 }).is_err());
-    assert!(r.ks.set_mode(TouchIdMode::Window { minutes: 61 }).is_err());
+    assert!(r.ks.set_mode(session(Some(0))).is_err());
+    assert!(r.ks.set_mode(session(Some(61))).is_err());
+    r.ks.set_mode(session(None)).unwrap();
     let m: TouchIdMode = serde_json::from_str(r#"{"mode":"window","minutes":15}"#).unwrap();
-    assert_eq!(m, TouchIdMode::Window { minutes: 15 });
+    assert_eq!(m, session(Some(15)));
+    let m: TouchIdMode = serde_json::from_str(r#"{"mode":"session","minutes":null}"#).unwrap();
+    assert_eq!(m, session(None));
     assert_eq!(
         serde_json::to_string(&TouchIdMode::EveryTrade).unwrap(),
         r#"{"mode":"every_trade"}"#
@@ -197,7 +299,7 @@ fn import_export_delete_and_no_overwrite() {
     assert!(r.ks.create(MAIN).is_err(), "never overwrite a key");
     assert!(r.ks.import_watch_only(MAIN, &pk.to_string()).is_err());
 
-    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    r.ks.set_mode(session(Some(60))).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
     let exported = r.ks.export(MAIN).unwrap();
     let _ = r.ks.export(MAIN).unwrap();
@@ -270,6 +372,7 @@ async fn signer_trait_signs_verifiable_ed25519() {
 async fn sign_many_prompts_once_in_every_trade() {
     let r = Rig::new();
     let pk = r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
     let signer = r.ks.signer(MAIN).unwrap();
     let msgs = vec![b"lev".to_vec(), b"order".to_vec()];
     let sigs = signer.sign_many(&msgs, SignPurpose::Trade).await.unwrap();
@@ -283,12 +386,12 @@ async fn sign_many_prompts_once_in_every_trade() {
 
 // --- review regressions ---
 
-/// #2: Instant stops during system sleep; the wall-clock deadline must still end the window.
+/// #2: Instant stops during system sleep; the wall-clock deadline must still end the session.
 #[test]
-fn window_ends_after_system_sleep() {
+fn session_ends_after_system_sleep() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 15 }).unwrap();
+    r.ks.set_mode(session(Some(15))).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
     r.sleep(8 * 60);
     r.sign(SignPurpose::Trade).unwrap();
@@ -300,7 +403,7 @@ fn window_ends_after_system_sleep() {
 fn set_mode_during_prompt_does_not_cache() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    r.ks.set_mode(session(Some(60))).unwrap();
     let ks = r.ks.clone();
     r.during_open(move || ks.set_mode(TouchIdMode::EveryTrade).unwrap());
     r.sign(SignPurpose::Trade).unwrap();
@@ -314,7 +417,7 @@ fn set_mode_during_prompt_does_not_cache() {
 fn delete_during_prompt_does_not_cache() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    r.ks.set_mode(session(Some(60))).unwrap();
     let ks = r.ks.clone();
     r.during_open(move || ks.delete(MAIN).unwrap());
     let _ = r.sign(SignPurpose::Trade);
@@ -326,7 +429,7 @@ fn delete_during_prompt_does_not_cache() {
 async fn old_signer_refuses_recreated_key() {
     let r = Rig::new();
     r.ks.create(MAIN).unwrap();
-    r.ks.set_mode(TouchIdMode::Window { minutes: 60 }).unwrap();
+    r.ks.set_mode(session(Some(60))).unwrap();
     let old = r.ks.signer(MAIN).unwrap();
     old.sign(b"m", SignPurpose::Trade).await.unwrap();
     r.ks.delete(MAIN).unwrap();
@@ -383,7 +486,8 @@ async fn swapped_items_are_rejected() {
         "both swapped, old signer"
     );
 
-    // Blob whose embedded pubkey disagrees with its seed.
+    // Blob whose embedded pubkey disagrees with its seed (lock: force a fresh open).
+    r.ks.lock();
     let mut bad = r.vault.get("key:main").unwrap().unwrap().expose().clone();
     bad[40] ^= 1;
     r.vault.set("key:main", &bad).unwrap();

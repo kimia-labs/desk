@@ -7,19 +7,22 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Board } from "@/board/Board";
 import { createDefaultBoard } from "@/board/defaultBoard";
 import { startData } from "@/data/connect";
+import { attachSession } from "@/store/session";
 import { toErrorDto, type DataSourceKind } from "@/data/source";
 import { useBoards } from "@/store/boards";
 import { useSettings } from "@/store/settings";
-import { DeskSidebar } from "@/shell/Sidebar";
+import { useUi } from "@/store/ui";
 import { TopNav } from "@/shell/TopNav";
-import { TabStrip } from "@/shell/TabStrip";
 import { useShortcuts } from "@/shell/useShortcuts";
 import { TradingHotkeyConfirm } from "@/shell/tradingHotkeys";
 import { CommandPalette } from "@/overlays/CommandPalette";
 import { Onboarding } from "@/overlays/Onboarding";
-import { SettingsSheet } from "@/overlays/SettingsSheet";
+import { SettingsModal } from "@/overlays/settings/SettingsModal";
 import { TouchIdDialog } from "@/overlays/TouchIdDialog";
+import { UnlockDialog } from "@/overlays/touchId/UnlockDialog";
+import { useSessionActivity } from "@/lib/useSessionActivity";
 import { WidgetPalette } from "@/overlays/WidgetPalette";
+import { PortfolioPage } from "@/pages/portfolio";
 
 /** First run: give the user an editable copy of the Default board. */
 function seedDefaultBoard() {
@@ -27,11 +30,14 @@ function seedDefaultBoard() {
   if (boards.length === 0) addBoard(createDefaultBoard());
 }
 
+const showBoard = () => useUi.getState().set({ view: "board" });
+
 export default function App() {
   const [closingBoardId, setClosingBoardId] = useState<string | null>(null);
   const closingBoard = useBoards((s) => s.boards.find((b) => b.id === closingBoardId));
   const requestCloseBoard = useCallback((id: string) => setClosingBoardId(id), []);
   useShortcuts(requestCloseBoard);
+  useSessionActivity();
 
   useEffect(() => {
     let stop: (() => void) | undefined;
@@ -42,12 +48,20 @@ export default function App() {
       if (started) return;
       started = true;
       const boot = (kind: DataSourceKind): Promise<void> =>
-        startData(kind).then((s) => void (alive ? (stop = s) : s()));
+        startData(kind, useSettings.getState().serverUrl).then((stopData) => {
+          const detachSession = attachSession();
+          const stopAll = () => {
+            detachSession();
+            stopData();
+          };
+          if (alive) stop = stopAll;
+          else stopAll();
+        });
       void boot(useSettings.getState().dataSource).catch((e) => {
         toast.error(`Data source failed: ${toErrorDto(e).message}`);
-        // Rust needs the desktop app; in a plain browser fall back to mock
-        if (useSettings.getState().dataSource !== "rust") return;
-        useSettings.getState().set({ dataSource: "mock" });
+        // Server / Rust unreachable: fall back to mock for this session only (not saved, so the
+        // next launch tries the chosen source again)
+        if (useSettings.getState().dataSource === "mock") return;
         return boot("mock");
       });
     };
@@ -74,6 +88,11 @@ export default function App() {
     return useBoards.persist.onFinishHydration(seedDefaultBoard);
   }, []);
 
+  // any board switch (tabs, ⌘1-9, ⌘K, new board) leaves the Portfolio page
+  useEffect(() => useBoards.subscribe((s, prev) => void (s.activeBoardId !== prev.activeBoardId && showBoard())), []);
+
+  const view = useUi((s) => s.view);
+
   return (
     <MotionConfig reducedMotion="user">
       <TooltipProvider delayDuration={300}>
@@ -81,31 +100,28 @@ export default function App() {
           <h1 className="sr-only">Desk</h1>
           {/* pl clears the macOS traffic lights (trafficLightPosition x=20) */}
           <div data-tauri-drag-region className="shrink-0 pr-4 pl-[100px]">
-            <TopNav />
+            <TopNav onCloseBoard={requestCloseBoard} />
           </div>
           <div className="min-h-0 flex-1 px-2 pb-2">
-            <div className="flex h-full overflow-hidden rounded-window bg-surface">
-              <DeskSidebar />
-              <div className="flex min-w-0 flex-1 flex-col gap-3 px-4 py-4">
-                <TabStrip onCloseBoard={requestCloseBoard} />
-                <Board />
-              </div>
+            <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-window bg-surface p-2">
+              {view === "portfolio" ? <PortfolioPage onBack={showBoard} /> : <Board />}
             </div>
           </div>
         </div>
 
         <CommandPalette />
         <WidgetPalette />
-        <SettingsSheet />
+        <SettingsModal />
         <Onboarding />
         <TouchIdDialog />
+        <UnlockDialog />
         <TradingHotkeyConfirm />
         <Toaster position="bottom-right" duration={4000} />
         <ConfirmDialog
           open={!!closingBoard}
           onOpenChange={(open) => !open && setClosingBoardId(null)}
           title={`Close ${closingBoard?.name ?? "board"}?`}
-          description="The board and its widget layout are deleted. Your sidebar and account are not affected."
+          description="The board and its widget layout are deleted. Your account and other boards are not affected."
           confirmLabel="Close board"
           onConfirm={() => closingBoardId && useBoards.getState().deleteBoard(closingBoardId)}
         />

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { groupLevels, withTotals } from "./book";
+import { groupLevels, inQuote, withTotals } from "./book";
 
 test("groupLevels merges venues at one price; largest contributor first", () => {
   const levels = [
@@ -23,4 +23,9 @@ test("groupLevels buckets to step: bids round down, asks up, best first", () => 
 test("withTotals accumulates from best", () => {
   const rows = withTotals(groupLevels([{ price: 1, size: 2, venue: "phoenix" }, { price: 2, size: 3, venue: "phoenix" }], 1, true));
   expect(rows.map((r) => r.total)).toEqual([2, 5]);
+});
+
+test("inQuote totals notional, not base size × best price", () => {
+  const rows = withTotals(inQuote(groupLevels([{ price: 10, size: 2, venue: "phoenix" }, { price: 20, size: 1, venue: "phoenix" }], 1, true)));
+  expect(rows.map((r) => r.total)).toEqual([20, 40]);
 });

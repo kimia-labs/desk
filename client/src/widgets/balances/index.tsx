@@ -94,7 +94,7 @@ function Stat({ label, value }: { label: string; value: string }) {
 const balances: WidgetModule<Config> = {
   type: "balances",
   title: "Balances",
-  group: "Account",
+  group: "Your activity",
   usesMarket: false,
   defaultConfig: {},
   defaultSize: { w: 4, h: 6 },

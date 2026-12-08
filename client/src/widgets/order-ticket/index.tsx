@@ -1,14 +1,12 @@
-import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 import { motion } from "motion/react";
 import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { playFill } from "@/lib/sound";
 import { WidgetEmpty } from "@/board/WidgetStates";
@@ -46,8 +44,32 @@ import { findMarket, useMarket } from "@/store/market";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
+import { AdvancedFields, LadderPreview } from "./AdvancedFields";
+import { AmountField, CheckField } from "./fields";
+import {
+  DEFAULT_DRAFT,
+  TYPE_INFO,
+  algoKind,
+  draftError,
+  isSplit,
+  isStop,
+  ladderAverage,
+  ladderFor,
+  reviewLeverage,
+  rungError,
+  previewRows,
+  summarizeBatch,
+  supportsPostOnly,
+  supportsTpsl,
+  typeLabel,
+  type AdvancedDraft,
+  type TicketType,
+} from "./orderTypes";
+import type { DesignerInputs } from "./designerDraft";
 import { RiskSizing } from "./RiskSizing";
 import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, type TpslLegs } from "./TpslSection";
+import { TypeMenu } from "./TypeMenu";
+import { useDesignerDraft } from "./useDesignerDraft";
 
 type Config = { market?: MarketRef };
 
@@ -76,8 +98,6 @@ type Flight = {
 };
 
 const STILL_CHECKING_MS = 10_000;
-const SHIFT_STEP_MULTIPLIER = 10;
-const ARROW_DIRECTION: Record<string, 1 | -1 | undefined> = { ArrowUp: 1, ArrowDown: -1 };
 const DEFAULT_LOT = 0.01;
 const SUBMIT_LONG = "skeuo bg-pos text-neutral-950 hover:bg-pos/90";
 const SUBMIT_SHORT = "skeuo bg-neg text-neutral-950 hover:bg-neg/90";
@@ -103,7 +123,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const now = useNow();
 
   const [isLong, setIsLong] = useState(true);
-  const [orderType, setOrderType] = useState<"market" | "limit">("market");
+  const [orderType, setOrderType] = useState<TicketType>("market");
+  const [draft, setDraft] = useState<AdvancedDraft>(DEFAULT_DRAFT);
+  const patchDraft = (patch: Partial<AdvancedDraft>) => setDraft((d) => ({ ...d, ...patch }));
   // limit price belongs to one market; switching market shows an empty field
   const [limit, setLimit] = useState({ marketId: "", value: "" });
   const [sizeInput, setSizeInput] = useState("");
@@ -137,11 +159,48 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     setHotkeySubmit(nonce);
   };
 
-  useTicketIntent({ id, config, link, market, setIsLong, setOrderType, setLimit, placePresetOrder });
+  /** Chart right-click: Click mode places right away, anything else prefills a limit. */
+  const applyChartPrice = (target: Market, price: number, nonce: number) => {
+    setLimit({ marketId: target.id, value: String(price) });
+    if (orderType !== "click") return setOrderType("limit");
+    if (draft.clickSide !== "auto") setIsLong(draft.clickSide === "buy");
+    setHotkeySubmit(nonce);
+  };
 
-  const isLimit = !isPrediction && orderType === "limit";
+  useTicketIntent({ id, config, link, market, setIsLong, applyChartPrice, placePresetOrder });
+
+  const type: TicketType = isPrediction ? "market" : orderType;
+  const route = TYPE_INFO[type].route;
   const limitPrice = limit.marketId === market.id ? Number(limit.value) || 0 : 0;
   const last = ticker?.last ?? 0;
+  const lot = market.lot ?? DEFAULT_LOT;
+  const minOrder = Math.max(lot, market.minSize ?? 0);
+  // taker side fills market orders; own side (touch) is where makers rest
+  const takerTop = isLong ? book?.asks[0]?.price : book?.bids[0]?.price;
+  const touch = (isLong ? book?.bids[0]?.price : book?.asks[0]?.price) ?? last;
+  let rungs: ReturnType<typeof ladderFor> = [];
+
+  /** Price used to size and estimate the order before any fill. */
+  function referencePrice(): number {
+    switch (type) {
+      case "limit":
+      case "click":
+        return limitPrice;
+      case "stop_limit":
+        return Number(draft.stopLimit) || 0;
+      case "stop_market":
+        return Number(draft.trigger) || 0;
+      case "scale": {
+        const a = Number(draft.priceA) || 0;
+        const b = Number(draft.priceB) || 0;
+        return a > 0 && b > 0 ? (a + b) / 2 : 0;
+      }
+      case "scale_side":
+        return touch;
+      default:
+        return takerTop ?? last;
+    }
+  }
 
   let quote: Quote;
   if (isPrediction) {
@@ -166,22 +225,26 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     };
   } else {
     const side: Side = isLong ? "long" : "short";
-    const top = isLong ? book?.asks[0]?.price : book?.bids[0]?.price;
-    const price = isLimit ? limitPrice : (top ?? last);
+    const orderSide = isLong ? "buy" : "sell";
+    const reference = referencePrice();
     const sizeNum = Number(sizeInput) || 0;
-    const size = unit === "base" ? sizeNum : price > 0 ? sizeNum / price : 0;
+    const size = unit === "base" ? sizeNum : reference > 0 ? sizeNum / reference : 0;
+    rungs = ladderFor(type, draft, { side: orderSide, size, quote: touch, tick: market.tick, lot, minOrder, venue: market.venue });
+    const price = ladderAverage(rungs) || reference;
     const notional = size * price;
     const fee = notional * TAKER_FEE;
     const margin = reduceOnly ? 0 : marginFor(notional, leverage);
+    const verb = route === "single" ? "" : `${TYPE_INFO[type].name} `;
     quote = {
       side,
       price,
       size,
       cost: margin + fee,
       fee,
-      label: `${isLong ? "Long" : "Short"}${size > 0 ? ` ${trim(size)}` : ""} ${market.symbol}`,
+      label: `${verb}${isLong ? "Long" : "Short"}${size > 0 ? ` ${trim(size)}` : ""} ${market.symbol}`,
       rows: [
-        ["Est. entry", price > 0 ? formatNumber(price, market.decimals) : "—"],
+        [rungs.length ? "Avg price" : "Est. entry", price > 0 ? formatNumber(price, market.decimals) : "—"],
+        ...previewRows(type, draft, { size, lot, quote: touch, side: orderSide, symbol: market.symbol, decimals: market.decimals }),
         ["Est. liq.", price > 0 && !reduceOnly ? formatNumber(estLiq(price, side, leverage), market.decimals) : "—"],
         ["Fee", formatUsd(fee)],
         ["Margin req.", formatUsd(margin)],
@@ -192,7 +255,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const perpSide: PerpSide = isLong ? "long" : "short";
   const priceDecimals = stepDecimals(market.tick, market.decimals);
   // legs apply only while the section is visible and open (what you see is what gets sent)
-  const hasTpsl = !isPrediction && !reduceOnly && tpsl.open;
+  const hasTpsl = !isPrediction && !reduceOnly && tpsl.open && supportsTpsl(type);
   const legs: TpslLegs = hasTpsl ? resolveLegs(tpsl, quote.price, perpSide) : {};
   const tpslErrors = validateTpsl({ entry: quote.price, side: perpSide, ...legs });
   const tpslError = tpslErrors.takeProfit ?? tpslErrors.stopLoss;
@@ -209,8 +272,15 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     // ticket only buys predictions; perps may still reduce
     if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return isPrediction ? "Buying not available in your region" : "Not available in your region";
     if (busyUntil > now) return `Busy, retrying in ${Math.ceil((busyUntil - now) / 1000)}s`;
-    if (isLimit && limitPrice <= 0) return "Enter a limit price";
+    if (type === "click" && limitPrice <= 0) return "Right-click the chart to place";
+    if (type === "limit" && limitPrice <= 0) return "Enter a limit price";
+    if (isStop(type) && market.venue === "phoenix") return "Phoenix has no stop orders";
     if (quote.size <= 0) return isPrediction ? "Enter an amount" : "Enter a size";
+    const typeError = isPrediction ? null : draftError(type, draft, { venue: market.venue, size: quote.size, minOrder, side: isLong ? "buy" : "sell", last });
+    if (typeError) return typeError;
+    const rungsError = rungError(rungs, minOrder);
+    if (rungsError) return rungsError;
+    if (type === "scale" && rungs.length === 0) return "Ladder isn't ready";
     if (isPrediction && Number(amountInput) < PREDICT_MIN_USD) return `Minimum ${formatUsd(PREDICT_MIN_USD, 0)}`;
     if (reduceOnly && reducible < 0) return "No position to reduce";
     if (reduceOnly && quote.size > positions[reducible].size) return "Size exceeds position";
@@ -218,6 +288,27 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (insufficient(quote.cost, availableUsd)) return isPrediction ? "Insufficient balance" : "Insufficient margin";
     return null;
   }
+
+  const applyDesigned = (next: DesignerInputs) => {
+    setIsLong(next.isLong);
+    setLimit({ marketId: market.id, value: next.limit });
+    setDraft(next.draft);
+    setTpsl(next.tpsl);
+  };
+  const designer = useDesignerDraft({
+    id,
+    marketId: market.id,
+    isEnabled: !isPrediction,
+    inputs: { type, isLong, limit: limit.marketId === market.id ? limit.value : "", draft, tpsl },
+    source: { type, isLong, limitPrice, draft, legs, entry: quote.price, touch },
+    ctx: { last, touch, decimals: priceDecimals },
+    label: quote.label,
+    reason,
+    rungs: rungs.map((r) => r.price),
+    apply: applyDesigned,
+    // the hotkey path: same submit, and it says why when blocked
+    submit: () => setHotkeySubmit(Date.now()),
+  });
 
   const describe = `${quote.label}${isPrediction ? "" : ` ${market.name}`} on ${VENUE_LABEL[market.venue]}`;
 
@@ -236,6 +327,19 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       toast.info("Touch ID cancelled");
       return;
     }
+    designer.end();
+    if (route === "single") return sendSingle();
+    setFlight({ clientId: "", venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size });
+    try {
+      await (route === "batch" ? sendScale() : sendAlgo());
+    } catch (e) {
+      onError(toErrorDto(e));
+    } finally {
+      settle();
+    }
+  }
+
+  async function sendSingle() {
     // one clientId per click: the venue (and orderStatus) dedupe on it
     const order = buildOrder(crypto.randomUUID());
     const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size };
@@ -249,6 +353,36 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       settle();
       onError(err);
     }
+  }
+
+  /** Scale: every rung in one placeOrders call; unconfirmed rungs are checked once, never re-sent. */
+  async function sendScale() {
+    const orders = rungs.map((r) => limitRequest(r.price, r.size));
+    const ids = orders.map((o) => o.clientId);
+    const batch = summarizeBatch(await source.placeOrders(market.venue, orders), ids);
+    const checks = await Promise.allSettled(batch.unknownIds.map((clientId) => source.orderStatus(market.venue, clientId)));
+    const landed = checks.filter((c) => c.status === "fulfilled" && c.value).length;
+    const unconfirmed = checks.filter((c) => c.status === "rejected").length;
+    const placed = batch.placed + landed;
+    if (placed === 0 && unconfirmed === 0 && batch.firstError) return onError(batch.firstError);
+    const failed = orders.length - placed - unconfirmed;
+    const parts = [`Scale: ${placed} / ${orders.length} placed · ${describe}`];
+    if (failed > 0) parts.push(`${failed} failed${batch.firstError ? ` (${batch.firstError.message})` : ""}`);
+    if (unconfirmed > 0) parts.push(`${unconfirmed} unconfirmed: check Open orders before placing again`);
+    const level = placed === orders.length ? "success" : "warning";
+    toast[level](parts.join(". "), level === "warning" ? { duration: Infinity } : undefined);
+  }
+
+  async function sendAlgo() {
+    await source.algoStart({
+      venue: market.venue,
+      symbol: market.symbol,
+      side: isLong ? "buy" : "sell",
+      size: decimal(quote.size, stepDecimals(lot, 6)),
+      reduceOnly,
+      kind: algoKind(type, draft),
+    });
+    toast.success(`Started ${describe}. Track it in the Algos widget.`);
   }
 
   /** Manual only: ask the venue what became of the unconfirmed order. */
@@ -311,10 +445,35 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   }
 
   /** Wire order (crates/model OrderRequest): decimal strings. */
+  function orderKind(): OrderRequest["kind"] {
+    switch (type) {
+      case "limit":
+      case "click":
+        return { type: "limit", price: decimal(limitPrice, priceDecimals), tif: draft.postOnly ? "post_only" : "gtc" };
+      case "stop_limit":
+        return { type: "stop", triggerPrice: decimal(Number(draft.trigger), priceDecimals), limitPrice: decimal(Number(draft.stopLimit), priceDecimals) };
+      case "stop_market":
+        return { type: "stop", triggerPrice: decimal(Number(draft.trigger), priceDecimals), limitPrice: null };
+      default:
+        return { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS };
+    }
+  }
+
+  /** One Scale rung: its own client id, the ticket's side, reduce, leverage and post-only. */
+  function limitRequest(price: number, size: number): OrderRequest {
+    return {
+      clientId: crypto.randomUUID(),
+      symbol: market.symbol,
+      side: isLong ? "buy" : "sell",
+      kind: { type: "limit", price: decimal(price, priceDecimals), tif: draft.postOnly ? "post_only" : "gtc" },
+      size: { unit: "base", value: decimal(size, stepDecimals(lot, 6)) },
+      reduceOnly,
+      leverage,
+    };
+  }
+
   function buildOrder(clientId: string): OrderRequest {
-    const kind: OrderRequest["kind"] = isLimit
-      ? { type: "limit", price: decimal(limitPrice, market.decimals), tif: "gtc" }
-      : { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS };
+    const kind = orderKind();
     if (isPrediction) {
       return {
         clientId,
@@ -345,7 +504,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       const r = needsReview(
         isPrediction
           ? { kind: "prediction", amountUsd: Number(amountInput) || 0 }
-          : { kind: "perp", notional: quote.size * quote.price, leverage, reduceOnly },
+          : { kind: "perp", notional: quote.size * quote.price, leverage: reviewLeverage(type, leverage), reduceOnly },
         availableUsd,
         { confirmOrders, largeOrderPct },
       );
@@ -383,7 +542,6 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     const notional = (available * pct) / 100 / (1 / leverage + TAKER_FEE);
     setSizeInput(unit === "base" ? trim(notional / quote.price) : trim(notional, 2));
   };
-  const lot = market.lot ?? DEFAULT_LOT;
   const presetChips = sizePresets.values.map((value) => ({
     label: sizePresets.unit === "usd" ? `$${formatNumber(value, stepDecimals(value, 0))}` : `${value} ${market.symbol}`,
     onClick: () => applyPreset(value),
@@ -407,6 +565,14 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const addAmount = (usd: number) => setAmountInput(trim((Number(amountInput) || 0) + usd, 2));
   const maxAmount = () => setAmountInput(trim(Math.max(0, available / (1 + PREDICT_FEE)), 2));
   const canTrade = wallet.kind === "key";
+  const sizeLabel = type === "click" ? "Size each" : isSplit(type) ? "Total size" : "Size";
+  const touchName = isLong ? "Best bid" : "Best ask";
+  /** Best Bid/Ask: rest at the touch on your own side, post-only so it never takes. */
+  const restAtTouch = () => {
+    if (!(touch > 0)) return;
+    setLimit({ marketId: market.id, value: decimal(touch, priceDecimals) });
+    patchDraft({ postOnly: true });
+  };
 
   return (
     <div
@@ -426,19 +592,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         ]}
       />
 
-      {!isPrediction && (
-        <Segmented
-          label="Order type"
-          value={orderType}
-          onChange={(v) => setOrderType(v as "market" | "limit")}
-          items={[
-            { value: "market", label: "Market" },
-            { value: "limit", label: "Limit" },
-          ]}
-        />
-      )}
+      {!isPrediction && <TypeMenu value={orderType} onChange={setOrderType} />}
 
-      {isLimit && (
+      {type === "limit" && (
         <AmountField
           id={`${id}-price`}
           label="Limit price"
@@ -447,8 +603,11 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           onChange={(v) => setLimit({ marketId: market.id, value: v })}
           step={market.tick}
           suffix={<span className="text-muted-foreground">USD</span>}
+          chips={[{ label: touchName, onClick: restAtTouch }]}
         />
       )}
+
+      {!isPrediction && <AdvancedFields id={id} type={type} draft={draft} onChange={patchDraft} />}
 
       {isPrediction ? (
         <AmountField
@@ -469,7 +628,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         <>
           <AmountField
             id={`${id}-size`}
-            label="Size"
+            label={sizeLabel}
             aside={canTrade && availableUsd !== undefined ? `Available ${formatUsd(available)}` : undefined}
             value={sizeInput}
             placeholder="0"
@@ -498,27 +657,36 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             step={1}
             thumbTabIndex={-1}
           />
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Label htmlFor={`${id}-lev`} className="text-[12px] font-normal text-muted-foreground">
-                Leverage
-              </Label>
-              <Select value={String(leverage)} onValueChange={(v) => setLeverage(Number(v))}>
-                <SelectTrigger id={`${id}-lev`} size="sm" className="font-mono">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {LEVERAGES.map((l) => (
-                    <SelectItem key={l} value={String(l)} className="font-mono">
-                      {l}x
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* algos trade at the venue's current leverage (AlgoSpec carries none) */}
+            {route === "algo" ? (
+              <span className="text-[11px] text-muted-foreground">Venue leverage</span>
+            ) : (
+              <div className="flex items-center gap-2">
+                <Label htmlFor={`${id}-lev`} className="text-[12px] font-normal text-muted-foreground">
+                  Leverage
+                </Label>
+                <Select value={String(leverage)} onValueChange={(v) => setLeverage(Number(v))}>
+                  <SelectTrigger id={`${id}-lev`} size="sm" className="font-mono">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {LEVERAGES.map((l) => (
+                      <SelectItem key={l} value={String(l)} className="font-mono">
+                        {l}x
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            <div className="flex items-center gap-3">
+              {supportsPostOnly(type) && <CheckField id={`${id}-post`} label="Post" checked={draft.postOnly} onChange={(postOnly) => patchDraft({ postOnly })} />}
+              <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
             </div>
-            <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
           </div>
-          {!reduceOnly && (
+          <LadderPreview rungs={rungs} decimals={market.decimals} symbol={market.symbol} />
+          {!reduceOnly && supportsTpsl(type) && (
             <TpslSection id={id} draft={tpsl} onChange={setTpsl} entry={quote.price} side={perpSide} decimals={market.decimals} errors={tpslErrors}>
               <RiskSizing id={`${id}-risk`} entry={quote.price} available={available} lot={lot} symbol={market.symbol} onApply={applyRiskSize} />
             </TpslSection>
@@ -577,9 +745,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           <dl className="flex flex-col gap-1.5 text-[12px]">
             <div className="flex justify-between">
               <dt className="text-muted-foreground">Type</dt>
-              <dd>{isLimit ? "Limit" : "Market"}</dd>
+              <dd>{typeLabel(type)}</dd>
             </div>
-            {!isPrediction && (
+            {!isPrediction && route !== "algo" && (
               <div className="flex justify-between">
                 <dt className="text-muted-foreground">Leverage</dt>
                 <dd className="font-mono">{leverage}x</dd>
@@ -723,13 +891,12 @@ function useTicketIntent(p: {
   link: LinkColor;
   market: Market;
   setIsLong: (v: boolean) => void;
-  setOrderType: (v: "market" | "limit") => void;
-  setLimit: (v: { marketId: string; value: string }) => void;
+  applyChartPrice: (target: Market, price: number, nonce: number) => void;
   placePresetOrder: (presetIndex: number, nonce: number) => void;
 }) {
   const intent = useUi((s) => s.ticketIntent);
   const seen = useRef(intent?.nonce);
-  const { id, config, link, market, setIsLong, setOrderType, setLimit, placePresetOrder } = p;
+  const { id, config, link, market, setIsLong, applyChartPrice, placePresetOrder } = p;
 
   useEffect(() => {
     if (!intent || intent.nonce === seen.current) return;
@@ -745,9 +912,8 @@ function useTicketIntent(p: {
     if (intent.price === undefined) return;
     const target = intent.market ? findMarket(intent.market) : market;
     if (!target || target.kind === "prediction") return;
-    setOrderType("limit");
-    setLimit({ marketId: target.id, value: String(intent.price) });
-  }, [intent, id, config, link, market, setIsLong, setOrderType, setLimit, placePresetOrder]);
+    applyChartPrice(target, intent.price, intent.nonce);
+  }, [intent, id, config, link, market, setIsLong, applyChartPrice, placePresetOrder]);
 }
 
 /** Big Long/Short (Yes/No) buttons with live price; active side slides and lifts (skeuo). */
@@ -798,127 +964,10 @@ function SideToggle({
   );
 }
 
-function Segmented({
-  label,
-  value,
-  onChange,
-  items,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  items: { value: string; label: string }[];
-}) {
-  return (
-    <ToggleGroup
-      type="single"
-      aria-label={label}
-      value={value}
-      onValueChange={(v) => v && onChange(v)}
-      spacing={0}
-      className="w-full rounded-control bg-background/40 p-0.5"
-    >
-      {items.map((item) => (
-        <ToggleGroupItem
-          key={item.value}
-          value={item.value}
-          size="sm"
-          className="flex-1 rounded-[8px]! text-[12px] text-muted-foreground data-[state=on]:bg-panel-2 data-[state=on]:text-foreground"
-        >
-          {item.label}
-        </ToggleGroupItem>
-      ))}
-    </ToggleGroup>
-  );
-}
-
-/** Label row + large numeric input with suffix + optional quick-fill chips. */
-function AmountField({
-  id,
-  label,
-  aside,
-  value,
-  placeholder,
-  onChange,
-  step,
-  suffix,
-  chips,
-}: {
-  id: string;
-  label: string;
-  aside?: string;
-  value: string;
-  placeholder: string;
-  onChange: (v: string) => void;
-  /** ↑/↓ increment (tick or lot) */
-  step: number;
-  suffix: ReactNode;
-  chips?: { label: string; onClick: () => void }[];
-}) {
-  function onArrow(e: KeyboardEvent<HTMLInputElement>) {
-    const direction = ARROW_DIRECTION[e.key];
-    if (!direction) return;
-    e.preventDefault();
-    const delta = direction * step * (e.shiftKey ? SHIFT_STEP_MULTIPLIER : 1);
-    const snapped = Math.round((Number(value) || 0) / step) * step;
-    onChange(Math.max(0, snapped + delta).toFixed(stepDecimals(step, 0)));
-  }
-
-  return (
-    <div className="flex flex-col gap-1.5">
-      <div className="flex items-baseline justify-between">
-        <Label htmlFor={id} className="text-[12px] font-normal text-muted-foreground">
-          {label}
-        </Label>
-        {aside && <span className="font-mono text-[11px] text-muted-foreground">{aside}</span>}
-      </div>
-      <div className="flex h-12 items-center gap-2 rounded-control bg-background/40 px-3 ring-ring/50 focus-within:ring-2">
-        <input
-          id={id}
-          inputMode="decimal"
-          autoComplete="off"
-          placeholder={placeholder}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={onArrow}
-          className="min-w-0 flex-1 bg-transparent font-mono text-[18px] outline-none placeholder:text-faint"
-        />
-        {suffix}
-      </div>
-      {chips ? (
-        <div className="grid grid-cols-4 gap-1">
-          {chips.map((c) => (
-            <button
-              key={c.label}
-              type="button"
-              tabIndex={-1}
-              onClick={c.onClick}
-              className="h-7 truncate rounded-md bg-background/40 px-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-panel-2 hover:text-foreground"
-            >
-              {c.label}
-            </button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function CheckField({ id, label, checked, onChange }: { id: string; label: string; checked: boolean; onChange: (v: boolean) => void }) {
-  return (
-    <div className="flex items-center gap-2">
-      <Checkbox id={id} checked={checked} onCheckedChange={(v) => onChange(v === true)} />
-      <Label htmlFor={id} className="text-[12px] font-normal">
-        {label}
-      </Label>
-    </div>
-  );
-}
-
 const orderTicket: WidgetModule<Config> = {
   type: "order-ticket",
   title: "Order ticket",
-  group: "Trading",
+  group: "Place trades",
   usesMarket: true,
   supports: () => true,
   defaultConfig: { market: { symbol: "SOL", venue: "phoenix" } },

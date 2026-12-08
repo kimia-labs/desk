@@ -18,7 +18,7 @@ function OpenOrders() {
 const openOrders: WidgetModule<Record<string, never>> = {
   type: "open-orders",
   title: "Open orders",
-  group: "Account",
+  group: "Your activity",
   usesMarket: false,
   defaultConfig: {},
   defaultSize: { w: 8, h: 5 },

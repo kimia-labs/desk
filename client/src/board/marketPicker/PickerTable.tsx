@@ -1,0 +1,167 @@
+import { useEffect, useRef } from "react";
+import { IconArrowDown, IconArrowUp, IconStar, IconStarFilled } from "@tabler/icons-react";
+import { formatCents, formatCompactUsd, formatNumber, formatPct } from "@/lib/format";
+import { cn } from "@/lib/utils";
+import { VENUE_LABEL, type Market, type MarketRef } from "@/model";
+import { changeAbs, type PickerRow, type Sort, type SortKey } from "./pickerRows";
+
+const COLUMNS: { key: SortKey; label: string }[] = [
+  { key: "market", label: "Market" },
+  { key: "last", label: "Last Price" },
+  { key: "change", label: "24h Change" },
+  { key: "funding", label: "8h Funding" },
+  { key: "volume", label: "Volume" },
+  { key: "oi", label: "Open Interest" },
+];
+const FUNDING_DECIMALS = 4;
+const NUM = "px-2 text-right font-mono tabular-nums whitespace-nowrap";
+const NONE = "—";
+const MINUS = "−";
+
+export type Support = (market: Market) => true | string;
+
+/** true, or why the widget can't show this row (merged rows are offered only when supported). */
+export const rowSupport = (row: PickerRow, supports?: Support) => (row.market && supports ? supports(row.market) : true);
+
+type Props = {
+  rows: PickerRow[];
+  sort: Sort;
+  onSort: (key: SortKey) => void;
+  highlighted: number;
+  onHighlight: (index: number) => void;
+  current?: MarketRef;
+  supports?: Support;
+  favorites: string[];
+  onToggleFavorite: (key: string) => void;
+  onPick: (row: PickerRow) => void;
+};
+
+export function PickerTable({ rows, sort, onSort, highlighted, onHighlight, current, supports, favorites, onToggleFavorite, onPick }: Props) {
+  const body = useRef<HTMLTableSectionElement>(null);
+  useEffect(() => {
+    body.current?.querySelector(`[data-index="${highlighted}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [highlighted]);
+
+  return (
+    <table className="w-full text-[12px]">
+      <thead className="sticky top-0 z-10 bg-popover">
+        <tr className="border-b border-line">
+          {COLUMNS.map((c) => (
+            <SortHeader key={c.key} column={c} sort={sort} onSort={onSort} />
+          ))}
+        </tr>
+      </thead>
+      <tbody ref={body}>
+        {rows.map((row, i) => (
+          <MarketRow
+            key={row.key}
+            row={row}
+            index={i}
+            support={rowSupport(row, supports)}
+            active={i === highlighted}
+            current={current?.venue === row.ref.venue && current.symbol === row.ref.symbol}
+            favorite={favorites.includes(row.key)}
+            onHighlight={onHighlight}
+            onToggleFavorite={onToggleFavorite}
+            onPick={onPick}
+          />
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+type HeaderProps = { column: (typeof COLUMNS)[number]; sort: Sort; onSort: (key: SortKey) => void };
+
+function SortHeader({ column, sort, onSort }: HeaderProps) {
+  const sorted = sort?.key === column.key;
+  const Arrow = sort?.desc ? IconArrowDown : IconArrowUp;
+  return (
+    <th
+      aria-sort={sorted ? (sort.desc ? "descending" : "ascending") : undefined}
+      className={cn("px-2 py-1.5 font-normal whitespace-nowrap text-muted-foreground", column.key === "market" ? "text-left" : "text-right")}
+    >
+      <button type="button" tabIndex={-1} onClick={() => onSort(column.key)} className="inline-flex items-center gap-0.5 hover:text-foreground">
+        {column.label}
+        {sorted && <Arrow className="h-3 w-3" aria-hidden />}
+      </button>
+    </th>
+  );
+}
+
+type RowProps = {
+  row: PickerRow;
+  index: number;
+  support: true | string;
+  active: boolean;
+  current: boolean;
+  favorite: boolean;
+  onHighlight: (index: number) => void;
+  onToggleFavorite: (key: string) => void;
+  onPick: (row: PickerRow) => void;
+};
+
+function MarketRow({ row, index, support, active, current, favorite, onHighlight, onToggleFavorite, onPick }: RowProps) {
+  const disabled = support !== true;
+  const { market, metrics } = row;
+  return (
+    <tr
+      data-index={index}
+      aria-selected={active}
+      aria-disabled={disabled}
+      title={disabled ? support : undefined}
+      onMouseMove={() => !active && onHighlight(index)}
+      onClick={() => !disabled && onPick(row)}
+      className={cn("h-[var(--row-h)] cursor-pointer", active && "bg-panel-2", current && "font-semibold", disabled && "cursor-default opacity-50")}
+    >
+      <td className="px-2">
+        <MarketCell row={row} favorite={favorite} reason={disabled ? support : undefined} onToggleFavorite={onToggleFavorite} />
+      </td>
+      <td className={NUM}>{metrics.last === undefined || !market ? NONE : formatPrice(market, metrics.last)}</td>
+      <td className={NUM}>{market && metrics.last !== undefined && metrics.change !== undefined ? <Change market={market} last={metrics.last} change={metrics.change} /> : NONE}</td>
+      <td className={NUM}>{metrics.funding === undefined ? NONE : formatPct(metrics.funding, FUNDING_DECIMALS)}</td>
+      <td className={NUM}>{metrics.volume === undefined ? NONE : formatCompactUsd(metrics.volume)}</td>
+      <td className={NUM}>{metrics.oi === undefined ? NONE : formatCompactUsd(metrics.oi)}</td>
+    </tr>
+  );
+}
+
+type MarketCellProps = { row: PickerRow; favorite: boolean; reason?: string; onToggleFavorite: (key: string) => void };
+
+function MarketCell({ row, favorite, reason, onToggleFavorite }: MarketCellProps) {
+  const { market } = row;
+  const Star = favorite ? IconStarFilled : IconStar;
+  const toggle = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    onToggleFavorite(row.key);
+  };
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <button type="button" tabIndex={-1} onClick={toggle} aria-label={favorite ? "Remove favorite" : "Add favorite"} aria-pressed={favorite}>
+        <Star className={cn("h-3.5 w-3.5", favorite ? "text-warn" : "text-faint hover:text-foreground")} aria-hidden />
+      </button>
+      <span className="max-w-[24ch] truncate">{market?.name ?? `${row.symbol} · Merged`}</span>
+      {market?.maxLeverage ? <Tag className="bg-up/15 font-mono font-medium text-up">{market.maxLeverage}x</Tag> : null}
+      <Tag className="text-faint">{market ? VENUE_LABEL[market.venue].toLowerCase() : "merged"}</Tag>
+      {reason && <span className="truncate text-[11px] text-faint">{reason}</span>}
+    </div>
+  );
+}
+
+function Tag({ className, children }: { className?: string; children: React.ReactNode }) {
+  return <span className={cn("shrink-0 rounded px-1 text-[10px] leading-4", className)}>{children}</span>;
+}
+
+/** Signed abs move / percent, coloured by direction. */
+function Change({ market, last, change }: { market: Market; last: number; change: number }) {
+  const abs = changeAbs(last, change);
+  const sign = abs < 0 ? MINUS : "+";
+  return (
+    <span className={change >= 0 ? "text-pos" : "text-neg"}>
+      {sign}
+      {formatPrice(market, Math.abs(abs))} / {formatPct(change)}
+    </span>
+  );
+}
+
+const formatPrice = (market: Market, price: number) => (market.kind === "prediction" ? formatCents(price) : formatNumber(price, market.decimals));
