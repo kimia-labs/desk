@@ -1,0 +1,22 @@
+Kimia Desk
+
+Backtests run on a bundled Python runtime (Contents/Resources/python). Each package's full
+licence text ships with it, in its *.dist-info folder; Python's in lib/python3.13/LICENSE.txt.
+
+Powered by PyneSys (https://pynesys.io)
+
+--------------------------------------------------------------------------
+PyneCore (pynesys-pynecore), Apache License 2.0
+--------------------------------------------------------------------------
+PyneCore
+Copyright 2024-2026 PYNESYS LLC (https://pynesys.io)
+
+This product includes software developed by PYNESYS LLC.
+
+--------------------------------------------------------------------------
+Other bundled software
+--------------------------------------------------------------------------
+CPython 3.13 (python-build-standalone)  Python Software Foundation License
+numpy                                   BSD-3-Clause (and 0BSD, MIT, Zlib, CC0-1.0 parts)
+pandas                                  BSD-3-Clause
+python-dateutil                         BSD-3-Clause

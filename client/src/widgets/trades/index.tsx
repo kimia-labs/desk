@@ -29,7 +29,7 @@ function Rows({ market, pick, empty }: { market: Market; pick: "trades" | "liqui
   if (!rows.length) return <WidgetEmpty message={empty} />;
   return (
     <div className="h-full overflow-auto">
-      <table className="w-full text-[12px]">
+      <table className="w-full table-fixed text-[12px]">
         <thead className="sticky top-0 border-b border-line bg-panel">
           <tr>
             <th className={cn(th, "text-left")}>Price</th>

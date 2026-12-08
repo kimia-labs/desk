@@ -1,15 +1,15 @@
-//! `Venue::run`: no WS/SSE exists, so each subscription is polled on its own cadence through the
-//! shared priority-scheduled budget. Errors back off per subscription; no success for the
+//! Account polling (Jupiter has no WS/SSE): each subscription is polled on its own cadence
+//! through the shared priority-scheduled budget. Errors back off per subscription; no success for the
 //! staleness budget → `Status::Stale`, next success → `Status::Ok`.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use desk_model::{Error, Event, Market, Result, Subscription, Venue, VenueId, VenueStatus};
+use desk_model::{Error, Event, Result, Subscription, Venue, VenueId, VenueStatus};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::{JupPredict, api, http::now_ms};
+use crate::JupPredict;
 
 /// Base cadence at 1 rps; scaled up when the budget is smaller (keyless 0.5 rps → ×2).
 fn period(sub: &Subscription) -> Duration {
@@ -50,32 +50,12 @@ pub(crate) fn backoff(errors: u32) -> Duration {
     Duration::from_secs(1u64 << errors.clamp(1, 6)).min(Duration::from_secs(60))
 }
 
+/// Market subscriptions never reach this loop (they stream from Polymarket, see `data.rs`).
 async fn fetch(v: &JupPredict, sub: &Subscription) -> Result<Option<Event>> {
-    Ok(Some(match sub {
-        Subscription::Ticker { symbol } => Event::Ticker(v.ticker(symbol).await?),
-        Subscription::Book { symbol } => Event::Book {
-            market_id: Market::make_id(VenueId::JupiterPredict, symbol),
-            book: v.book(symbol).await?,
-        },
-        Subscription::Account { owner } => Event::Account(v.account(owner).await?),
-        Subscription::Trades { .. } => return Ok(None),
-        Subscription::Candles { symbol, interval } => {
-            let step = api::interval_secs(interval).unwrap_or(300);
-            let now = now_ms() / 1000;
-            let Some(candle) = v
-                .candles(symbol, interval, now - 2 * step, now)
-                .await?
-                .pop()
-            else {
-                return Ok(None);
-            };
-            Event::Candle {
-                market_id: Market::make_id(VenueId::JupiterPredict, symbol),
-                interval: interval.clone(),
-                candle,
-            }
-        }
-    }))
+    Ok(match sub {
+        Subscription::Account { owner } => Some(Event::Account(v.account(owner).await?)),
+        _ => None,
+    })
 }
 
 pub(crate) async fn run(

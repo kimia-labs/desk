@@ -1,6 +1,8 @@
 mod app;
+mod backtests;
 mod commands;
 mod dto;
+mod equity;
 #[cfg(target_os = "macos")]
 mod lifecycle;
 #[cfg(test)]
@@ -13,10 +15,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use desk_jup_predict::JupPredict;
-use desk_model::{Decimal, Pubkey, Result, Signer, Venue};
+use desk_model::{
+    Decimal, OrderSide, PredictionQuote, Pubkey, Result, Side, SignPurpose, Signer, Size, Venue,
+};
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use app::{App, Setup};
 
@@ -32,6 +36,24 @@ fn rpc_url() -> String {
             );
             PUBLIC_RPC.to_owned()
         }
+    }
+}
+
+/// Pacifica's instruction type → the Solana one Phoenix's send path takes.
+fn solana_ix(ix: &desk_pacifica::Instruction) -> desk_phoenix::Instruction {
+    let pk = |p: &Pubkey| desk_phoenix::tx::spk(p);
+    desk_phoenix::Instruction {
+        program_id: pk(&ix.program_id),
+        accounts: ix
+            .accounts
+            .iter()
+            .map(|a| desk_phoenix::AccountMeta {
+                pubkey: pk(&a.pubkey),
+                is_signer: a.is_signer,
+                is_writable: a.is_writable,
+            })
+            .collect(),
+        data: ix.data.clone(),
     }
 }
 
@@ -64,11 +86,33 @@ impl Setup for Live {
     async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()> {
         self.pacifica.withdraw(main, amount).await
     }
+    async fn pacifica_deposit(&self, main: &dyn Signer, amount: Decimal) -> Result<String> {
+        let ixs = [solana_ix(
+            &self.pacifica.deposit_instruction(&main.pubkey(), amount)?,
+        )];
+        let no_journal = async |_: &str, _: u64| Ok(());
+        let (sig, _) = (self.phoenix)
+            .submit(&ixs, main, SignPurpose::Deposit, no_journal)
+            .await?;
+        Ok(sig)
+    }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         self.pacifica.set_main_account(main);
     }
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>> {
         self.jupiter.claim(position, main).await
+    }
+    async fn wallet_balances(&self, owner: &Pubkey) -> Result<(f64, f64)> {
+        self.jupiter.wallet_balances(owner).await
+    }
+    async fn jupiter_quote(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        outcome: Side,
+        size: &Size,
+    ) -> Result<PredictionQuote> {
+        self.jupiter.quote(symbol, side, outcome, size).await
     }
 }
 
@@ -97,9 +141,26 @@ fn build_app(dir: PathBuf) -> Arc<App> {
             phoenix,
             jupiter,
         }),
-        desk_signer::Keystore::keychain(),
+        key_stores(&dir),
         dir,
     )
+}
+
+/// The encrypted wallet file, plus the Keychain wallet when one was made before it (until
+/// the user moves it). A wallet already in the file always wins.
+fn key_stores(dir: &std::path::Path) -> app::KeyStores {
+    use desk_signer::{FileVault, KeychainVault, Keystore, MAIN, SystemClock};
+    let file = FileVault::open(dir.join("wallet.vault"), Box::new(KeychainVault::new()))
+        .unwrap_or_else(|e| panic!("wallet file unusable: {e}"));
+    let file_keys = Keystore::new(Box::new(file.clone()), Box::new(SystemClock));
+    let legacy = Keystore::keychain();
+    let has = |ks: &Keystore| ks.has_pubkey(MAIN).unwrap_or(false);
+    let legacy = (!has(&file_keys) && has(&legacy)).then_some(legacy);
+    app::KeyStores {
+        file,
+        file_keys,
+        legacy,
+    }
 }
 
 fn init_tracing() {
@@ -120,6 +181,8 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            let python = backtests::python_path(&app.path().resource_dir()?);
+            app.manage(backtests::Backtests::new(&dir, python));
             let core = build_app(dir);
             let c = core.clone();
             tauri::async_runtime::spawn(async move { c.start() });
@@ -131,6 +194,12 @@ pub fn run() {
                     c.lock();
                 });
             }
+            let handle = app.handle().clone();
+            core.on_session_locked(move || {
+                if let Err(e) = handle.emit("session-locked", ()) {
+                    tracing::warn!(error = %e, "session-locked event not sent");
+                }
+            });
             app.manage(core);
             let news = Arc::new(desk_news::News::new(desk_news::Config {
                 // build-time like HELIUS_RPC_URL; absent = RSS only
@@ -147,34 +216,69 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::stream_open,
             commands::stream_set,
+            commands::venue_restart,
             commands::markets,
             commands::tickers,
             commands::events,
             commands::book,
             commands::candles,
+            commands::funding_history,
             commands::news,
             commands::calendar,
             commands::account,
             commands::fills,
             commands::desk,
+            commands::equity_history,
             commands::place_order,
+            commands::place_orders,
+            commands::algo_start,
+            commands::algo_pause,
+            commands::algo_resume,
+            commands::algo_cancel,
+            commands::algo_list,
             commands::cancel_order,
+            commands::set_position_tpsl,
+            commands::cancel_all,
             commands::order_status,
             commands::wallet_status,
             commands::wallet_create,
             commands::wallet_import,
             commands::wallet_watch,
             commands::wallet_export,
+            commands::wallet_disconnect,
             commands::wallet_delete,
+            commands::wallet_balances,
+            commands::wallet_change_password,
+            commands::wallet_set_touch_id,
+            commands::wallet_migrate,
+            commands::session_confirm,
             commands::security_get,
             commands::security_set,
+            commands::session_unlock,
+            commands::session_lock,
+            commands::session_status,
+            commands::session_activity,
             commands::phoenix_register,
             commands::phoenix_deposit,
             commands::phoenix_withdraw,
             commands::pacifica_bind_agent,
             commands::pacifica_claim_access,
             commands::pacifica_withdraw,
+            commands::pacifica_deposit,
             commands::jupiter_claim,
+            commands::prediction_quote,
+            commands::backtest_run,
+            commands::backtest_cancel,
+            commands::backtest_runs,
+            commands::backtest_result,
+            commands::strategies,
+            commands::strategy_read,
+            commands::strategy_write,
+            commands::strategy_delete,
+            commands::strategy_open_external,
+            commands::strategy_watch,
+            commands::strategy_unwatch,
+            commands::backtest_window_open,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

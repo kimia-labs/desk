@@ -1,4 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { BacktestEvent } from "@/gen";
 import type { StreamEvent } from "@/model";
 import { toErrorDto, type DataSource } from "./source";
 
@@ -21,38 +23,92 @@ export const tauriSource: DataSource = {
   events: () => call("events"),
   book: (venue, symbol) => call("book", { venue, symbol }),
   candles: (venue, symbol, interval, from, to) => call("candles", { venue, symbol, interval, from, to }),
+  fundingHistory: (venue, symbol, from, to) => call("funding_history", { venue, symbol, from, to }),
   news: () => call("news"),
   calendar: (from, to) => call("calendar", { from, to }),
 
   account: (venue) => call("account", { venue }),
   desk: () => call("desk"),
+  equityHistory: (from, to) => call("equity_history", { from, to }),
   fills: (venue) => call("fills", { venue }),
 
   placeOrder: (venue, req) => call("place_order", { venue, req }),
   cancelOrder: (venue, symbol, venueOrderId) => call("cancel_order", { venue, symbol, venueOrderId }),
+  setPositionTpsl: (venue, symbol, side, takeProfit, stopLoss) =>
+    call("set_position_tpsl", { venue, symbol, side, takeProfit: takeProfit ?? null, stopLoss: stopLoss ?? null }),
+  cancelAll: (venue, symbol) => call("cancel_all", { venue, symbol: symbol ?? null }),
   orderStatus: (venue, clientId) => call("order_status", { venue, clientId }),
+  placeOrders: (venue, reqs) => call("place_orders", { venue, reqs }),
+  algoStart: (spec) => call("algo_start", { spec }),
+  algoPause: (id) => call("algo_pause", { id }),
+  algoResume: (id) => call("algo_resume", { id }),
+  algoCancel: (id) => call("algo_cancel", { id }),
+  algoList: () => call("algo_list"),
 
   walletStatus: () => call("wallet_status"),
-  walletCreate: () => call("wallet_create"),
-  walletImport: (secret) => call("wallet_import", { secret }),
+  walletCreate: (password, touchId) => call("wallet_create", { password, touchId }),
+  walletImport: (secret, password, touchId) => call("wallet_import", { secret, password, touchId }),
   walletWatch: (pubkey) => call("wallet_watch", { pubkey }),
-  walletExport: () => call("wallet_export"),
-  walletDelete: () => call("wallet_delete"),
+  walletExport: (password) => call("wallet_export", { password }),
+  walletDisconnect: () => call("wallet_disconnect"),
+  walletDelete: (password) => call("wallet_delete", { password }),
+  walletBalances: () => call("wallet_balances"),
+  walletChangePassword: (oldPassword, newPassword) =>
+    call("wallet_change_password", { old: oldPassword, new: newPassword }),
+  walletSetTouchId: (enabled, password) => call("wallet_set_touch_id", { enabled, password }),
+  walletMigrate: (password, touchId) => call("wallet_migrate", { password, touchId }),
 
   securityGet: () => call("security_get"),
   securitySet: (mode) => call("security_set", { mode }),
+  unlockSession: (password) => call("session_unlock", { password }),
+  confirmSensitive: (password) => call("session_confirm", { password }),
+  lockSession: () => call("session_lock"),
+  sessionStatus: () => call("session_status"),
+  sessionActivity: () => call("session_activity"),
+  onSessionLocked(cb) {
+    const off = listen("session-locked", () => cb());
+    return () => void off.then((f) => f());
+  },
 
   phoenixRegister: () => call("phoenix_register"),
   phoenixFunds: (direction, asset, amount) => call(`phoenix_${direction}`, { asset, amount }),
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),
+  pacificaDeposit: (amount) => call("pacifica_deposit", { amount }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
+  predictionQuote: (symbol, side, outcome, size) => call("prediction_quote", { symbol, side, outcome, size }),
+
+  backtestRun(spec, onEvent) {
+    const channel = new Channel<BacktestEvent>();
+    channel.onmessage = onEvent;
+    return call("backtest_run", { spec, channel });
+  },
+  backtestCancel: (id) => call("backtest_cancel", { id }),
+  backtestRuns: () => call("backtest_runs"),
+  backtestResult: (id) => call("backtest_result", { id }),
+  strategies: () => call("strategies"),
+  strategyRead: (name) => call("strategy_read", { name }),
+  strategyWrite: (name, code) => call("strategy_write", { name, code }),
+  strategyDelete: (name) => call("strategy_delete", { name }),
+  strategyOpenExternal: (name, app) => call("strategy_open_external", { name, app }),
+  async strategyWatch(name, onChange) {
+    const channel = new Channel<number>();
+    let live = true;
+    channel.onmessage = (ms) => live && onChange(ms);
+    await call("strategy_watch", { name, channel });
+    return () => {
+      live = false;
+      void call("strategy_unwatch").catch((e) => console.error("strategy_unwatch failed", e));
+    };
+  },
+  backtestWindowOpen: () => call("backtest_window_open"),
 
   openStream(onEvent) {
-    const channel = new Channel<StreamEvent>();
+    // Rust batches: one message = the events of one ~50ms tick, in order
+    const channel = new Channel<StreamEvent[]>();
     let open = true;
-    channel.onmessage = (e) => open && onEvent(e);
+    channel.onmessage = (batch) => open && batch.forEach(onEvent);
     void call("stream_open", { channel }).catch((e) => console.error("stream_open failed", e));
     // Rust drops the old channel when a new one opens; closing just stops listening
     return () => {
@@ -62,4 +118,5 @@ export const tauriSource: DataSource = {
   setSubs(subs) {
     void call("stream_set", { subs }).catch((e) => console.error("stream_set failed", e));
   },
+  reconnect: (venue) => call("venue_restart", { venue }),
 };

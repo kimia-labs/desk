@@ -15,7 +15,8 @@ const POLL_MS = 30_000;
 const UNSUPPORTED = VENUES.filter((v) => !FILL_VENUES.includes(v)).map((v) => VENUE_LABEL[v]);
 
 const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
-const td = "px-2 py-1.5 whitespace-nowrap";
+const td = "px-2 whitespace-nowrap";
+const row = "h-[var(--row-h)]";
 const num = "font-mono tabular-nums";
 
 function Fills() {
@@ -68,7 +69,7 @@ function Fills() {
           {fills.map((f) => {
             const market = marketById(`${f.venue}:${f.symbol}`);
             return (
-              <tr key={`${f.venue}:${f.id}`} className="hover:bg-panel-2/50">
+              <tr key={`${f.venue}:${f.id}`} className={cn(row, "hover:bg-panel-2/50")}>
                 <td className={cn(td, num, "text-muted-foreground")} title={new Date(f.at).toLocaleString()}>
                   {formatTimeAgo(f.at, now)}
                 </td>
@@ -87,7 +88,7 @@ function Fills() {
           })}
         </tbody>
         <tfoot className="border-t border-line">
-          <tr>
+          <tr className={row}>
             <th scope="row" colSpan={6} className={cn(th, "font-medium")}>
               Realized PnL
             </th>
@@ -103,7 +104,7 @@ function Fills() {
 const fills: WidgetModule<Record<string, never>> = {
   type: "fills",
   title: "Fills / PnL",
-  group: "Account",
+  group: "Your activity",
   usesMarket: false,
   defaultConfig: {},
   defaultSize: { w: 8, h: 6 },

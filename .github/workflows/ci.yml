@@ -47,3 +47,7 @@ jobs:
       - run: cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
       - run: cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      # backtest engine through the runtime the app bundles (ad-hoc signed here)
+      - run: src-tauri/scripts/build-python.sh
+      - run: ../resources/python/bin/python3 -I -B -m unittest discover -s tests -t .
+        working-directory: client/src-tauri/python

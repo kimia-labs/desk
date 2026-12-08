@@ -22,8 +22,11 @@ import type {
 } from "@/model";
 import { VENUE_LABEL } from "@/model";
 import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
-import { PREDICT_FEE, TAKER_FEE, estLiq, findReducible, marginFor } from "@/lib/trading";
-import type { DataSource, DevOrderState, DevVenueState, Interval } from "./source";
+import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
+import type { OrderKind, TpSl } from "@/model";
+import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome } from "@/gen";
+import { mockBacktests } from "./mockBacktest";
+import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
 
@@ -41,6 +44,10 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fail = (kind: ErrorKind, message: string): never => {
   throw { kind, message } satisfies ErrorDto;
 };
+/** Same shape as the Rust trait default for venues without the feature. */
+const unsupported = (what: string): never => {
+  throw { kind: "rejected", code: "unsupported", message: `${what} not supported on this venue` } satisfies ErrorDto;
+};
 const randomBase58 = (n: number) => Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => BASE58[b % BASE58.length]).join("");
 
 // ---- persisted mock wallet / security (Rust keeps these in Keychain / its store) ----
@@ -52,12 +59,63 @@ const load = <T>(key: string, fallback: T): T => {
     return fallback;
   }
 };
-let wallet = load<WalletStatus>("mock:wallet", { kind: "none" });
-let security = load<SecurityMode>("mock:security", { mode: "every_trade" });
-const setMockWallet = (w: WalletStatus) => {
+type MockWallet = Omit<WalletStatus, "storage" | "passwordSet" | "touchId">;
+let wallet = load<MockWallet>("mock:wallet", { kind: "none" });
+// mock only: the "encrypted file". Rust never stores the password.
+let vault = load<{ password: string | null; touchId: boolean }>("mock:vault", { password: null, touchId: false });
+const EMPTY_PASSWORD = "password can't be empty";
+const statusOf = (w: MockWallet): WalletStatus => ({
+  ...w,
+  storage: "file",
+  passwordSet: vault.password !== null,
+  touchId: vault.touchId,
+});
+const saveVault = (v: typeof vault) => {
+  vault = v;
+  localStorage.setItem("mock:vault", JSON.stringify(v));
+};
+/** Like Rust `ready_file`: the first wallet sets the password, later ones must match it. */
+function readyVault(password: string, touchId: boolean) {
+  if (vault.password === null) {
+    if (!password) fail("signer", EMPTY_PASSWORD);
+    saveVault({ password, touchId });
+  } else if (password !== vault.password) {
+    fail("signer", "wrong password");
+  }
+}
+/** Touch ID (no password) only if it is on; else the password must match. */
+function checkAuth(password?: string) {
+  if (password === undefined) {
+    if (!vault.touchId) fail("signer", "password required");
+  } else if (password !== vault.password) {
+    fail("signer", "wrong password");
+  }
+}
+let approvalUntil = 0;
+/** Like Rust: deposit / withdraw / venue setup need Touch ID, or a fresh confirmSensitive (single use). */
+function requireApproval() {
+  if (vault.touchId) return;
+  const ok = Date.now() < approvalUntil;
+  approvalUntil = 0;
+  if (!ok) fail("signer", "password required");
+}
+const PHRASE_WORDS = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse", "access", "accident"];
+let security = load<SecurityMode>("mock:security", { mode: "session", minutes: 30 });
+// an old saved "window" pref reads as a session (the Rust side does the same)
+if ((security.mode as string) === "window") security = { mode: "session", minutes: 30 };
+
+// shortcut: idle lock is checked on sessionStatus, not by a timer
+let session = { unlocked: false, lastActive: 0 };
+const sessionLockListeners = new Set<() => void>();
+function lockMockSession() {
+  const was = session.unlocked;
+  session = { unlocked: false, lastActive: 0 };
+  if (was) sessionLockListeners.forEach((cb) => cb());
+}
+const setMockWallet = (w: MockWallet): WalletStatus => {
   wallet = w;
   localStorage.setItem("mock:wallet", JSON.stringify(w));
-  return w;
+  return statusOf(w);
 };
 
 // ---- market state ----
@@ -70,6 +128,8 @@ const books = new Map<string, Book>(MARKETS.map((m) => [m.id, buildBook(m, seedP
 let news: NewsItem[] = NEWS_SEED;
 let positions: OpenPosition[] = POSITION_SEEDS.map((p) => ({ ...p }));
 const collateral: Record<Venue, number> = { ...COLLATERAL };
+/** The wallet's own SOL/USDC; deposits and withdrawals move funds between it and `collateral`. */
+const walletFunds = { sol: 1.2345, usdc: 250.5 };
 const results = new Map<string, OrderResult>();
 let openOrders: OpenOrder[] = [];
 /** Dev: every order ends in this state until set back to "none". */
@@ -97,6 +157,7 @@ function initialTicker(market: Market): Ticker {
   return {
     marketId: market.id,
     last,
+    mark: isPerp ? last : undefined,
     change24h: (Math.random() - 0.4) * (isPerp ? 0.06 : 0.12),
     // Jupiter sends no 24h volume (crates/model); OI is perps-only
     high24h: last * 1.021,
@@ -105,8 +166,16 @@ function initialTicker(market: Market): Ticker {
     openInterestUsd: isPerp ? last * 400_000 * (1 + Math.random()) : undefined,
     fundingLong: isPerp ? 0.0000125 : undefined,
     fundingShort: isPerp ? -0.0000125 : undefined,
+    indexPrice: isPerp ? last : undefined,
+    // like Rust: Pacifica settles hourly on the hour; Phoenix publishes no schedule
+    nextFundingAt: market.venue === "pacifica" ? nextHour() : undefined,
     updatedAt: Date.now(),
   };
+}
+
+// hoisted: initialTicker runs at module init, above this line
+function nextHour() {
+  return (Math.floor(Date.now() / 3_600_000) + 1) * 3_600_000;
 }
 
 function nextTicker(prev: Ticker, market: Market): Ticker {
@@ -115,12 +184,15 @@ function nextTicker(prev: Ticker, market: Market): Ticker {
   return {
     ...prev,
     last,
+    mark: prev.mark === undefined ? undefined : last,
     change24h: last / open - 1,
     high24h: prev.high24h === undefined ? undefined : Math.max(prev.high24h, last),
     low24h: prev.low24h === undefined ? undefined : Math.min(prev.low24h, last),
     volume24h: prev.volume24h === undefined ? undefined : prev.volume24h * (1 + Math.random() * 0.0005),
     fundingLong: prev.fundingLong !== undefined ? prev.fundingLong + (Math.random() - 0.5) * 1e-6 : undefined,
     fundingShort: prev.fundingShort !== undefined ? -(prev.fundingLong ?? 0) : undefined,
+    indexPrice: prev.indexPrice === undefined ? undefined : last * (1 + (Math.random() - 0.5) * 0.0004),
+    nextFundingAt: prev.nextFundingAt === undefined ? undefined : nextHour(),
     updatedAt: Date.now(),
   };
 }
@@ -216,7 +288,7 @@ function valuePosition(p: OpenPosition): Position {
   const direction = p.side === "short" ? -1 : 1;
   const uPnl = (mark - p.entry) * p.size * direction;
   const equityUsd = p.kind === "prediction" ? mark * p.size : p.margin + uPnl;
-  return { ...p, mark, uPnl, equityUsd };
+  return { ...p, mark, uPnl, equityUsd, takeProfit: legPrice(p, "take_profit"), stopLoss: legPrice(p, "stop") };
 }
 
 const STATUS: Record<DevVenueState, VenueAccount["status"]> = { live: "ok", frozen: "stale", error: "disconnected" };
@@ -273,7 +345,8 @@ function fillPerp(market: Market, req: OrderRequest, result: OrderResult): Order
     const realized = (price - p.entry) * closed * direction - price * closed * TAKER_FEE;
     const releasedMargin = (p.margin * closed) / p.size;
     collateral[market.venue] += releasedMargin + realized;
-    positions = p.size - closed <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - closed, margin: q.margin - releasedMargin } : q));
+    if (p.size - closed <= 0) dropLegs(p);
+    positions =p.size - closed <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - closed, margin: q.margin - releasedMargin } : q));
     return { ...result, filledSize: closed, avgPrice: price };
   }
   const leverage = req.leverage ?? 5;
@@ -285,6 +358,11 @@ function fillPerp(market: Market, req: OrderRequest, result: OrderResult): Order
   return { ...result, filledSize: size, avgPrice: price };
 }
 
+/** Same fee model as Rust `fees()`: Jupiter 2% + Polymarket rate·p·(1−p), per contract. */
+const MOCK_VENUE_RATE = 0.01;
+const predictFees = (p: number) => ({ protocol: 0.02 * p, venue: MOCK_VENUE_RATE * p * (1 - p) });
+const allInPrice = (p: number) => p + predictFees(p).protocol + predictFees(p).venue;
+
 function fillPrediction(market: Market, req: OrderRequest, result: OrderResult): OrderResult {
   const outcome = req.outcome;
   if (outcome !== "yes" && outcome !== "no") return fail("rejected", "Pick Yes or No");
@@ -295,15 +373,15 @@ function fillPrediction(market: Market, req: OrderRequest, result: OrderResult):
     if (index < 0) fail("rejected", "No shares to sell");
     const p = positions[index];
     const shares = Math.min(req.size.unit === "base" ? value : value / price, p.size);
-    collateral[market.venue] += shares * price * (1 - PREDICT_FEE);
+    collateral[market.venue] += shares * (2 * price - allInPrice(price));
     positions = p.size - shares <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - shares } : q));
     return { ...result, filledSize: shares, avgPrice: price };
   }
-  const usd = req.size.unit === "usd" ? value : value * price;
-  const cost = usd * (1 + PREDICT_FEE);
-  if (cost > collateral[market.venue]) fail("rejected", "Insufficient balance");
+  // Fees come out of the deposit (like Jupiter): $10 buys $10 / all-in price contracts.
+  const cost = req.size.unit === "usd" ? value : value * allInPrice(price);
+  if (cost > collateral[market.venue] + 1e-9) fail("rejected", "Insufficient balance");
   collateral[market.venue] -= cost;
-  const shares = usd / price;
+  const shares = cost / allInPrice(price);
   addPosition({ venue: market.venue, kind: "prediction", symbol: market.symbol, side: outcome, size: shares, entry: price, margin: 0 });
   return { ...result, filledSize: shares, avgPrice: price };
 }
@@ -321,8 +399,62 @@ function addPosition(fill: OpenPosition) {
   positions = positions.map((p) => (same(p) ? { ...p, size, entry, margin: p.margin + fill.margin, liqPx: fill.liqPx } : p));
 }
 
+// ---- TP/SL legs: trigger rows in openOrders, mirrored onto the position ----
+
+type Leg = "take_profit" | "stop";
+
+const legOf = (o: OpenOrder): Leg | undefined => {
+  if (o.orderType.startsWith("take_profit")) return "take_profit";
+  if (o.orderType.startsWith("stop")) return "stop";
+};
+const onPosition = (o: OpenOrder, p: OpenPosition) => o.venue === p.venue && o.symbol === p.symbol;
+const legPrice = (p: OpenPosition, leg: Leg) => openOrders.find((o) => onPosition(o, p) && legOf(o) === leg)?.triggerPrice;
+
+/** Closes the whole position when triggered: reduce side, position size. */
+function legRow(p: OpenPosition, leg: Leg, tpsl: TpSl): OpenOrder {
+  const limit = tpsl.limitPrice == null ? undefined : Number(tpsl.limitPrice);
+  return {
+    venue: p.venue,
+    symbol: p.symbol,
+    side: p.side === "long" ? "sell" : "buy",
+    price: limit,
+    size: p.size,
+    status: "open",
+    orderType: limit === undefined ? `${leg}_market` : `${leg}_limit`,
+    triggerPrice: Number(tpsl.triggerPrice),
+    venueOrderId: randomBase58(10),
+    createdAt: Date.now(),
+  };
+}
+
+/** Replaces the given legs; a missing leg stays as is. */
+function setLegs(p: OpenPosition, takeProfit?: TpSl | null, stopLoss?: TpSl | null) {
+  const legs = [takeProfit && legRow(p, "take_profit", takeProfit), stopLoss && legRow(p, "stop", stopLoss)].filter((o): o is OpenOrder => !!o);
+  const replaced = new Set(legs.map(legOf));
+  openOrders = [...openOrders.filter((o) => !(onPosition(o, p) && replaced.has(legOf(o)))), ...legs];
+}
+
+function dropLegs(p: OpenPosition) {
+  openOrders = openOrders.filter((o) => !(onPosition(o, p) && legOf(o)));
+}
+
+/** Venues attach the ticket's TP/SL to the position the order opened. */
+function attachLegs(market: Market, req: OrderRequest) {
+  if (market.kind !== "perp" || req.reduceOnly || (!req.takeProfit && !req.stopLoss)) return;
+  const side = req.side === "buy" ? "long" : "short";
+  const held = positions.find((p) => p.venue === market.venue && p.symbol === market.symbol && p.side === side);
+  if (held) setLegs(held, req.takeProfit, req.stopLoss);
+}
+
 const fill = (market: Market, req: OrderRequest, base: OrderResult) =>
   market.kind === "prediction" ? fillPrediction(market, req, base) : fillPerp(market, req, base);
+
+function restingShape(kind: OrderKind): Pick<OpenOrder, "orderType" | "price" | "triggerPrice"> {
+  if (kind.type === "limit") return { orderType: "limit", price: Number(kind.price) };
+  if (kind.type === "market") return { orderType: "market" };
+  const limit = kind.limitPrice == null ? undefined : Number(kind.limitPrice);
+  return { orderType: limit === undefined ? "stop_market" : "stop_limit", price: limit, triggerPrice: Number(kind.triggerPrice) };
+}
 
 function toOpenOrder(market: Market, req: OrderRequest, result: OrderResult): OpenOrder {
   const value = Number(req.size.value);
@@ -331,7 +463,7 @@ function toOpenOrder(market: Market, req: OrderRequest, result: OrderResult): Op
     symbol: req.symbol,
     side: req.side,
     outcome: req.outcome ?? undefined,
-    price: req.kind.type === "limit" ? Number(req.kind.price) : undefined,
+    ...restingShape(req.kind),
     // remaining in base units / shares
     size: req.size.unit === "base" ? value : value / lastOf(market),
     status: result.status,
@@ -340,6 +472,100 @@ function toOpenOrder(market: Market, req: OrderRequest, result: OrderResult): Op
     createdAt: Date.now(),
   };
 }
+
+// ---- algos: stepped by the stream tick; each child fills at the top of the book ----
+
+type MockAlgo = { state: AlgoState; total: number; nextAt: number };
+const algos = new Map<string, MockAlgo>();
+const CHASE_FILL_MS = { min: 3_000, max: 8_000 };
+const IRREGULAR = { low: 0.5, high: 1.5 };
+const SIZE_DECIMALS = 6;
+const between = (lo: number, hi: number) => lo + Math.random() * (hi - lo);
+
+const isRunning = (a: MockAlgo) => a.state.status === "running";
+const slicesOf = (k: AlgoKind) => (k.type === "twap" || k.type === "chase_twap" ? k.schedule.slices : 1);
+
+/** First fire: schedules start at once; a chase rests a while before it fills. */
+const firstFireMs = (k: AlgoKind) => (k.type === "chase" ? between(CHASE_FILL_MS.min, CHASE_FILL_MS.max) : 0);
+
+function nextGapMs(k: AlgoKind) {
+  if (k.type !== "twap" && k.type !== "chase_twap") return 0;
+  const interval = (k.schedule.durationSecs / k.schedule.slices) * 1000;
+  const jitter = k.schedule.jitterPct / 100;
+  return interval * (1 + between(-jitter, jitter));
+}
+
+/** Even (or randomly scaled) share of what's left; the last slice takes everything. */
+function sliceSize(a: MockAlgo) {
+  const k = a.state.spec.kind;
+  const remaining = a.total - Number(a.state.filled);
+  const left = slicesOf(k) - a.state.slicesDone;
+  if (left <= 1) return remaining;
+  const irregular = "schedule" in k && k.schedule.irregular;
+  return Math.min(remaining, (remaining / left) * (irregular ? between(IRREGULAR.low, IRREGULAR.high) : 1));
+}
+
+const updateAlgo = (a: MockAlgo, patch: Partial<AlgoState>) => {
+  a.state = { ...a.state, ...patch, updatedAt: Date.now() };
+};
+
+function fillChild(a: MockAlgo, market: Market, size: number) {
+  const { spec } = a.state;
+  const req: OrderRequest = {
+    clientId: crypto.randomUUID(),
+    symbol: spec.symbol,
+    side: spec.side,
+    kind: { type: "market" },
+    size: { unit: "base", value: size.toFixed(SIZE_DECIMALS) },
+    reduceOnly: spec.reduceOnly,
+  };
+  const base: OrderResult = { clientId: req.clientId, venueOrderId: randomBase58(10), status: "filled", filledSize: 0, avgPrice: null, txSignature: null, message: null };
+  const result = fill(market, req, base);
+  const before = Number(a.state.filled);
+  const filled = before + result.filledSize;
+  const avgPrice = ((a.state.avgPrice ?? 0) * before + (result.avgPrice ?? 0) * result.filledSize) / filled;
+  const lots = spec.kind.type === "swarm" ? spec.kind.lots : 1;
+  updateAlgo(a, { filled: filled.toFixed(SIZE_DECIMALS), avgPrice, childOrders: a.state.childOrders + lots, slicesDone: a.state.slicesDone + 1 });
+}
+
+/** Scale Side: one fixed ladder of resting limits, then done (mock never fills limits). */
+function restLadder(a: MockAlgo, market: Market) {
+  const { spec } = a.state;
+  if (spec.kind.type !== "scale_side") return;
+  const book = books.get(market.id);
+  const quote = (spec.side === "buy" ? book?.bids[0]?.price : book?.asks[0]?.price) ?? lastOf(market);
+  const { orders, offsetBps, rangeBps, priceCurve, sizeCurve, postOnly } = spec.kind;
+  const rungs = sideLadder({ side: spec.side, quote, orders, offsetBps, rangeBps, priceCurve, sizeCurve, size: a.total, tick: market.tick, lot: market.lot ?? 10 ** -SIZE_DECIMALS });
+  for (const rung of rungs) {
+    const req: OrderRequest = {
+      clientId: crypto.randomUUID(),
+      symbol: spec.symbol,
+      side: spec.side,
+      kind: { type: "limit", price: String(rung.price), tif: postOnly ? "post_only" : "gtc" },
+      size: { unit: "base", value: String(rung.size) },
+      reduceOnly: spec.reduceOnly,
+    };
+    openOrders = [...openOrders, toOpenOrder(market, req, { clientId: req.clientId, venueOrderId: null, status: "open", filledSize: 0, avgPrice: null, txSignature: null, message: null })];
+  }
+  updateAlgo(a, { status: "done", childOrders: orders, slicesDone: orders, message: `${orders} orders resting` });
+}
+
+function stepAlgo(a: MockAlgo, now: number) {
+  if (!isRunning(a) || now < a.nextAt) return;
+  const market = marketOf(a.state.spec.venue, a.state.spec.symbol);
+  if (!market) return updateAlgo(a, { status: "failed", message: "Unknown market" });
+  if (a.state.spec.kind.type === "scale_side") return restLadder(a, market);
+  try {
+    fillChild(a, market, sliceSize(a));
+  } catch (e) {
+    return updateAlgo(a, { status: "failed", message: toErrorDto(e).message });
+  }
+  const finished = a.state.slicesDone >= slicesOf(a.state.spec.kind) || Number(a.state.filled) >= a.total;
+  if (finished) updateAlgo(a, { status: "done" });
+  else a.nextAt = now + nextGapMs(a.state.spec.kind);
+}
+
+const algoOf = (id: string) => algos.get(id) ?? fail("rejected", "No such algo");
 
 // ---- stream ----
 
@@ -383,6 +609,8 @@ function tick() {
     const pick = BREAKING_HEADLINES[Math.floor(Math.random() * BREAKING_HEADLINES.length)];
     news = [{ ...pick, id: `live-${Date.now()}`, publishedAt: Date.now() }, ...news];
   }
+  const now = Date.now();
+  for (const a of algos.values()) stepAlgo(a, now);
   if (wallet.kind !== "none") emit?.({ type: "desk", data: buildDesk() });
 }
 
@@ -414,6 +642,7 @@ const live = async (venue: Venue) => {
 
 export const mockSource: DataSource = {
   kind: "mock",
+  ...mockBacktests,
 
   async markets(venue) {
     await live(venue);
@@ -436,6 +665,16 @@ export const mockSource: DataSource = {
       .filter((b) => b.time >= from && b.time <= to)
       .map((b) => ({ ...b }));
   },
+  async fundingHistory(venue, symbol, from, to) {
+    if (venue !== "pacifica") fail("rejected", "funding history not available on this venue");
+    if (!marketOf(venue, symbol)) fail("rejected", "Unknown market");
+    const hour = 3_600_000;
+    const out: FundingRate[] = [];
+    for (let t = Math.ceil(from / hour) * hour; t <= Math.min(to, Date.now()); t += hour) {
+      out.push({ time: t, rate: 0.0000125 + Math.sin(t / (7 * hour)) * 0.00001 });
+    }
+    return out;
+  },
   async news() {
     return news;
   },
@@ -452,6 +691,25 @@ export const mockSource: DataSource = {
   async desk() {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
     return buildDesk();
+  },
+  async equityHistory(from, to) {
+    if (wallet.kind === "none") return [];
+    // shortcut: random walk back from today's equity, one point per 5 min over the last 3 days
+    const now = buildDesk();
+    const step = 5 * 60_000;
+    const start = Math.max(from, Date.now() - 3 * 86_400_000);
+    const out: EquityPoint[] = [];
+    let k = 1;
+    for (let t = Math.min(to, Date.now()); t >= start; t -= step) {
+      out.push({
+        time: t,
+        totalEquityUsd: now.totalEquityUsd * k,
+        uPnl: now.uPnl * k,
+        venues: now.venues.map((v) => ({ venue: v.venue, equityUsd: v.equityUsd * k })),
+      });
+      k *= 1 + (Math.random() - 0.5) * 0.004;
+    }
+    return out.reverse();
   },
   async fills(venue) {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
@@ -499,7 +757,8 @@ export const mockSource: DataSource = {
     if (forced === "pending") {
       result = { ...base, status: "pending" };
       openOrders = [...openOrders, toOpenOrder(market, req, result)];
-    } else if (req.kind.type === "limit") {
+    } else if (req.kind.type !== "market") {
+      // ponytail: limits and stops rest forever; mock never matches or triggers them
       result = { ...base, status: "open" };
       openOrders = [...openOrders, toOpenOrder(market, req, result)];
     } else if (forced === "partially_filled") {
@@ -510,6 +769,8 @@ export const mockSource: DataSource = {
     }
     // ponytail: mock fills at top of book; slippageBps isn't simulated
     else result = fill(market, req, base);
+    // ponytail: a resting limit's TP/SL never attaches (mock never fills limits)
+    if (result.filledSize > 0) attachLegs(market, req);
     results.set(req.clientId, result);
     // landed, but the confirmation "timed out": the UI must reconcile via orderStatus
     if (forced === "unknown") {
@@ -524,36 +785,136 @@ export const mockSource: DataSource = {
     if (order.status === "pending") fail("rejected", "Pending orders can't be cancelled");
     openOrders = openOrders.filter((o) => o !== order);
   },
+  async setPositionTpsl(venue, symbol, side, takeProfit, stopLoss) {
+    await sleep(400);
+    requireSigner();
+    if (venue === "jupiter_predict") unsupported("TP/SL");
+    const held = positions.find((p) => p.venue === venue && p.symbol === symbol && p.side === side) ?? fail("rejected", "No open position");
+    setLegs(held, takeProfit, stopLoss);
+  },
+  async cancelAll(venue, symbol) {
+    await sleep(400);
+    requireSigner();
+    if (venue === "jupiter_predict") unsupported("cancel all");
+    // like Phoenix: TP/SL legs stay (they guard positions); pending orders can't be cancelled
+    const cancels = (o: OpenOrder) => o.venue === venue && (!symbol || o.symbol === symbol) && o.status !== "pending" && !legOf(o);
+    const count = openOrders.filter(cancels).length;
+    openOrders = openOrders.filter((o) => !cancels(o));
+    return count;
+  },
   async orderStatus(_venue, clientId) {
     await sleep(500);
     if ((unknownUntil.get(clientId) ?? 0) > Date.now()) fail("unknown", "Still waiting for the venue");
     return results.get(clientId) ?? null;
   },
+  async placeOrders(venue, reqs) {
+    const outcomes: OrderOutcome[] = [];
+    for (const req of reqs) {
+      try {
+        outcomes.push({ result: await mockSource.placeOrder(venue, req) });
+      } catch (e) {
+        outcomes.push({ error: toErrorDto(e) });
+      }
+    }
+    return outcomes;
+  },
+
+  async algoStart(spec) {
+    await sleep(400);
+    requireSigner();
+    if (spec.venue === "jupiter_predict") fail("rejected", "algos run on perp venues only");
+    const total = Number(spec.size);
+    if (!(total > 0)) fail("rejected", "size must be positive");
+    const now = Date.now();
+    const state: AlgoState = { id: crypto.randomUUID(), spec, status: "running", filled: "0", avgPrice: null, childOrders: 0, slicesDone: 0, ladder: [], startedAt: now, updatedAt: now };
+    const a: MockAlgo = { state, total, nextAt: now + firstFireMs(spec.kind) };
+    algos.set(state.id, a);
+    stepAlgo(a, now);
+    return a.state;
+  },
+  async algoPause(id) {
+    const a = algoOf(id);
+    if (!isRunning(a)) fail("rejected", "algo isn't running");
+    updateAlgo(a, { status: "paused" });
+  },
+  async algoResume(id) {
+    await sleep(300);
+    requireSigner();
+    const a = algoOf(id);
+    if (a.state.status !== "paused") fail("rejected", "algo isn't paused");
+    updateAlgo(a, { status: "running", message: null });
+    a.nextAt = Date.now();
+    return a.state;
+  },
+  async algoCancel(id) {
+    const a = algoOf(id);
+    if (a.state.status !== "running" && a.state.status !== "paused") fail("rejected", "algo already ended");
+    updateAlgo(a, { status: "cancelled" });
+  },
+  async algoList() {
+    return [...algos.values()].map((a) => a.state);
+  },
 
   async walletStatus() {
-    return wallet;
+    return statusOf(wallet);
   },
-  async walletCreate() {
-    return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
+  async walletCreate(password, touchId) {
+    // like Rust: a disconnected wallet is reconnected, never replaced
+    if (wallet.kind === "none" && wallet.saved) {
+      return { status: setMockWallet({ kind: wallet.savedKind ?? "key", pubkey: wallet.saved }) };
+    }
+    if (wallet.kind !== "none") return { status: statusOf(wallet) };
+    readyVault(password, touchId);
+    const phrase = PHRASE_WORDS.map(() => PHRASE_WORDS[Math.floor(Math.random() * PHRASE_WORDS.length)]).join(" ");
+    return { status: setMockWallet({ kind: "key", pubkey: randomBase58(44) }), phrase };
   },
-  async walletImport(secret) {
+  async walletDisconnect() {
+    if (wallet.kind === "none") return statusOf(wallet);
+    return setMockWallet({ kind: "none", saved: wallet.pubkey, savedKind: wallet.kind });
+  },
+  async walletImport(secret, password, touchId) {
     const s = secret.trim();
     const words = s.split(/\s+/);
-    if (words.length !== 12 && words.length !== 24 && !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(s)) {
-      fail("rejected", "Enter a 12 or 24 word seed phrase, or a base58 secret key.");
+    if (words.length !== 12 && words.length !== 24 && !/^[1-9A-HJ-NP-Za-km-z]{43,88}$/.test(s)) {
+      fail("rejected", "Enter a 12 or 24 word seed phrase, or a base58 private key.");
     }
+    if (wallet.kind !== "none") fail("signer", 'key "main" exists; delete it first');
+    readyVault(password, touchId);
     return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
   },
   async walletWatch(pubkey) {
     if (!PUBKEY_RE.test(pubkey.trim())) fail("rejected", "That isn't a valid Solana public key.");
     return setMockWallet({ kind: "watch_only", pubkey: pubkey.trim() });
   },
-  async walletExport() {
-    requireSigner();
+  async walletExport(password) {
+    // like Rust: a disconnected key is still stored, so it exports
+    if (wallet.savedKind !== "key") requireSigner();
+    checkAuth(password);
     return randomBase58(88);
   },
-  async walletDelete() {
+  async walletDelete(password) {
+    if (wallet.kind === "key") checkAuth(password);
+    saveVault({ password: null, touchId: false });
+    lockMockSession();
     return setMockWallet({ kind: "none" });
+  },
+  async walletBalances() {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    await sleep(200);
+    return { ...walletFunds };
+  },
+  async walletChangePassword(oldPassword, newPassword) {
+    checkAuth(oldPassword);
+    if (!newPassword) fail("signer", EMPTY_PASSWORD);
+    saveVault({ ...vault, password: newPassword });
+  },
+  async walletSetTouchId(enabled, password) {
+    checkAuth(password);
+    saveVault({ ...vault, touchId: enabled });
+    return statusOf(wallet);
+  },
+  async walletMigrate() {
+    return fail("signer", "wallet is already in the encrypted file");
   },
 
   async securityGet() {
@@ -562,23 +923,57 @@ export const mockSource: DataSource = {
   async securitySet(mode) {
     security = mode;
     localStorage.setItem("mock:security", JSON.stringify(mode));
+    lockMockSession();
+  },
+  async unlockSession(password) {
+    if (security.mode !== "session" || session.unlocked || wallet.kind !== "key") return;
+    await sleep(600);
+    checkAuth(password);
+    session = { unlocked: true, lastActive: Date.now() };
+  },
+  async confirmSensitive(password) {
+    requireSigner();
+    checkAuth(password);
+    approvalUntil = Date.now() + 60_000;
+  },
+  async lockSession() {
+    lockMockSession();
+  },
+  async sessionStatus() {
+    const limit = security.mode === "session" && security.minutes !== null ? security.minutes * 60_000 : null;
+    if (session.unlocked && limit !== null && Date.now() >= session.lastActive + limit) lockMockSession();
+    if (!session.unlocked) return { unlocked: false };
+    return limit === null ? { unlocked: true } : { unlocked: true, lockAt: session.lastActive + limit };
+  },
+  async sessionActivity() {
+    if (session.unlocked) session.lastActive = Date.now();
+  },
+  onSessionLocked(cb) {
+    sessionLockListeners.add(cb);
+    return () => void sessionLockListeners.delete(cb);
   },
 
   async phoenixRegister() {
     requireSigner();
+    requireApproval();
     await sleep(800);
   },
   async phoenixFunds(direction, asset, amount) {
     requireSigner();
+    requireApproval();
     await sleep(800);
     // shortcut: mock values SOL at $1; only the balance moving matters here
     const delta = (direction === "deposit" ? 1 : -1) * Number(amount) - (asset === "USDC" && direction === "withdraw" ? 0.5 : 0);
     if (collateral.phoenix + delta < 0) fail("rejected", "Insufficient collateral");
+    const key = asset === "USDC" ? "usdc" : "sol";
+    if (walletFunds[key] - Number(amount) < 0 && direction === "deposit") fail("rejected", `Not enough ${asset} in the wallet`);
     collateral.phoenix += delta;
+    walletFunds[key] -= direction === "deposit" ? Number(amount) : -Number(amount);
     return randomBase58(88);
   },
   async pacificaBindAgent() {
     requireSigner();
+    requireApproval();
     await sleep(800);
     setMockWallet({ ...wallet, pacificaAgent: randomBase58(44) });
   },
@@ -589,11 +984,24 @@ export const mockSource: DataSource = {
   },
   async pacificaWithdraw(amount) {
     requireSigner();
+    requireApproval();
     await sleep(800);
     const usd = Number(amount);
     if (!(usd >= 1)) fail("rejected", "Minimum withdraw is 1 USDC");
     if (usd > collateral.pacifica) fail("rejected", "Not enough available");
     collateral.pacifica -= usd;
+    walletFunds.usdc += usd - 1;
+  },
+  async pacificaDeposit(amount) {
+    requireSigner();
+    requireApproval();
+    await sleep(800);
+    const usd = Number(amount);
+    if (!(usd >= 10)) fail("rejected", "Minimum deposit is 10 USDC");
+    if (usd > walletFunds.usdc) fail("rejected", "Not enough USDC in the wallet");
+    walletFunds.usdc -= usd;
+    collateral.pacifica += usd;
+    return randomBase58(88);
   },
   async jupiterClaim(positionPubkey) {
     requireSigner();
@@ -602,6 +1010,34 @@ export const mockSource: DataSource = {
     if (index < 0) fail("rejected", "Nothing to claim");
     collateral.jupiter_predict += positions[index].size;
     positions = positions.filter((_, i) => i !== index);
+  },
+  async predictionQuote(symbol, side, outcome, size) {
+    await sleep(120);
+    // Flat deep book at the market's own price (matches mock fills).
+    const market = marketOf("jupiter_predict", symbol) ?? fail("rejected", "Unknown market");
+    const p = outcome === "no" ? 1 - lastOf(market) : lastOf(market);
+    const perContract = predictFees(p);
+    const amount = Number(size.value);
+    if (!(amount > 0)) fail("rejected", "size must be positive");
+    const buy = side === "buy";
+    if (buy !== (size.unit === "usd")) fail("rejected", "buys are sized in USD, sells in shares");
+    const contracts = buy ? amount / (p + perContract.protocol + perContract.venue) : amount;
+    const protocolFeeUsd = contracts * perContract.protocol;
+    const venueFeeUsd = contracts * perContract.venue;
+    const notionalUsd = contracts * p;
+    const feeUsd = protocolFeeUsd + venueFeeUsd;
+    return {
+      contracts,
+      avgPrice: p,
+      notionalUsd,
+      protocolFeeUsd,
+      venueFeeUsd,
+      feeUsd,
+      totalUsd: buy ? notionalUsd + feeUsd : notionalUsd - feeUsd,
+      slippageBps: 0,
+      maxPayoutUsd: contracts,
+      partial: false,
+    };
   },
 
   openStream(onEvent) {
@@ -619,6 +1055,9 @@ export const mockSource: DataSource = {
   },
   // ponytail: mock streams every market regardless of subs (cheap at this size)
   setSubs() {},
+  async reconnect(venue) {
+    setVenue(venue, "live");
+  },
 
   dev: {
     setVenue,

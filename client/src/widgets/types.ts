@@ -2,7 +2,8 @@ import type { JSX } from "react";
 import type { Market, MarketRef } from "@/model";
 import type { WidgetType } from "@/store/boards";
 
-export type WidgetGroup = "Market data" | "Prediction" | "Account" | "Trading" | "News";
+/** Palette sections (Insilico order). */
+export type WidgetGroup = "Place trades" | "Market data" | "Your activity" | "Tools";
 
 /** UI.md §3 contract, plus registry metadata (group, market support). */
 export type WidgetModule<C> = {
@@ -22,6 +23,10 @@ export type WidgetModule<C> = {
   allowsMerged?: boolean;
   /** true = supported; string = reason shown greyed in the market picker */
   supports?: (market: Market) => true | string;
+  /** widget takes only this kind: the picker leaves every other market out instead of greying it */
+  marketKind?: Market["kind"];
+  /** View renders its own `WidgetHeader` (frame controls + its own title) instead of the frame's title bar */
+  ownsHeader?: true;
 };
 
 // Widget config is stored untyped on the board; each module owns its shape.

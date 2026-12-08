@@ -120,9 +120,10 @@ const eventCard: WidgetModule<EventCardConfig> = {
   minSize: { w: 3, h: 6 },
   Settings,
   View,
-  group: "Prediction",
+  group: "Market data",
   usesMarket: true,
   supports: (m) => (m.kind === "prediction" ? true : UNSUPPORTED),
+  marketKind: "prediction",
 };
 
 export default eventCard;

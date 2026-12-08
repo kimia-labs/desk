@@ -4,6 +4,10 @@ description = "Keychain + Touch ID gated ed25519 signer for Desk. Implements des
 edition.workspace = true
 version.workspace = true
 
+[features]
+# `FileVault::cheap` (weak KDF) for other crates' tests. Never enable in a build.
+test-util = []
+
 [dependencies]
 desk-model.workspace = true
 async-trait.workspace = true
@@ -17,6 +21,12 @@ sha2 = "0.10"
 bip39 = { version = "2", features = ["zeroize"] }
 getrandom = "0.3"
 tracing = "0.1"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+base64 = "0.22"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3", features = ["OSX_10_15"] }
@@ -31,4 +41,5 @@ block2 = "0.6"
 
 [dev-dependencies]
 serde_json.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["rt", "macros"] }

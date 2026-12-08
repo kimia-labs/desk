@@ -25,6 +25,7 @@ export type {
   OrderStatus,
   Position,
   PredictionEvent,
+  PredictionQuote,
   PredictionOutcome,
   SecurityMode,
   Side,
@@ -35,10 +36,14 @@ export type {
   Sub,
   Ticker,
   TimeInForce,
+  TpSl,
   VenueAccount,
   VenueStatus,
+  WalletBalances,
+  WalletCreated,
   WalletKind,
   WalletStatus,
+  WalletStorage,
 } from "@/gen";
 
 export type Venue = VenueId;

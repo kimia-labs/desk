@@ -7,18 +7,29 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use desk_model::{
-    Book, Candle, Error, Level, Market, MarketKind, OpenOrder, OrderSide, OrderStatus, Position,
-    Result, Side, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Costs, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
+    OrderSide, OrderStatus, Position, Result, Side, VenueAccount, VenueId, VenueStatus,
 };
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+use crate::tx::{Leg, conditional_order_id, leg_direction};
 use crate::units::Units;
 
 const MAX_429_RETRIES: u32 = 2;
+
+tokio::task_local! {
+    static BACKGROUND: ();
+}
+
+/// Run `f` as background work: its requests only take idle send slots, so user requests
+/// (chart candles, book, orders) never queue behind hi/lo, account or meta refreshes.
+pub(crate) async fn background<F: std::future::Future>(f: F) -> F::Output {
+    BACKGROUND.scope((), f).await
+}
 
 pub struct Http {
     client: reqwest::Client,
@@ -41,8 +52,12 @@ impl Http {
         }
     }
 
-    /// Reserve the next send slot and wait for it.
+    /// Wait for a send slot. User requests reserve the next one; background ones never
+    /// reserve ahead, they take a slot only when it is free now.
     async fn throttle(&self) {
+        if BACKGROUND.try_with(|_| ()).is_ok() {
+            return self.throttle_idle().await;
+        }
         let slot = {
             let mut next = self.next.lock().await;
             let slot = (*next).max(Instant::now());
@@ -50,6 +65,21 @@ impl Http {
             slot
         };
         tokio::time::sleep_until(slot).await;
+    }
+
+    async fn throttle_idle(&self) {
+        loop {
+            let free_at = {
+                let mut next = self.next.lock().await;
+                let now = Instant::now();
+                if *next <= now {
+                    *next = now + self.interval;
+                    return;
+                }
+                *next
+            };
+            tokio::time::sleep_until(free_at).await;
+        }
     }
 
     /// Push every later request back after a 429.
@@ -160,6 +190,15 @@ pub struct ApiMarket {
     pub leverage_tiers: Vec<LeverageTier>,
     #[serde(default)]
     pub isolated_only: bool,
+    /// Needed by conditional (TP/SL) orders; None only if the API stops sending it.
+    #[serde(default)]
+    pub asset_id: Option<u32>,
+    #[serde(default)]
+    pub taker_fee: Option<f64>,
+    #[serde(default)]
+    pub maker_fee: Option<f64>,
+    #[serde(default)]
+    pub risk_factors: Option<RiskFactors>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -168,12 +207,28 @@ pub struct LeverageTier {
     pub max_leverage: f64,
 }
 
+/// Maintenance requirement as bps of the initial margin (5000 = half of `1 / max_leverage`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskFactors {
+    pub maintenance_bps: f64,
+}
+
 impl ApiMarket {
     pub fn units(&self) -> Units {
         Units {
             tick_size: self.tick_size,
             base_lots_decimals: self.base_lots_decimals,
         }
+    }
+
+    fn costs(&self) -> Option<Costs> {
+        let lev = self.leverage_tiers.first()?.max_leverage;
+        Some(Costs {
+            taker_fee: self.taker_fee?,
+            maker_fee: self.maker_fee?,
+            maint_margin: self.risk_factors.as_ref()?.maintenance_bps / 10_000.0 / lev,
+        })
     }
 
     pub fn to_model(&self) -> Market {
@@ -191,6 +246,7 @@ impl ApiMarket {
             max_leverage: self.leverage_tiers.first().map(|t| t.max_leverage as u32),
             event_id: None,
             isolated_only: self.isolated_only,
+            costs: self.costs(),
         }
     }
 }
@@ -215,15 +271,47 @@ pub struct ApiBook {
     pub asks: Vec<(f64, f64)>,
 }
 
-/// Snap float-noisy prices to the tick grid; sizes are base units.
+/// Nearest grid point as the f64 closest to its exact decimal (`steps as f64 * step` would
+/// bring the noise back: 5955.0 * 0.01 = 59.550000000000004). Off-grid input passes through.
+pub(crate) fn snap(x: f64, step: Decimal) -> f64 {
+    let steps = step
+        .to_f64()
+        .filter(|s| *s > 0.0)
+        .map(|s| (x / s).round())
+        .and_then(Decimal::from_f64);
+    steps
+        .and_then(|n| n.checked_mul(step))
+        .and_then(|d| d.to_f64())
+        .unwrap_or(x)
+}
+
+pub(crate) fn snap_price(p: f64, u: &Units) -> f64 {
+    snap(p, u.tick_usd())
+}
+
+pub(crate) fn snap_size(s: f64, u: &Units) -> f64 {
+    snap(s, u.lot())
+}
+
+pub(crate) fn snap_candle(c: Candle, u: &Units) -> Candle {
+    Candle {
+        open: snap_price(c.open, u),
+        high: snap_price(c.high, u),
+        low: snap_price(c.low, u),
+        close: snap_price(c.close, u),
+        volume: snap_size(c.volume, u),
+        ..c
+    }
+}
+
+/// Prices snapped to the tick grid, sizes (base units) to the lot grid.
 pub fn book_to_model(bids: &[(f64, f64)], asks: &[(f64, f64)], u: &Units, now_ms: i64) -> Book {
-    let tick = u.tick_usd().to_f64().unwrap_or(0.0);
     let lv = |side: &[(f64, f64)]| {
         side.iter()
             .filter(|(_, s)| *s > 0.0)
             .map(|&(p, s)| Level {
-                price: u.f64_to_ticks(p).map_or(p, |t| t as f64 * tick),
-                size: s,
+                price: snap_price(p, u),
+                size: snap_size(s, u),
                 venue: VenueId::Phoenix,
             })
             .collect()
@@ -261,6 +349,45 @@ impl ApiCandle {
 }
 
 pub const TIMEFRAMES: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+/// `/v1/candles` refuses ranges over 2500 bars.
+pub const CANDLES_MAX: i64 = 2_500;
+/// `/v1/funding/{sym}/rates`: max points per call; a window must be under 1 year.
+pub const FUNDING_LIMIT: usize = 10_000;
+pub const FUNDING_WINDOW_MS: i64 = 360 * 86_400_000;
+
+/// `/v1/funding/{sym}/rates` (verified 2026-12-08): `timestamp` unix s (a few seconds after the
+/// hour when the crank ran), rate in percent per hour, oldest first.
+#[derive(Debug, Deserialize)]
+pub struct FundingRates {
+    pub rates: Vec<FundingPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FundingPoint {
+    pub timestamp: i64,
+    pub funding_rate_percentage: String,
+}
+
+impl FundingRates {
+    /// Times rounded to the hour (ms), rates as hourly fractions; unparseable rows dropped.
+    pub fn to_model(&self) -> Vec<desk_model::FundingRate> {
+        let mut v: Vec<_> = self
+            .rates
+            .iter()
+            .filter_map(|p| {
+                let pct: f64 = p.funding_rate_percentage.parse().ok()?;
+                let hour = (p.timestamp + 1_800).div_euclid(3_600) * 3_600;
+                Some(desk_model::FundingRate {
+                    time: hour * 1000,
+                    rate: pct / 100.0,
+                })
+            })
+            .collect();
+        v.sort_by_key(|r| r.time);
+        v
+    }
+}
 
 pub fn check_interval(interval: &str) -> Result<()> {
     if TIMEFRAMES.contains(&interval) {
@@ -315,6 +442,38 @@ pub struct ApiPosition {
     pub base_position_lots: String,
     pub entry_price_usd: String,
     pub virtual_quote_position_lots: String,
+    #[serde(default)]
+    pub conditional_take_profit_triggers: Vec<ApiTriggerRow>,
+    #[serde(default)]
+    pub conditional_stop_loss_triggers: Vec<ApiTriggerRow>,
+    /// Legacy stop-loss account flow: shown on the position, not cancellable from Desk.
+    #[serde(default)]
+    pub take_profit_triggers: Vec<ApiTriggerRow>,
+    #[serde(default)]
+    pub stop_loss_triggers: Vec<ApiTriggerRow>,
+}
+
+/// Legacy and conditional rows both nest the prices under `trigger`.
+#[derive(Debug, Deserialize)]
+pub struct ApiTriggerRow {
+    pub trigger: ApiTrigger,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiTrigger {
+    pub trigger_price_ticks: String,
+    #[serde(default)]
+    pub execution_price_ticks: Option<String>,
+    /// "ioc" | "limit" (SDK `StopLossOrderKind` display form).
+    #[serde(default)]
+    pub kind: String,
+}
+
+impl ApiTrigger {
+    fn is_limit(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("limit")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -406,6 +565,10 @@ pub fn account_to_model(
                 continue;
             };
             let size = u.lots_to_size(lots.abs()).to_f64().unwrap_or(0.0);
+            let long = lots > 0;
+            if sub.subaccount_index == 0 {
+                open_orders.extend(trigger_rows(p, long, size, u));
+            }
             let pm = sub.margin.as_ref().and_then(|m| m.positions.get(&p.symbol));
             let vq = int(&p.virtual_quote_position_lots)? as f64 / 1e6;
             let (mark, u_pnl, margin, liq_px) = match pm {
@@ -425,7 +588,7 @@ pub fn account_to_model(
                 venue: VenueId::Phoenix,
                 kind: MarketKind::Perp,
                 symbol: p.symbol.clone(),
-                side: if lots > 0 { Side::Long } else { Side::Short },
+                side: if long { Side::Long } else { Side::Short },
                 size,
                 entry: p.entry_price_usd.parse().unwrap_or(0.0),
                 mark,
@@ -435,6 +598,16 @@ pub fn account_to_model(
                 equity_usd: margin + u_pnl,
                 claimable: None,
                 position_pubkey: None,
+                take_profit: first_trigger_price(
+                    &p.conditional_take_profit_triggers,
+                    &p.take_profit_triggers,
+                    u,
+                ),
+                stop_loss: first_trigger_price(
+                    &p.conditional_stop_loss_triggers,
+                    &p.stop_loss_triggers,
+                    u,
+                ),
             });
         }
     }
@@ -448,6 +621,75 @@ pub fn account_to_model(
         collateral_usd: Some(collateral),
         available_usd: Some(avail),
         margin_used_usd: Some(used),
+    })
+}
+
+fn ticks_price(ticks: &str, u: &Units) -> Option<f64> {
+    u.ticks_to_price(ticks.parse().ok()?).to_f64()
+}
+
+fn first_trigger_price(
+    conditional: &[ApiTriggerRow],
+    legacy: &[ApiTriggerRow],
+    u: &Units,
+) -> Option<f64> {
+    conditional
+        .iter()
+        .chain(legacy)
+        .find_map(|r| ticks_price(&r.trigger.trigger_price_ticks, u))
+}
+
+/// Conditional TP/SL legs as open-order rows. Legacy stop-loss rows are left out: Desk can't
+/// cancel them (they need the legacy funder flow).
+fn trigger_rows(p: &ApiPosition, long: bool, size: f64, u: &Units) -> Vec<OpenOrder> {
+    let legs = [
+        (Leg::TakeProfit, &p.conditional_take_profit_triggers),
+        (Leg::StopLoss, &p.conditional_stop_loss_triggers),
+    ];
+    legs.into_iter()
+        .flat_map(|(leg, rows)| rows.iter().map(move |r| (leg, &r.trigger)))
+        .filter_map(|(leg, t)| trigger_row(&p.symbol, leg, long, size, t, u))
+        .collect()
+}
+
+fn trigger_row(
+    symbol: &str,
+    leg: Leg,
+    long: bool,
+    size: f64,
+    t: &ApiTrigger,
+    u: &Units,
+) -> Option<OpenOrder> {
+    let order_type = match (leg, t.is_limit()) {
+        (Leg::TakeProfit, true) => OpenOrderType::TakeProfitLimit,
+        (Leg::TakeProfit, false) => OpenOrderType::TakeProfitMarket,
+        (Leg::StopLoss, true) => OpenOrderType::StopLimit,
+        (Leg::StopLoss, false) => OpenOrderType::StopMarket,
+    };
+    let limit_price = match t.is_limit() {
+        true => t
+            .execution_price_ticks
+            .as_deref()
+            .and_then(|x| ticks_price(x, u)),
+        false => None,
+    };
+    Some(OpenOrder {
+        venue: VenueId::Phoenix,
+        symbol: symbol.to_string(),
+        side: if long {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        },
+        outcome: None,
+        price: limit_price,
+        size,
+        status: OrderStatus::Open,
+        order_type,
+        trigger_price: Some(ticks_price(&t.trigger_price_ticks, u)?),
+        venue_order_id: conditional_order_id(leg_direction(leg, long)),
+        client_id: None,
+        created_at: None,
     })
 }
 
@@ -480,6 +722,8 @@ fn sub_open_orders(sub: &Subaccount, units: &HashMap<String, Units>) -> Vec<Open
                 price: u.ticks_to_price(ticks).to_f64(),
                 size: u.lots_to_size(lots).to_f64().unwrap_or(0.0),
                 status: OrderStatus::Open,
+                order_type: OpenOrderType::Limit,
+                trigger_price: None,
                 venue_order_id: format!("{ticks}:{seq}"),
                 client_id: None,
                 created_at: None,
@@ -489,9 +733,123 @@ fn sub_open_orders(sub: &Subaccount, units: &HashMap<String, Units>) -> Vec<Open
     out
 }
 
+// ---------- own fills (`/v1/users/{authority}/trades_v2`) ----------
+
+#[derive(Debug, Deserialize)]
+pub struct TradeHistoryPage {
+    pub data: Vec<ApiTrade>,
+}
+
+/// Amount fields are human-readable decimal strings (base units / USD).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiTrade {
+    #[serde(default)]
+    pub fill_id: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    pub market_symbol: String,
+    pub timestamp: String,
+    pub slot: i64,
+    pub event_index: i32,
+    pub base_lots_delta: String,
+    pub price: String,
+    pub fees: String,
+    pub realized_pnl: String,
+}
+
+/// Newest first, as the venue returns them. Unparseable rows are skipped.
+pub fn trades_to_fills(page: &TradeHistoryPage) -> Vec<Fill> {
+    page.data.iter().filter_map(trade_to_fill).collect()
+}
+
+fn trade_to_fill(t: &ApiTrade) -> Option<Fill> {
+    let delta: f64 = t.base_lots_delta.parse().ok()?;
+    let id = match &t.fill_id {
+        Some(id) => id.clone(),
+        None => format!("{}:{}:{}", t.signature.as_deref()?, t.slot, t.event_index),
+    };
+    Some(Fill {
+        id,
+        venue: VenueId::Phoenix,
+        symbol: t.market_symbol.clone(),
+        side: if delta > 0.0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        },
+        price: t.price.parse().ok()?,
+        size: delta.abs(),
+        fee_usd: t.fees.parse().ok()?,
+        pnl_usd: t.realized_pnl.parse().ok(),
+        at: rfc3339_to_ms(&t.timestamp)?,
+    })
+}
+
+/// "2025-06-01T12:00:00.250Z" / "...+02:00" -> unix ms. No date crate for one field.
+fn rfc3339_to_ms(s: &str) -> Option<i64> {
+    let (date, rest) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|x| x.parse::<i64>().ok());
+    let (year, month, day) = (d.next()??, d.next()??, d.next()??);
+    let (time, offset_min) = split_utc_offset(rest)?;
+    let mut t = time.splitn(3, ':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: f64 = t.next()?.parse().ok()?;
+    let whole =
+        days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 - offset_min * 60;
+    Some(whole * 1000 + (second * 1000.0).round() as i64)
+}
+
+fn split_utc_offset(s: &str) -> Option<(&str, i64)> {
+    if let Some(time) = s.strip_suffix('Z') {
+        return Some((time, 0));
+    }
+    let i = s.rfind(['+', '-'])?;
+    let (time, offset) = s.split_at(i);
+    let (h, m) = offset[1..].split_once(':')?;
+    let minutes = h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?;
+    Some((
+        time,
+        if offset.starts_with('-') {
+            -minutes
+        } else {
+            minutes
+        },
+    ))
+}
+
+/// Days since 1970-01-01 (H. Hinnant's civil-from-days inverse).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let year_of_era = y - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn user_requests_overtake_background() {
+        let http = std::sync::Arc::new(Http::new("http://unused", 10.0));
+        http.throttle().await; // slot taken: the next one is 100 ms out
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (h, t) = (http.clone(), tx.clone());
+        let bg = tokio::spawn(background(async move {
+            h.throttle().await;
+            t.send("background").unwrap();
+        }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        http.throttle().await;
+        tx.send("user").unwrap();
+        bg.await.unwrap();
+        assert_eq!(rx.recv().await, Some("user"));
+        assert_eq!(rx.recv().await, Some("background"));
+    }
 
     fn units() -> HashMap<String, Units> {
         HashMap::from([
@@ -553,6 +911,20 @@ mod tests {
             serde_json::from_str(&j.replace(r#""isolatedOnly":false"#, r#""isolatedOnly":true"#))
                 .unwrap();
         assert!(!mm.isolated_only && iso.to_model().isolated_only);
+        assert_eq!(mm.costs, None, "no riskFactors: no partial costs");
+        let risk: ApiMarket = serde_json::from_str(&j.replace(
+            r#""isolatedOnly":false"#,
+            r#""isolatedOnly":false,"riskFactors":{"maintenance":50.0,"maintenanceBps":5000}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            risk.to_model().costs,
+            Some(Costs {
+                taker_fee: 0.00035,
+                maker_fee: 0.00005,
+                maint_margin: 0.02, // half of 1/25
+            })
+        );
     }
 
     #[test]
@@ -567,8 +939,31 @@ mod tests {
         .unwrap();
         let m = book_to_model(&b.bids, &b.asks, &u, 5);
         assert_eq!(m.bids.len(), 2);
-        assert_eq!(m.bids[1].price, 6105.0 * 0.01);
+        assert_eq!(m.bids[1].price, 61.05);
         assert_eq!(m.asks[0].size, 144.13);
+    }
+
+    #[test]
+    fn snaps_float_noise_to_grid() {
+        let u = Units {
+            tick_size: 100,
+            base_lots_decimals: 2,
+        };
+        assert_eq!(snap_price(5955.0 * 0.01, &u), 59.55);
+        assert_eq!(snap_size(0.1 + 0.2, &u), 0.3);
+        assert_eq!(snap(1.5, Decimal::ZERO), 1.5);
+        let c = snap_candle(
+            Candle {
+                time: 7,
+                open: 61.53999999999999,
+                high: 62.0,
+                low: 61.0,
+                close: 6155.0 * 0.01,
+                volume: 0.1 + 0.2,
+            },
+            &u,
+        );
+        assert_eq!((c.time, c.open, c.close, c.volume), (7, 61.54, 61.55, 0.3));
     }
 
     #[test]
@@ -624,5 +1019,61 @@ mod tests {
             (o.status, o.venue_order_id.as_str()),
             (OrderStatus::Open, "6000:42")
         );
+        assert_eq!((p.take_profit, p.stop_loss), (None, None));
+    }
+
+    /// Row shapes from phoenix-rise-types 0.17 `TraderState*Trigger` (camelCase, trigger nested).
+    #[test]
+    fn position_triggers_become_tpsl_and_rows() {
+        let j = r#"{"snapshot":{"capabilities":{"state":"cold"},"subaccounts":[{"subaccountIndex":0,"collateral":"0",
+            "positions":[{"symbol":"SOL","basePositionLots":"100","entryPriceUsd":"60","virtualQuotePositionLots":"0",
+              "conditionalTakeProfitTriggers":[{"conditionalTakeProfitId":"9","status":"active","trigger":{"triggerPriceTicks":"7000","executionPriceTicks":"6990","side":"ask","kind":"limit","maxSizeLots":"100","fillableSizeLots":"100","filledSizeLots":"0","usePercent":true,"percent":100}}],
+              "stopLossTriggers":[{"stopLossId":"3","status":"active","trigger":{"triggerPriceTicks":"5000","executionPriceTicks":"4500","side":"ask","kind":"ioc"}}]}]}]}}"#;
+        let st: TraderStateResponse = serde_json::from_str(j).unwrap();
+        let a = account_to_model(&st, &units()).unwrap();
+        let p = &a.positions[0];
+        assert_eq!((p.take_profit, p.stop_loss), (Some(70.0), Some(50.0)));
+        // Only the conditional leg is a cancellable row; the legacy SL is shown on the position.
+        assert_eq!(a.open_orders.len(), 1);
+        let o = &a.open_orders[0];
+        assert_eq!(o.order_type, OpenOrderType::TakeProfitLimit);
+        assert_eq!((o.trigger_price, o.price), (Some(70.0), Some(69.9)));
+        assert_eq!((o.side, o.size), (OrderSide::Sell, 1.0));
+        assert_eq!(o.venue_order_id, "cond:gt");
+    }
+
+    #[test]
+    fn trades_become_fills() {
+        let page: TradeHistoryPage = serde_json::from_str(r#"{"data":[
+            {"fillId":"f1","signature":"s","marketSymbol":"SOL","timestamp":"2025-06-01T12:00:00.250Z","slot":1,"slotIndex":0,"eventIndex":2,
+             "baseLotsDelta":"-0.5","price":"150.25","fees":"0.04","realizedPnl":"1.5"},
+            {"signature":"s2","marketSymbol":"SOL","timestamp":"2025-06-01T14:00:00+02:00","slot":7,"eventIndex":3,
+             "baseLotsDelta":"2","price":"150","fees":"0.1","realizedPnl":"0"},
+            {"marketSymbol":"SOL","timestamp":"bad","slot":1,"eventIndex":0,"baseLotsDelta":"1","price":"1","fees":"0","realizedPnl":"0"}
+        ],"hasMore":false}"#).unwrap();
+        let f = trades_to_fills(&page);
+        assert_eq!(f.len(), 2);
+        assert_eq!(
+            (f[0].side, f[0].size, f[0].price),
+            (OrderSide::Sell, 0.5, 150.25)
+        );
+        assert_eq!((f[0].fee_usd, f[0].pnl_usd), (0.04, Some(1.5)));
+        assert_eq!(f[0].at, 1_748_779_200_250);
+        assert_eq!((f[1].id.as_str(), f[1].side), ("s2:7:3", OrderSide::Buy));
+        assert_eq!(f[1].at, 1_748_779_200_000);
+    }
+
+    #[test]
+    fn rfc3339_parses_epoch_and_leap_years() {
+        assert_eq!(rfc3339_to_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            rfc3339_to_ms("2024-02-29T00:00:00Z"),
+            Some(1_709_164_800_000)
+        );
+        assert_eq!(
+            rfc3339_to_ms("2024-02-29T00:00:00-05:30"),
+            Some(1_709_184_600_000)
+        );
+        assert_eq!(rfc3339_to_ms("2024-02-29"), None);
     }
 }

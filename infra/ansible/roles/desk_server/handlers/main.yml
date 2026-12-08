@@ -1,0 +1,5 @@
+- name: Restart desk-server
+  ansible.builtin.systemd_service:
+    name: desk-server
+    state: restarted
+    daemon_reload: true

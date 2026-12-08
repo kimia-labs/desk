@@ -18,10 +18,10 @@ const MIN_DEPOSIT_USDC: u64 = 10;
 
 /// Program + accounts for the on-chain USDC deposit.
 ///
-/// UNRESOLVED CONFLICT: `GET /spot_assets/bridge/info` lists the USDC bridge program as
-/// `pCfAcxHSHgntL64c8DTE4uGKWgKDbJdighG1cFNsH4C`, but every live `Instruction: Deposit`
-/// (2026-12-07) goes through `PCFA5iYgmqK6MqPhWNKg7Yv7auX7VZ4Cx7T1eJyrAMH`. Confirm with
-/// Pacifica before enabling deposits; nothing here picks one silently.
+/// `PCFA5…` is the program Pacifica's own app deposits through: on 2026-12-08 its latest txs
+/// (minutes old, all successful) carry exactly `deposit_ix`'s 10 accounts in order, data =
+/// sha256("global:deposit")[..8] + u64 LE micro-USDC. `GET /spot_assets/bridge/info` names
+/// `pCfAcx…` instead, whose last successful tx was ~46 days earlier: not used.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DepositConfig {
     pub program: Pubkey,
@@ -31,8 +31,8 @@ pub struct DepositConfig {
 }
 
 impl DepositConfig {
-    /// The `PCFA5…` accounts observed in live deposit txs (research 2026-12-07). Opt-in only.
-    pub fn observed_pcfa5() -> Self {
+    /// The `PCFA5…` accounts in Pacifica's live deposit txs (checked again 2026-12-08).
+    pub fn live() -> Self {
         let pk = |s| Pubkey::from_base58(s).expect("const pubkey");
         Self {
             program: pk("PCFA5iYgmqK6MqPhWNKg7Yv7auX7VZ4Cx7T1eJyrAMH"),
@@ -262,15 +262,18 @@ impl Pacifica {
         ))
     }
 
-    /// Unsigned USDC deposit instruction (min 10 USDC). Errors until `Config.deposit` is set.
+    /// Unsigned USDC deposit instruction (min 10 USDC). Main wallet only: Pacifica credits the
+    /// depositor's own account.
     pub fn deposit_instruction(
         &self,
         depositor: &Pubkey,
         amount_usdc: Decimal,
     ) -> Result<Instruction> {
-        let cfg = self.cfg.deposit.as_ref().ok_or_else(|| {
-            Error::Other("Pacifica deposit program unconfirmed (PCFA5… live vs pCfAcx… in bridge/info); set Config.deposit".into())
-        })?;
+        let cfg = self
+            .cfg
+            .deposit
+            .as_ref()
+            .ok_or_else(|| Error::Other("Pacifica deposit disabled (Config.deposit)".into()))?;
         deposit_ix(cfg, depositor, amount_usdc)
     }
 
@@ -373,7 +376,7 @@ mod tests {
 
     #[test]
     fn pdas_match_observed() {
-        let c = DepositConfig::observed_pcfa5();
+        let c = DepositConfig::live();
         let ea = find_program_address(&[b"__event_authority"], &c.program).0;
         assert_eq!(
             ea.to_string(),
@@ -385,7 +388,7 @@ mod tests {
 
     #[test]
     fn deposit_ix_layout() {
-        let c = DepositConfig::observed_pcfa5();
+        let c = DepositConfig::live();
         let me = FakeSigner::main();
         use desk_model::Signer as _;
         let ix = deposit_ix(&c, &me.pubkey(), Decimal::from_str("12.5").unwrap()).unwrap();
@@ -397,11 +400,21 @@ mod tests {
         assert_eq!(ix.accounts[9].pubkey, c.program);
         assert!(deposit_ix(&c, &me.pubkey(), Decimal::from(9)).is_err());
         assert!(deposit_ix(&c, &me.pubkey(), Decimal::from_str("10.0000001").unwrap()).is_err());
-        // Unconfirmed by default.
-        assert!(
+        // On by default, off when the config says so.
+        assert_eq!(
             Pacifica::new(Config::default())
                 .deposit_instruction(&me.pubkey(), Decimal::from(20))
-                .is_err()
+                .unwrap()
+                .program_id,
+            c.program
+        );
+        assert!(
+            Pacifica::new(Config {
+                deposit: None,
+                ..Config::default()
+            })
+            .deposit_instruction(&me.pubkey(), Decimal::from(20))
+            .is_err()
         );
     }
 
@@ -504,7 +517,7 @@ mod tests {
             let url = format!("http://{host}/?api-key=SECRET123");
             let p = Pacifica::new(Config {
                 rest_url: url.clone(),
-                deposit: Some(DepositConfig::observed_pcfa5()),
+                deposit: Some(DepositConfig::live()),
                 rpc_url: Some(url),
                 ..Config::default()
             });
@@ -527,7 +540,7 @@ mod tests {
             return;
         };
         let p = Pacifica::new(Config {
-            deposit: Some(DepositConfig::observed_pcfa5()),
+            deposit: Some(DepositConfig::live()),
             rpc_url: Some(rpc),
             ..Config::default()
         });

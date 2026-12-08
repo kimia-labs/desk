@@ -13,10 +13,9 @@ pub(crate) enum Prio {
     /// User-triggered order / claim / execute.
     Trade = 0,
     Account = 1,
-    /// Visible tickers / books / candles.
-    Market = 2,
-    /// Event lists (cached, refreshed slowly).
-    Events = 3,
+    /// Event lists (cached, refreshed slowly). Market data never uses this budget: it comes
+    /// from Polymarket.
+    Events = 2,
 }
 
 /// A waiter older than this jumps ahead of every non-aged waiter (no starvation).
@@ -27,7 +26,8 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
 struct LimState {
     next: Instant,
     /// Waiters per class: [aged, Trade, Account, Market, Events].
-    waiting: [usize; 5],
+    /// [aged, Trade, Account, Events]
+    waiting: [usize; 4],
 }
 
 /// ONE request budget for the whole venue: slots `1/rps` apart, handed out by priority, with
@@ -51,7 +51,7 @@ impl Limiter {
             interval: Duration::from_secs_f64(1.0 / rps.max(0.01)),
             st: Mutex::new(LimState {
                 next: Instant::now(),
-                waiting: [0; 5],
+                waiting: [0; 4],
             }),
         }
     }
@@ -276,12 +276,12 @@ mod tests {
     async fn limiter_spaces_calls() {
         let l = Limiter::new(2.0);
         let t0 = Instant::now();
-        l.acquire(Prio::Market).await.unwrap();
-        l.acquire(Prio::Market).await.unwrap();
-        l.acquire(Prio::Market).await.unwrap();
+        l.acquire(Prio::Account).await.unwrap();
+        l.acquire(Prio::Account).await.unwrap();
+        l.acquire(Prio::Account).await.unwrap();
         assert_eq!(t0.elapsed(), Duration::from_millis(1000));
         l.pause(Duration::from_secs(5));
-        l.acquire(Prio::Market).await.unwrap();
+        l.acquire(Prio::Account).await.unwrap();
         assert!(t0.elapsed() >= Duration::from_secs(5));
     }
 
@@ -312,7 +312,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(matches!(l.acquire(Prio::Trade).await, Err(Error::Timeout)));
         assert_eq!(t0.elapsed(), ACQUIRE_TIMEOUT);
-        assert_eq!(l.st.lock().unwrap().waiting, [0; 5]);
+        assert_eq!(l.st.lock().unwrap().waiting, [0; 4]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -322,7 +322,7 @@ mod tests {
         l.acquire(Prio::Events).await.unwrap(); // budget now spent for 1s
         let order = Arc::new(Mutex::new(vec![]));
         let mut tasks = vec![];
-        for p in [Prio::Events, Prio::Market, Prio::Account, Prio::Trade] {
+        for p in [Prio::Events, Prio::Account, Prio::Trade] {
             let (l, order) = (l.clone(), order.clone());
             tasks.push(tokio::spawn(async move {
                 l.acquire(p).await.unwrap();
@@ -335,8 +335,8 @@ mod tests {
         }
         assert_eq!(
             *order.lock().unwrap(),
-            vec![Prio::Trade, Prio::Account, Prio::Market, Prio::Events]
+            vec![Prio::Trade, Prio::Account, Prio::Events]
         );
-        assert_eq!(l.st.lock().unwrap().waiting, [0; 5]);
+        assert_eq!(l.st.lock().unwrap().waiting, [0; 4]);
     }
 }

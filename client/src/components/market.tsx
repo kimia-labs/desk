@@ -34,33 +34,48 @@ export function VenueLogo({ venue, size = 14, className }: { venue: Venue; size?
   );
 }
 
-/** Coin mark: letter tile (real coin logos later). */
-// ponytail: Hyperliquid's public coin CDN covers every perp symbol; swap for venue-supplied logo URLs once real APIs land.
+// ponytail: Hyperliquid's public coin CDN covers HL-listed coins only; add venue-supplied logo URLs when venues expose them.
 const coinLogoUrl = (symbol: string) => `https://app.hyperliquid.xyz/coins/${symbol}.svg`;
 
-/** Coin logo fetched by symbol; letter tile if it fails to load (unknown coin, offline). */
+/** Symbols whose logo didn't load this session: skip the request and show the letter at once. */
+const missingLogos = new Set<string>();
+
+/**
+ * Coin logo by symbol, else a round letter avatar. The CDN answers unknown symbols (stocks,
+ * Phoenix-only coins) with 200 + an HTML page, which WebKit may not report as an error, so a
+ * loaded image with no width counts as missing too.
+ */
 export function CoinIcon({ symbol, size = 20, className }: { symbol: string; size?: number; className?: string }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [symbol]);
-  if (!failed)
-    return (
-      <img
-        src={coinLogoUrl(symbol)}
-        alt=""
-        width={size}
-        height={size}
-        onError={() => setFailed(true)}
-        className={cn("shrink-0 rounded-full", className)}
-        style={{ width: size, height: size }}
-      />
-    );
+  const [isMissing, setMissing] = useState(() => missingLogos.has(symbol));
+  useEffect(() => setMissing(missingLogos.has(symbol)), [symbol]);
+  const markMissing = () => {
+    missingLogos.add(symbol);
+    setMissing(true);
+  };
+
+  if (isMissing) return <LetterAvatar symbol={symbol} size={size} className={className} />;
+  return (
+    <img
+      src={coinLogoUrl(symbol)}
+      alt=""
+      width={size}
+      height={size}
+      onError={markMissing}
+      onLoad={(e) => e.currentTarget.naturalWidth === 0 && markMissing()}
+      className={cn("shrink-0 rounded-full", className)}
+      style={{ width: size, height: size }}
+    />
+  );
+}
+
+function LetterAvatar({ symbol, size, className }: { symbol: string; size: number; className?: string }) {
   return (
     <span
       aria-hidden
-      className={cn("flex shrink-0 items-center justify-center rounded-md bg-panel-2 font-semibold text-foreground", className)}
+      className={cn("flex shrink-0 items-center justify-center rounded-full bg-panel-2 font-semibold text-muted-foreground", className)}
       style={{ width: size, height: size, fontSize: Math.round(size * 0.45) }}
     >
-      {symbol[0]}
+      {symbol.charAt(0).toUpperCase()}
     </span>
   );
 }

@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use desk_model::{
     Decimal, Error, OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Result,
-    SignPurpose, Signer, Size, TimeInForce,
+    SignPurpose, Signer, Size, TimeInForce, TpSl,
 };
 use phoenix_rise::core::events::{
     RpcInnerInstructionGroup, RpcInnerInstructionView, RpcInstructionView,
@@ -17,15 +17,20 @@ use phoenix_rise::core::events::{
 use phoenix_rise::events::MarketEvent;
 use phoenix_rise::ix::diagnostics::decode_program_error;
 use phoenix_rise::ix::prelude::{
-    CancelId, CancelOrdersByIdParams, DepositFundsParams, EmberDepositParams, EmberWithdrawParams,
-    LimitOrderParams, MarketOrderParams, OrderFlags, PHOENIX_PROGRAM_ID, Side as PxSide,
-    SplApproveParams, SyncNativeParams, WithdrawFundsParams, WithdrawNativeSolAction,
-    WithdrawNativeSolParams, create_associated_token_account_idempotent_ix,
-    create_cancel_orders_by_id_ix, create_deposit_funds_ix, create_deposit_native_sol_ixs,
-    create_ember_deposit_ix, create_ember_withdraw_ix, create_place_limit_order_ix,
-    create_place_market_order_ix, create_spl_approve_ix, create_withdraw_funds_ix,
-    create_withdraw_native_sol_ix, get_associated_token_address, get_ember_state_address,
-    get_trader_address, usdc_mint,
+    CancelAllParams, CancelId, CancelOrdersByIdParams, ConditionalOrders,
+    CreateConditionalOrdersAccountParams, DepositFundsParams, Direction, EmberDepositParams,
+    EmberWithdrawParams, LimitOrderParams, MarketOrderParams, OrderFlags, PHOENIX_PROGRAM_ID,
+    PlaceLimitOrderWithConditionalsParams, PlacePositionConditionalOrderParams, Side as PxSide,
+    SplApproveParams, StopLossOrderKind, SyncNativeParams, TriggerOrderParams, WithdrawFundsParams,
+    WithdrawNativeSolAction, WithdrawNativeSolParams,
+    create_associated_token_account_idempotent_ix, create_cancel_all_ix,
+    create_cancel_orders_by_id_ix, create_create_conditional_orders_account_ix,
+    create_deposit_funds_ix, create_deposit_native_sol_ixs, create_ember_deposit_ix,
+    create_ember_withdraw_ix, create_place_limit_order_ix,
+    create_place_limit_order_with_conditionals_ix, create_place_market_order_ix,
+    create_place_position_conditional_order_ix, create_spl_approve_ix, create_withdraw_funds_ix,
+    create_withdraw_native_sol_ix, get_associated_token_address, get_conditional_orders_address,
+    get_ember_state_address, get_trader_address, usdc_mint,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde::Deserialize;
@@ -110,8 +115,27 @@ pub fn client_order_id(id: &str) -> u128 {
 
 pub struct OrderPlan {
     pub ix: Instruction,
+    /// Taking orders with TP/SL: the position conditional, placed after the fill in the same tx.
+    pub then: Option<Instruction>,
     pub lots: u64,
 }
+
+impl OrderPlan {
+    pub fn ixs(&self) -> Vec<Instruction> {
+        std::iter::once(self.ix.clone())
+            .chain(self.then.clone())
+            .collect()
+    }
+}
+
+/// Orders packed into one tx by `place_orders`. Bound by CU, not size: a limit order simulated
+/// at 0.5–0.65M CU on a busy mainnet trader (2026-12-08, `live_simulate_packed_scale`), so 2 fit
+/// under `MAX_CU` and 3 ran out. Simulation still runs before Touch ID, so an over-budget pair is
+/// refused unsent.
+/// ponytail: fixed count; pack by simulated CU if lighter accounts should take more per tx.
+pub const MAX_ORDERS_PER_TX: usize = 2;
+/// Solana packet limit for a serialized transaction.
+pub const MAX_TX_BYTES: usize = 1232;
 
 /// `ref_ticks` = best opposite price in ticks; needed only for market orders.
 /// `last_valid_slot` applies to taking orders (market / IOC) only: on a resting order it is the
@@ -176,20 +200,40 @@ pub fn order_ix(
         Ok(create_place_market_order_ix(p).map_err(ix_err)?.into())
     };
 
-    let ix = match &req.kind {
+    let triggers = trigger_pair(req.take_profit.as_ref(), req.stop_loss.as_ref(), buy, &u)?;
+    if req.reduce_only && triggers.is_some() {
+        return Err(reject(
+            "local_tpsl",
+            "TP/SL can't be attached to a reduce-only order",
+        ));
+    }
+    let taking = |ix: Instruction| -> Result<(Instruction, Option<Instruction>)> {
+        let then = triggers
+            .map(|t| position_tpsl_ix(m, keys, authority, t))
+            .transpose()?;
+        Ok((ix, then))
+    };
+
+    let (ix, then) = match &req.kind {
+        OrderKind::Stop { .. } => {
+            return Err(reject(
+                "unsupported",
+                "Phoenix has no stop entry orders: its conditional orders only close an open position (use TP/SL)",
+            ));
+        }
         OrderKind::Market { slippage_bps } => {
             let r = ref_ticks.ok_or_else(|| reject("no_liquidity", "empty book side"))?;
-            market(slippage_cap(
+            taking(market(slippage_cap(
                 r,
                 slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS),
                 buy,
-            ))?
+            ))?)?
         }
         OrderKind::Limit { price, tif } => {
             // Passive rounding: never bid above / offer below what the user typed.
             let ticks = u.price_to_ticks(*price, if buy { Round::Down } else { Round::Up })?;
             match tif {
-                TimeInForce::Ioc => market(ticks)?,
+                TimeInForce::Ioc => taking(market(ticks)?)?,
                 TimeInForce::Gtc | TimeInForce::PostOnly => {
                     let mut b = LimitOrderParams::builder()
                         .trader(authority)
@@ -209,14 +253,251 @@ pub fn order_ix(
                         // slide=false: reject on cross (24577) instead of silently repricing.
                         b = b.post_only(false);
                     }
-                    create_place_limit_order_ix(b.build().map_err(ix_err)?)
-                        .map_err(ix_err)?
-                        .into()
+                    let params = b.build().map_err(ix_err)?;
+                    let ix = match triggers {
+                        Some(t) => limit_with_tpsl_ix(&params, t)?,
+                        None => create_place_limit_order_ix(params).map_err(ix_err)?.into(),
+                    };
+                    (ix, None)
                 }
             }
         }
     };
-    Ok(OrderPlan { ix, lots })
+    Ok(OrderPlan { ix, then, lots })
+}
+
+// ---------- TP/SL (conditional orders) ----------
+
+/// Rent-bearing per-trader account holding conditional orders (SDK default size).
+pub const CONDITIONAL_ORDERS_CAPACITY: u8 = 8;
+/// Worst fill for a market-style TP/SL leg, from its trigger (SDK default).
+pub const TPSL_MARKET_SLIPPAGE_BPS: u32 = 1_000;
+const CONDITIONAL_ID_PREFIX: &str = "cond:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leg {
+    TakeProfit,
+    StopLoss,
+}
+
+/// Closing a long sells: TP fires above the trigger, SL below. Shorts mirror.
+pub fn leg_direction(leg: Leg, long: bool) -> Direction {
+    match (leg, long) {
+        (Leg::TakeProfit, true) | (Leg::StopLoss, false) => Direction::GreaterThan,
+        _ => Direction::LessThan,
+    }
+}
+
+/// `venue_order_id` of a TP/SL row: "cond:gt" / "cond:lt" (symbol travels separately).
+pub fn conditional_order_id(direction: Direction) -> String {
+    let d = match direction {
+        Direction::GreaterThan => "gt",
+        Direction::LessThan => "lt",
+    };
+    format!("{CONDITIONAL_ID_PREFIX}{d}")
+}
+
+/// `Ok(None)` = not a TP/SL id (a resting-order id).
+pub fn parse_conditional_order_id(id: &str) -> Result<Option<Direction>> {
+    let Some(d) = id.strip_prefix(CONDITIONAL_ID_PREFIX) else {
+        return Ok(None);
+    };
+    match d {
+        "gt" => Ok(Some(Direction::GreaterThan)),
+        "lt" => Ok(Some(Direction::LessThan)),
+        _ => Err(reject("bad_order_id", id)),
+    }
+}
+
+/// Greater- and less-than legs of one conditional order. At least one is set.
+#[derive(Debug, Clone, Copy)]
+pub struct TriggerPair {
+    pub greater: Option<TriggerOrderParams>,
+    pub less: Option<TriggerOrderParams>,
+}
+
+/// `None` when neither leg is given. `long` = the position the legs protect.
+pub fn trigger_pair(
+    take_profit: Option<&TpSl>,
+    stop_loss: Option<&TpSl>,
+    long: bool,
+    u: &Units,
+) -> Result<Option<TriggerPair>> {
+    let mut pair = TriggerPair {
+        greater: None,
+        less: None,
+    };
+    for (leg, req) in [(Leg::TakeProfit, take_profit), (Leg::StopLoss, stop_loss)] {
+        let Some(req) = req else { continue };
+        let t = trigger_params(req, leg, long, u)?;
+        match t.trigger_direction() {
+            Direction::GreaterThan => pair.greater = Some(t),
+            Direction::LessThan => pair.less = Some(t),
+        }
+    }
+    Ok((pair.greater.is_some() || pair.less.is_some()).then_some(pair))
+}
+
+/// Prices round passive for the closing side; no limit = IOC capped at
+/// `TPSL_MARKET_SLIPPAGE_BPS` past the trigger.
+fn trigger_params(req: &TpSl, leg: Leg, long: bool, u: &Units) -> Result<TriggerOrderParams> {
+    let closing_buy = !long;
+    let round = if closing_buy { Round::Down } else { Round::Up };
+    let trigger = u.price_to_ticks(req.trigger_price, round)?;
+    let (kind, execution) = match req.limit_price {
+        Some(limit) => (StopLossOrderKind::Limit, u.price_to_ticks(limit, round)?),
+        None => (
+            StopLossOrderKind::IOC,
+            slippage_cap(trigger, TPSL_MARKET_SLIPPAGE_BPS, closing_buy),
+        ),
+    };
+    let trade_side = if closing_buy {
+        PxSide::Bid
+    } else {
+        PxSide::Ask
+    };
+    Ok(TriggerOrderParams::new(
+        leg_direction(leg, long),
+        trade_side,
+        kind,
+        trigger,
+        execution,
+    ))
+}
+
+pub fn conditional_orders_address(authority: &SPubkey) -> Result<SPubkey> {
+    get_conditional_orders_address(&trader_pda(authority)).map_err(ix_err)
+}
+
+pub fn asset_id(m: &ApiMarket) -> Result<u32> {
+    m.asset_id
+        .ok_or_else(|| reject("no_asset_id", format!("{} has no asset id", m.symbol)))
+}
+
+/// One-time, rent-bearing: must precede the first TP/SL of a trader.
+pub fn create_conditional_orders_ix(authority: SPubkey) -> Result<Instruction> {
+    let p = CreateConditionalOrdersAccountParams::builder()
+        .payer(authority)
+        .trader_wallet(authority)
+        .trader_account(trader_pda(&authority))
+        .capacity(CONDITIONAL_ORDERS_CAPACITY)
+        .build()
+        .map_err(ix_err)?;
+    Ok(create_create_conditional_orders_account_ix(p)
+        .map_err(ix_err)?
+        .into())
+}
+
+/// TP/SL on the whole open position (100%), fired on mark price, reduce-only.
+pub fn position_tpsl_ix(
+    m: &ApiMarket,
+    keys: &Keys,
+    authority: SPubkey,
+    t: TriggerPair,
+) -> Result<Instruction> {
+    let mut b = PlacePositionConditionalOrderParams::builder()
+        .payer(authority)
+        .trader_account(trader_pda(&authority))
+        .position_authority(authority)
+        .perp_asset_map(keys.perp_asset_map)
+        .orderbook(parse_pk(&m.market_pubkey)?)
+        .spline_collection(parse_pk(&m.spline_pubkey)?)
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .trader_conditional_orders(conditional_orders_address(&authority)?)
+        .asset_id(asset_id(m)?)
+        .size_percent(100);
+    if let Some(g) = t.greater {
+        b = b.greater_trigger_order(g);
+    }
+    if let Some(l) = t.less {
+        b = b.less_trigger_order(l);
+    }
+    Ok(
+        create_place_position_conditional_order_ix(b.build().map_err(ix_err)?)
+            .map_err(ix_err)?
+            .into(),
+    )
+}
+
+fn limit_with_tpsl_ix(params: &LimitOrderParams, t: TriggerPair) -> Result<Instruction> {
+    let mut b = PlaceLimitOrderWithConditionalsParams::builder()
+        .trader_wallet(params.trader())
+        .trader_account(params.trader_account())
+        .perp_asset_map(params.perp_asset_map())
+        .orderbook(params.orderbook())
+        .spline_collection(params.spline_collection())
+        .global_trader_index(params.global_trader_index().to_vec())
+        .active_trader_buffer(params.active_trader_buffer().to_vec())
+        .payer(params.trader())
+        .trader_conditional_orders(conditional_orders_address(&params.trader())?)
+        .order_packet(params.order_packet());
+    if let Some(g) = t.greater {
+        b = b.greater_trigger_order(g);
+    }
+    if let Some(l) = t.less {
+        b = b.less_trigger_order(l);
+    }
+    Ok(
+        create_place_limit_order_with_conditionals_ix(b.build().map_err(ix_err)?)
+            .map_err(ix_err)?
+            .into(),
+    )
+}
+
+/// One active TP/SL leg: its conditional order index and trigger direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveLeg {
+    pub index: u8,
+    pub direction: Direction,
+}
+
+/// Active legs on `asset_id` pointing in one of `directions`. Mirrors the SDK's
+/// `ConditionalOrderCollection::active_orders`: the index is the raw slot position and slot 0
+/// is reserved ("none" on-chain).
+pub fn active_legs(data: &[u8], asset_id: u32, directions: &[Direction]) -> Result<Vec<ActiveLeg>> {
+    let orders = ConditionalOrders::try_from_account_bytes(data).map_err(ix_err)?;
+    let mut legs = Vec::new();
+    for (slot, order) in orders.iter().enumerate().skip(1) {
+        let order = order.map_err(ix_err)?;
+        if order.asset_id() != asset_id || !order.is_active() {
+            continue;
+        }
+        let index = u8::try_from(slot).map_err(|_| reject("bad_index", slot.to_string()))?;
+        for &direction in directions {
+            let leg = match direction {
+                Direction::GreaterThan => order.greater_trigger_order(),
+                Direction::LessThan => order.less_trigger_order(),
+            };
+            if leg.is_active() {
+                legs.push(ActiveLeg { index, direction });
+            }
+        }
+    }
+    Ok(legs)
+}
+
+/// `executionDirection` for `/v1/ix/cancel-conditional-order` (SDK examples' strings).
+pub fn execution_direction(direction: Direction) -> &'static str {
+    match direction {
+        Direction::GreaterThan => "greater_than",
+        Direction::LessThan => "less_than",
+    }
+}
+
+/// Cancels every resting order this trader has on `m`.
+pub fn cancel_all_ix(m: &ApiMarket, keys: &Keys, authority: SPubkey) -> Result<Instruction> {
+    let p = CancelAllParams::builder()
+        .trader(authority)
+        .trader_account(trader_pda(&authority))
+        .perp_asset_map(keys.perp_asset_map)
+        .orderbook(parse_pk(&m.market_pubkey)?)
+        .spline_collection(parse_pk(&m.spline_pubkey)?)
+        .global_trader_index(keys.global_trader_index.clone())
+        .active_trader_buffer(keys.active_trader_buffer.clone())
+        .build()
+        .map_err(ix_err)?;
+    Ok(create_cancel_all_ix(p).map_err(ix_err)?.into())
 }
 
 /// Worst acceptable price in ticks: buy rounds up, sell rounds down (integer math).
@@ -456,7 +737,7 @@ pub fn api_ix(i: &ApiIx) -> Result<Instruction> {
     })
 }
 
-/// Most a register tx may take from the user (rent for trader accounts is ~0.04 SOL).
+/// Most a register tx may take from the user (rent + fees measured 0.0279 SOL, 2026-12-08).
 pub const MAX_REGISTER_LAMPORTS: u64 = 100_000_000;
 const COMPUTE_BUDGET_ID: &str = "ComputeBudget111111111111111111111111111111";
 
@@ -588,6 +869,57 @@ pub fn writable_accounts(ixs: &[Instruction]) -> Vec<String> {
 // ---------- errors ----------
 
 /// `meta.err` / simulation err -> `Error::Rejected` with the venue's numeric code where present.
+fn sim_logs(v: &Value) -> Vec<String> {
+    v["logs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| l.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Program log when the trader PDA doesn't exist yet (seen live 2026-12-08, DepositFunds/ReallocTrader).
+const UNREGISTERED_TRADER_LOG: &str = "DynamicTrader header is too small";
+
+/// Failed simulation -> typed error. The program reports a never-activated wallet only as
+/// InvalidAccountData, so the logs decide NotOnboarded.
+pub fn map_sim_error(err: &Value, logs: &[String], ixs: &[Instruction]) -> Error {
+    tracing::warn!(?logs, "phoenix simulation failed");
+    if logs.iter().any(|l| l.contains(UNREGISTERED_TRADER_LOG)) {
+        return Error::NotOnboarded;
+    }
+    if let Some((have, need)) = logs.iter().find_map(|l| insufficient_lamports(l)) {
+        return Error::Rejected {
+            code: INSUFFICIENT_SOL.into(),
+            message: format!(
+                "Not enough SOL: needs {} SOL, wallet has {} SOL. Add at least {} SOL (plus a little for network fees) and try again.",
+                sol(need),
+                sol(have),
+                sol(need.saturating_sub(have)),
+            ),
+        };
+    }
+    map_tx_error(err, ixs)
+}
+
+/// `Error::Rejected` code when the wallet can't cover rent/fees/transfer.
+pub const INSUFFICIENT_SOL: &str = "insufficient_sol";
+
+/// System program log: "Transfer: insufficient lamports 26730684, need 27879040" -> (have, need).
+fn insufficient_lamports(log: &str) -> Option<(u64, u64)> {
+    let rest = log.split("insufficient lamports ").nth(1)?;
+    let (have, need) = rest.split_once(", need ")?;
+    Some((have.trim().parse().ok()?, need.trim().parse().ok()?))
+}
+
+/// Lamports -> SOL text, rounded up to 4 decimals so "add X" is never short.
+fn sol(lamports: u64) -> String {
+    let tenth_milli = lamports.div_ceil(100_000);
+    format!("{}.{:04}", tenth_milli / 10_000, tenth_milli % 10_000)
+}
+
 pub fn map_tx_error(err: &Value, ixs: &[Instruction]) -> Error {
     if let Some([idx, inner]) = err
         .get("InstructionError")
@@ -730,6 +1062,26 @@ impl Rpc {
         clamp_fee(fee, cap)
     }
 
+    /// Raw account bytes; `None` if the account doesn't exist.
+    pub async fn account_data(&self, addr: &SPubkey) -> Result<Option<Vec<u8>>> {
+        let r = self
+            .call(
+                "getAccountInfo",
+                json!([addr.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
+            )
+            .await?;
+        let v = &r["value"];
+        if v.is_null() {
+            return Ok(None);
+        }
+        let b64 = v["data"][0]
+            .as_str()
+            .ok_or_else(|| Error::Decode("account data".into()))?;
+        B64.decode(b64)
+            .map(Some)
+            .map_err(|e| Error::Decode(format!("account data: {e}")))
+    }
+
     /// Returns (err, unitsConsumed). Unsigned tx is fine: sigVerify off, blockhash replaced.
     pub async fn balance(&self, addr: &SPubkey) -> Result<u64> {
         self.call(
@@ -741,12 +1093,12 @@ impl Rpc {
             .ok_or_else(|| Error::Decode("balance".into()))
     }
 
-    /// Simulate and return `addr`'s lamports after the tx (None if the simulation failed).
+    /// Simulate and return `addr`'s lamports after the tx (None if the simulation failed) + logs.
     pub async fn simulate_lamports_after(
         &self,
         tx: &[u8],
         addr: &SPubkey,
-    ) -> Result<(Option<Value>, Option<u64>)> {
+    ) -> Result<(Option<Value>, Option<u64>, Vec<String>)> {
         let r = self
             .call(
                 "simulateTransaction",
@@ -756,7 +1108,7 @@ impl Rpc {
             .await?;
         let v = &r["value"];
         let err = v.get("err").filter(|e| !e.is_null()).cloned();
-        Ok((err, v["accounts"][0]["lamports"].as_u64()))
+        Ok((err, v["accounts"][0]["lamports"].as_u64(), sim_logs(v)))
     }
 
     pub async fn simulate(&self, tx: &[u8]) -> Result<(Option<Value>, Option<u64>, Vec<String>)> {
@@ -768,15 +1120,7 @@ impl Rpc {
             .await?;
         let v = &r["value"];
         let err = v.get("err").filter(|e| !e.is_null()).cloned();
-        let logs = v["logs"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|l| l.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok((err, v["unitsConsumed"].as_u64(), logs))
+        Ok((err, v["unitsConsumed"].as_u64(), sim_logs(v)))
     }
 
     pub async fn send(&self, tx: &[u8]) -> Result<String> {
@@ -1202,6 +1546,10 @@ pub(crate) mod tests {
             base_lots_decimals: 2,
             leverage_tiers: vec![LeverageTier { max_leverage: 25.0 }],
             isolated_only: false,
+            asset_id: Some(0),
+            taker_fee: None,
+            maker_fee: None,
+            risk_factors: None,
         }
     }
 
@@ -1222,7 +1570,166 @@ pub(crate) mod tests {
             size: Size::Base(Decimal::from_str(size).unwrap()),
             reduce_only,
             leverage: None,
+            take_profit: None,
+            stop_loss: None,
         }
+    }
+
+    fn leg(trigger: &str, limit: Option<&str>) -> TpSl {
+        TpSl {
+            trigger_price: Decimal::from_str(trigger).unwrap(),
+            limit_price: limit.map(|l| Decimal::from_str(l).unwrap()),
+        }
+    }
+
+    fn auth() -> SPubkey {
+        parse_pk("HCrPXLByGqRh2szQi3gj7oRdRVBNi1gccAyn4CQCT3HK").unwrap()
+    }
+
+    #[test]
+    fn tpsl_legs_fire_the_right_way_for_each_side() {
+        let u = sol_market().units();
+        let (tp, sl) = (leg("70", None), leg("50", Some("49.99")));
+        let long = trigger_pair(Some(&tp), Some(&sl), true, &u)
+            .unwrap()
+            .unwrap();
+        let g = long.greater.unwrap();
+        let l = long.less.unwrap();
+        // Long closes by selling: TP above (greater), SL below (less).
+        assert_eq!(g.trigger_direction(), Direction::GreaterThan);
+        assert_eq!(g.trade_side(), PxSide::Ask);
+        assert_eq!(g.order_kind(), StopLossOrderKind::IOC);
+        assert_eq!(g.trigger_price(), 7_000);
+        assert_eq!(g.execution_price(), 6_300); // 10% under trigger
+        assert_eq!(l.order_kind(), StopLossOrderKind::Limit);
+        assert_eq!((l.trigger_price(), l.execution_price()), (5_000, 4_999));
+
+        let short = trigger_pair(Some(&tp), None, false, &u).unwrap().unwrap();
+        let s = short.less.unwrap();
+        assert!(short.greater.is_none());
+        assert_eq!(s.trade_side(), PxSide::Bid);
+        assert_eq!(s.execution_price(), 7_700);
+        assert!(trigger_pair(None, None, true, &u).unwrap().is_none());
+    }
+
+    #[test]
+    fn conditional_ids_round_trip() {
+        for d in [Direction::GreaterThan, Direction::LessThan] {
+            let id = conditional_order_id(d);
+            assert_eq!(parse_conditional_order_id(&id).unwrap(), Some(d));
+        }
+        assert_eq!(parse_conditional_order_id("6100:7").unwrap(), None);
+        assert!(parse_conditional_order_id("cond:up").is_err());
+        assert_eq!(leg_direction(Leg::StopLoss, false), Direction::GreaterThan);
+    }
+
+    #[test]
+    fn market_order_with_tpsl_adds_position_conditional() {
+        let mut r = req(
+            OrderKind::Market { slippage_bps: None },
+            OrderSide::Buy,
+            "1",
+            false,
+        );
+        r.take_profit = Some(leg("70", None));
+        let p = order_ix(&r, &sol_market(), &keys(), auth(), Some(6_100), Some(9)).unwrap();
+        let then = p.then.expect("position conditional");
+        assert_eq!(then.program_id, *PHOENIX_PROGRAM_ID);
+        assert_eq!(then.accounts.len(), 13);
+        let cond = conditional_orders_address(&auth()).unwrap();
+        assert!(
+            then.accounts
+                .iter()
+                .any(|a| a.pubkey == cond && a.is_writable)
+        );
+
+        r.reduce_only = true;
+        let e = order_ix(&r, &sol_market(), &keys(), auth(), Some(6_100), Some(9));
+        assert!(matches!(e, Err(Error::Rejected { code, .. }) if code == "local_tpsl"));
+    }
+
+    #[test]
+    fn limit_order_with_tpsl_is_one_ix() {
+        let plain = req(
+            OrderKind::Limit {
+                price: Decimal::from(61),
+                tif: TimeInForce::Gtc,
+            },
+            OrderSide::Sell,
+            "1",
+            false,
+        );
+        let mut r = plain.clone();
+        r.stop_loss = Some(leg("65", None));
+        let with = order_ix(&r, &sol_market(), &keys(), auth(), None, None).unwrap();
+        let without = order_ix(&plain, &sol_market(), &keys(), auth(), None, None).unwrap();
+        assert!(with.then.is_none());
+        assert_ne!(with.ix.data[..8], without.ix.data[..8]);
+        let cond = conditional_orders_address(&auth()).unwrap();
+        assert!(with.ix.accounts.iter().any(|a| a.pubkey == cond));
+    }
+
+    /// Conditional-orders account bytes, layout from the SDK's own fixture; discriminant seen
+    /// on a live mainnet account. Each entry: (slot, asset, greater active, less active).
+    fn conditional_account(slots: &[(usize, u32, bool, bool)]) -> Vec<u8> {
+        const HEADER: usize = 96;
+        const SLOT: usize = 112;
+        let capacity = 4;
+        let mut b = vec![0u8; HEADER + capacity * SLOT];
+        b[..8].copy_from_slice(&[0x93, 0x74, 0xe5, 0xb1, 0xf9, 0xc8, 0x92, 0x31]);
+        b[88] = slots.len() as u8;
+        b[89] = capacity as u8;
+        for &(slot, asset, greater, less) in slots {
+            let o = HEADER + slot * SLOT;
+            b[o + 56..o + 60].copy_from_slice(&asset.to_le_bytes());
+            b[o + 60] = 0x01;
+            b[o + 64 + 17] = u8::from(greater);
+            b[o + 88 + 17] = u8::from(less);
+        }
+        b
+    }
+
+    #[test]
+    fn active_legs_use_raw_slot_index() {
+        let data =
+            conditional_account(&[(1, 7, true, false), (2, 9, true, true), (3, 7, false, true)]);
+        let both = [Direction::GreaterThan, Direction::LessThan];
+        let leg = |index, direction| ActiveLeg { index, direction };
+        assert_eq!(
+            active_legs(&data, 7, &both).unwrap(),
+            [leg(1, Direction::GreaterThan), leg(3, Direction::LessThan)]
+        );
+        assert_eq!(
+            active_legs(&data, 9, &[Direction::LessThan]).unwrap(),
+            [leg(2, Direction::LessThan)]
+        );
+        assert!(active_legs(&data, 42, &both).unwrap().is_empty());
+    }
+
+    #[test]
+    fn execution_direction_strings() {
+        assert_eq!(execution_direction(Direction::GreaterThan), "greater_than");
+        assert_eq!(execution_direction(Direction::LessThan), "less_than");
+    }
+
+    #[test]
+    fn create_account_and_cancel_all_build() {
+        let c = create_conditional_orders_ix(auth()).unwrap();
+        assert_eq!(c.data[8..], [CONDITIONAL_ORDERS_CAPACITY]);
+        assert!(c.accounts.iter().any(|a| a.pubkey == auth() && a.is_signer));
+        let all = cancel_all_ix(&sol_market(), &keys(), auth()).unwrap();
+        assert_eq!(all.program_id, *PHOENIX_PROGRAM_ID);
+    }
+
+    #[test]
+    fn no_asset_id_refuses_tpsl() {
+        let mut m = sol_market();
+        m.asset_id = None;
+        let u = m.units();
+        let t = trigger_pair(Some(&leg("70", None)), None, true, &u)
+            .unwrap()
+            .unwrap();
+        assert!(position_tpsl_ix(&m, &keys(), auth(), t).is_err());
     }
 
     #[test]
@@ -1443,6 +1950,53 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn stop_orders_are_unsupported() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let stop = OrderKind::Stop {
+            trigger_price: Decimal::from(70),
+            limit_price: None,
+        };
+        let r = order_ix(
+            &req(stop, OrderSide::Buy, "1", false),
+            &sol_market(),
+            &keys(),
+            auth,
+            None,
+            None,
+        );
+        assert!(matches!(r, Err(Error::Rejected { code, .. }) if code == "unsupported"));
+    }
+
+    /// A full pack of GTC limits with TP/SL (the largest order ix) plus compute budget, signed,
+    /// fits one packet.
+    #[test]
+    fn packed_orders_fit_one_packet() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let ixs: Vec<Instruction> = (0..MAX_ORDERS_PER_TX)
+            .flat_map(|i| {
+                let mut r = req(
+                    OrderKind::Limit {
+                        price: Decimal::from(60 - i as i64),
+                        tif: TimeInForce::Gtc,
+                    },
+                    OrderSide::Buy,
+                    "1",
+                    false,
+                );
+                r.client_id = format!("0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6{i}");
+                r.stop_loss = Some(leg("40", None));
+                order_ix(&r, &sol_market(), &keys(), auth, None, None)
+                    .unwrap()
+                    .ixs()
+            })
+            .collect();
+        let full = with_budget(MAX_CU, 1, &ixs);
+        let m = compile(&auth, &full, Hash::new_from_array([9; 32])).unwrap();
+        let size = wire(&[[0u8; 64]], &message_bytes(&m)).len();
+        assert!(size <= MAX_TX_BYTES, "{size} bytes");
+    }
+
     /// Build -> sign -> serialize, then decode the wire with the Solana SDK and check it.
     #[tokio::test]
     async fn signed_v0_tx_roundtrips() {
@@ -1531,6 +2085,27 @@ pub(crate) mod tests {
         assert_eq!(s.len(), 3);
         assert!(s[1].data.ends_with(&10_000_000u64.to_le_bytes()));
         assert_eq!(withdraw_sol_ixs(&keys(), auth, 1).unwrap().len(), 1);
+    }
+
+    /// Live 2026-12-08: activation from a wallet 0.0012 SOL short of the rent.
+    #[test]
+    fn insufficient_sol_is_readable() {
+        let logs = vec!["Transfer: insufficient lamports 26730684, need 27879040".to_string()];
+        let err = json!({"InstructionError": [0, {"Custom": 1}]});
+        match map_sim_error(&err, &logs, &[]) {
+            Error::Rejected { code, message } => {
+                assert_eq!(code, INSUFFICIENT_SOL);
+                assert!(
+                    message.contains(
+                        "needs 0.0279 SOL, wallet has 0.0268 SOL. Add at least 0.0012 SOL"
+                    ),
+                    "{message}"
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(sol(1_000_000_000), "1.0000");
+        assert_eq!(insufficient_lamports("Program log: something else"), None);
     }
 
     #[test]

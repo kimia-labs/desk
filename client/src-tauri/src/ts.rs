@@ -5,7 +5,15 @@
 
 use std::path::PathBuf;
 
+use desk_backtest::{
+    BacktestEvent, BacktestResult, BtError, BtPoint, BtStats, BtTrade, RunSpec, RunStatus,
+    RunSummary,
+};
+use desk_engine::algo::{
+    AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
+};
 use desk_model::*;
+use desk_wire::{CandleUpdate, ErrorKind, Merged, StatusUpdate, TradesUpdate};
 use ts_rs::{Config, TS};
 
 use crate::dto::*;
@@ -31,18 +39,22 @@ fn generate() -> String {
         MarketKind,
         Side,
         Position,
+        OpenOrderType,
         OpenOrder,
         Fill,
         VenueAccount,
         Desk,
         Market,
+        Costs,
         Ticker,
         Level,
         Book,
         Candle,
+        FundingRate,
         Trade,
         PredictionOutcome,
         PredictionEvent,
+        PredictionQuote,
         NewsItem,
         CalendarKind,
         CalendarEvent,
@@ -50,15 +62,44 @@ fn generate() -> String {
         TimeInForce,
         OrderKind,
         Size,
+        TpSl,
         OrderRequest,
         OrderStatus,
         OrderResult,
+        // desk-engine algos
+        Schedule,
+        TwapSlice,
+        Fallback,
+        Shape,
+        Curve,
+        AlgoKind,
+        AlgoSpec,
+        AlgoStatus,
+        Resting,
+        AlgoState,
+        // desk-backtest
+        RunSpec,
+        BacktestEvent,
+        RunStatus,
+        RunSummary,
+        BtStats,
+        BtTrade,
+        BtPoint,
+        BacktestResult,
+        BtError,
         // app
+        OrderOutcome,
         ErrorKind,
         ErrorDto,
         WalletKind,
+        WalletStorage,
         WalletStatus,
+        WalletCreated,
+        WalletBalances,
+        VenueEquity,
+        EquityPoint,
         SecurityMode,
+        SessionStatus,
         Merged,
         BookVenue,
         Sub,

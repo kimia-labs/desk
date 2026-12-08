@@ -1,0 +1,12 @@
+# Bundled into the app by scripts/build-python.sh (macOS arm64, CPython 3.13, wheels only).
+# Bumping pynesys-pynecore: also bump kimia_bt/pyne.py PINNED and rerun the kimia_bt tests.
+numpy==2.5.5 \
+    --hash=sha256:7e71ac4284c700afa654e2d15b1b174166710dca932f24045e5dc92001b5bda0 \
+    --hash=sha256:e0cf407a83118faf0463ade48a4533982f1737c7c58aac29e08855f7d9ad2977
+pandas==3.1.2 \
+    --hash=sha256:7993f966066ad8d33e0011bc13937205e1a679fde3dae97a2f46c712dffce375
+pynesys-pynecore==6.16.3 \
+    --hash=sha256:c34ec123da5004bffa214f19c04a0dfa03bb93d3a08bb2641602e97850d6418c \
+    --hash=sha256:372ea8e3deb3cded519e62dd2690f91cb641242b8a700c534718dddd73d19fce
+python-dateutil==4.0.0 \
+    --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c

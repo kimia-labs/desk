@@ -30,6 +30,66 @@ fn venue_in(f: &Fake, state_dir: Option<std::path::PathBuf>) -> JupPredict {
         rpc_url: format!("{}/rpc", f.url),
         max_rps: Some(1000.0),
         state_dir,
+        clob_url: format!("{}/clob", f.url),
+        gamma_url: format!("{}/gamma", f.url),
+        ws_url: "ws://127.0.0.1:9/unused".into(),
+    })
+}
+
+/// Polymarket Yes token of `POLY-1` (not in the events fixture: found via Gamma).
+const TOK1: &str = "111";
+/// Yes token of `POLY-3215008` (from the events fixture).
+const TOK_FED: &str =
+    "111662129652828266889360374468657435151479595863413519836161861837506140152890";
+
+fn gamma_market() -> Value {
+    json!({"id": "1", "conditionId": "0xc1", "question": "q", "closed": false,
+        "outcomes": "[\"Yes\", \"No\"]", "outcomePrices": "[\"0.97\", \"0.03\"]",
+        "clobTokenIds": format!("[\"{TOK1}\", \"222\"]"),
+        "orderPriceMinTickSize": 0.001, "orderMinSize": 5,
+        "feesEnabled": true, "feeSchedule": {"rate": 0.05}})
+}
+
+fn pm_book(token: &str) -> Value {
+    json!({"market": "0xc1", "asset_id": token, "timestamp": "1700000000000", "hash": "h",
+        "bids": [{"price": "0.967", "size": "10"}, {"price": "0.969", "size": "100"}],
+        "asks": [{"price": "0.973", "size": "5"}, {"price": "0.971", "size": "7"}],
+        "min_order_size": "5", "tick_size": "0.001"})
+}
+
+/// Polymarket CLOB + Gamma, under `/clob` and `/gamma`.
+fn polymarket(m: &str, p: &str, b: &Value) -> Option<(u16, Value)> {
+    let tokens = || -> Vec<String> {
+        b.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x["token_id"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let path = p.split('?').next().unwrap();
+    Some(match (m, path) {
+        ("GET", "/gamma/markets/1") => (200, gamma_market()),
+        ("GET", "/gamma/markets") => (200, json!([gamma_market()])),
+        ("GET", "/clob/book") => (200, pm_book(p.split("token_id=").nth(1).unwrap_or(""))),
+        ("POST", "/clob/midpoints") => (
+            200,
+            tokens().into_iter().map(|t| (t, json!("0.97"))).collect(),
+        ),
+        ("POST", "/clob/prices") => (
+            200,
+            tokens()
+                .into_iter()
+                .map(|t| (t, json!({"BUY": "0.969", "SELL": "0.971"})))
+                .collect(),
+        ),
+        ("GET", "/clob/prices-history") => (
+            200,
+            json!({"history": [
+                {"t": 1_796_048_113, "p": 0.9615}, {"t": 1_796_048_412, "p": 0.97},
+                {"t": 1_796_049_000, "p": 0.9}]}),
+        ),
+        _ if p.starts_with("/clob") || p.starts_with("/gamma") => (404, json!({"error": p})),
+        _ => return None,
     })
 }
 
@@ -151,6 +211,9 @@ fn handler(sc: Sc) -> impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync 
                 json!({"jsonrpc": "2.0", "id": 1, "result": rpc(&sc, b)}),
             );
         }
+        if let Some(r) = polymarket(m, p, b) {
+            return r;
+        }
         let path = p.split('?').next().unwrap();
         match (m, path) {
             ("POST", "/orders") => (200, built(sc.user, true)),
@@ -170,10 +233,7 @@ fn handler(sc: Sc) -> impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync 
                 json!({"data": [{"pubkey": "OrdPk1", "marketId": "POLY-1", "isYes": false, "isBuy": true,
                                   "contractsMicro": "2500000", "createdAt": 1765100000}]}),
             ),
-            ("GET", "/markets/POLY-1") => (200, fx("market.json")),
-            ("GET", "/orderbook/POLY-1") => (200, fx("orderbook.json")),
             ("GET", "/events") => (200, fx("events.json")),
-            ("GET", "/forecast") => (200, fx("forecast.json")),
             _ => (404, json!({"code": "not_found", "message": p})),
         }
     }
@@ -189,7 +249,20 @@ fn buy(usd: &str) -> OrderRequest {
         size: Size::Usd(usd.parse().unwrap()),
         reduce_only: false,
         leverage: None,
+        take_profit: None,
+        stop_loss: None,
     }
+}
+
+#[tokio::test]
+async fn wallet_balances_read_sol_and_usdc_only() {
+    let user = FakeSigner::new(1).pubkey();
+    let mut sc = Sc::new(user);
+    sc.lamports = 2_500_000_000;
+    sc.usdc = 12_340_000;
+    let f = serve(handler(sc)).await;
+    let (sol, usdc) = venue(&f).wallet_balances(&user).await.unwrap();
+    assert_eq!((sol, usdc), (2.5, 12.34), "Token-2022 other mint ignored");
 }
 
 #[tokio::test]
@@ -321,6 +394,9 @@ async fn keyed_urls_never_leak_into_errors() {
         rpc_url: format!("http://127.0.0.1:{port}/?api-key=SECRETKEY"),
         max_rps: Some(1000.0),
         state_dir: None,
+        clob_url: format!("http://127.0.0.1:{port}"),
+        gamma_url: format!("http://127.0.0.1:{port}"),
+        ws_url: format!("ws://127.0.0.1:{port}"),
     });
     let signer = FakeSigner::new(1);
     let errs = [
@@ -462,6 +538,14 @@ async fn local_validation() {
         code(v.place_order(&r, &s).await.unwrap_err()),
         "market_only"
     );
+    r.kind = OrderKind::Stop {
+        trigger_price: Decimal::new(5, 1),
+        limit_price: None,
+    };
+    assert_eq!(
+        code(v.place_order(&r, &s).await.unwrap_err()),
+        "market_only"
+    );
     let mut r = buy("10");
     r.outcome = None;
     assert_eq!(
@@ -566,12 +650,72 @@ async fn reads_via_fake() {
     let v = venue(&f);
     assert_eq!(v.events().await.unwrap().len(), 2);
     assert_eq!(v.markets().await.unwrap().len(), 3);
-    assert_eq!(v.tickers().await.unwrap().len(), 2);
+    // Only markets with Polymarket ids in the list get a ticker (one batch call).
+    let t = v.tickers().await.unwrap();
+    assert_eq!(t.len(), 1);
+    assert_eq!(
+        (t[0].market_id.as_str(), t[0].last),
+        ("jupiter_predict:POLY-3215008", 0.97)
+    );
+    assert_eq!(
+        f.calls("/clob/midpoints")[0],
+        json!([{"token_id": TOK_FED}])
+    );
     assert_eq!(f.calls("/events").len(), 1, "events cached");
-    assert_eq!(v.book("POLY-1").await.unwrap().bids[0].price, 0.969);
+
+    // POLY-1 isn't listed: its ids come from Gamma, once.
+    let b = v.book("POLY-1").await.unwrap();
+    assert_eq!(
+        (b.bids[0].price, b.asks[0].price),
+        (0.969, 0.971),
+        "best first"
+    );
+    assert_eq!(v.ticker("POLY-1").await.unwrap().last, 0.97);
     let c = v.candles("POLY-1", "15m", 0, i64::MAX).await.unwrap();
     assert_eq!(c.len(), 2);
+    assert_eq!((c[0].open, c[0].close), (0.9615, 0.97));
     assert!(v.candles("POLY-1", "7m", 0, 1).await.is_err());
+    assert_eq!(f.calls("/gamma/markets/1").len(), 1, "ids cached");
+    assert!(f.calls("/orderbook").is_empty() && f.calls("/markets/").is_empty());
+
+    // Team markets (POLY-<n>-<idx>) are never guessed from Gamma ids.
+    assert!(matches!(
+        v.book("POLY-7-1").await,
+        Err(Error::Rejected { code, .. }) if code == "unknown_market"
+    ));
+
+    // Fee preview: $20 Yes buy on POLY-1's asks (0.971 ×7, 0.973 ×5 ≈ $12), venue rate 0.05.
+    let q = v
+        .quote(
+            "POLY-1",
+            OrderSide::Buy,
+            Side::Yes,
+            &Size::Usd("20".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(q.partial, "12 contracts can't absorb $20");
+    assert!((q.contracts - 12.0).abs() < 1e-9);
+    let fee = crate::fees(7.0, 0.971, 0.05);
+    let fee2 = crate::fees(5.0, 0.973, 0.05);
+    assert!((q.fee_usd - (fee.0 + fee.1 + fee2.0 + fee2.1)).abs() < 1e-9);
+    assert!((q.total_usd - (q.notional_usd + q.fee_usd)).abs() < 1e-9);
+    // No sell walks the Yes asks flipped: 1 − 0.971 = 0.029 first.
+    let q = v
+        .quote(
+            "POLY-1",
+            OrderSide::Sell,
+            Side::No,
+            &Size::Base("3".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!((q.avg_price - 0.029).abs() < 1e-9);
+    assert_eq!(
+        f.calls("/gamma/markets?").len(),
+        0,
+        "fee rate came with the Gamma lookup"
+    );
     let a = v.account(&Pubkey([0; 32])).await.unwrap();
     assert_eq!(a.positions.len(), 3);
     assert_eq!(a.status, VenueStatus::Ok);
@@ -595,54 +739,119 @@ async fn reads_via_fake() {
     assert!((a.equity_usd - (58.12 * 0.08 + 117.254 + 10.0)).abs() < 1e-9);
 }
 
-#[tokio::test]
-async fn run_polls_subs_and_backs_off() {
-    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let h2 = hits.clone();
-    let inner = handler(Sc::new(Pubkey([0; 32])));
-    // First orderbook call fails (502), later ones succeed.
-    let f = serve(move |m: &str, p: &str, b: &Value| {
-        if p.starts_with("/orderbook") && h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
-        {
-            return (502, json!("bad gateway"));
+/// Fake Polymarket market WebSocket: on subscribe, sends a snapshot of each asked token, then
+/// one price change moving the best bid of the first token. Ignores PINGs.
+async fn ws_serve() -> String {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+                while let Some(Ok(Message::Text(t))) = ws.next().await {
+                    let Ok(sub) = serde_json::from_str::<Value>(&t) else {
+                        continue;
+                    };
+                    let ids: Vec<String> = sub["assets_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect();
+                    let snap: Vec<Value> = ids
+                        .iter()
+                        .map(|t| {
+                            let mut b = pm_book(t);
+                            b["event_type"] = json!("book");
+                            b
+                        })
+                        .collect();
+                    ws.send(Message::text(Value::from(snap).to_string()))
+                        .await
+                        .unwrap();
+                    let change = json!({"event_type": "price_change", "market": "0xc1",
+                        "timestamp": "1700000000001",
+                        "price_changes": [{"asset_id": ids[0], "price": "0.970", "size": "50",
+                            "side": "BUY", "best_bid": "0.970", "best_ask": "0.971"}]});
+                    ws.send(Message::text(change.to_string())).await.unwrap();
+                    let trade = json!({"event_type": "last_trade_price", "asset_id": ids[0],
+                        "price": "0.971", "size": "12", "side": "BUY",
+                        "timestamp": "1700000000002"});
+                    ws.send(Message::text(trade.to_string())).await.unwrap();
+                }
+            });
         }
-        inner(m, p, b)
-    })
-    .await;
-    let v = venue(&f);
+    });
+    url
+}
+
+#[tokio::test]
+async fn run_streams_market_data_from_polymarket_and_polls_account() {
+    let f = serve(handler(Sc::new(Pubkey([0; 32])))).await;
+    let v = JupPredict::new(Config {
+        ws_url: ws_serve().await,
+        ..venue(&f).cfg.clone()
+    });
+    let sym = || "POLY-1".to_string();
     let (_stx, srx) = watch::channel(vec![
-        Subscription::Ticker {
-            symbol: "POLY-1".into(),
+        Subscription::Ticker { symbol: sym() },
+        Subscription::Book { symbol: sym() },
+        Subscription::Trades { symbol: sym() },
+        Subscription::Candles {
+            symbol: sym(),
+            interval: "1m".into(),
         },
-        Subscription::Book {
-            symbol: "POLY-1".into(),
+        Subscription::Account {
+            owner: Pubkey([0; 32]),
         },
     ]);
-    let (tx, mut rx) = mpsc::channel(16);
-    let (mut got_status, mut got_ticker, mut got_book) = (false, false, false);
-    let run = v.run(srx, tx);
+    let (tx, mut rx) = mpsc::channel(64);
+    let id = "jupiter_predict:POLY-1";
+    let (mut ok, mut books, mut mids, mut trade, mut candle, mut account) =
+        (false, 0, vec![], false, false, false);
     let collect = async {
-        while !(got_status && got_ticker && got_book) {
+        while !(ok && books >= 2 && mids.len() >= 2 && trade && candle && account) {
             match rx.recv().await.unwrap() {
                 Event::Status {
                     status: VenueStatus::Ok,
                     ..
-                } => got_status = true,
-                Event::Ticker(t) => got_ticker = t.market_id == "jupiter_predict:POLY-3215008",
-                Event::Book { market_id, .. } => got_book = market_id == "jupiter_predict:POLY-1",
+                } => ok = true,
+                Event::Book { market_id, .. } if market_id == id => books += 1,
+                Event::Ticker(t) if t.market_id == id => mids.push(t.last),
+                Event::Trades { market_id, trades } if market_id == id => {
+                    trade = trades[0].size == 12.0;
+                }
+                Event::Candle { market_id, .. } if market_id == id => candle = true,
+                Event::Account(_) => account = true,
                 _ => {}
             }
         }
     };
     tokio::select! {
-        r = run => panic!("run exited: {r:?}"),
-        _ = tokio::time::timeout(Duration::from_secs(10), collect) => {}
+        r = v.run(srx, tx) => panic!("run exited: {r:?}"),
+        r = tokio::time::timeout(Duration::from_secs(10), collect) => r.unwrap(),
     }
-    assert!(got_status && got_ticker && got_book);
+    // snapshot mid (0.969+0.971)/2, then the bid moves to 0.970
     assert!(
-        hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "book retried after 502"
+        (mids[0] - 0.970).abs() < 1e-9 && (mids[1] - 0.9705).abs() < 1e-9,
+        "{mids:?}"
     );
+    assert!(
+        f.calls("/orderbook").is_empty(),
+        "no market data from Jupiter"
+    );
+}
+
+#[test]
+fn status_is_the_worse_of_account_and_feed() {
+    use crate::worst;
+    use VenueStatus::*;
+    assert_eq!(worst(None, None), None);
+    assert_eq!(worst(Some(Ok), None), Some(Ok));
+    assert_eq!(worst(Some(Ok), Some(Stale)), Some(Stale));
+    assert_eq!(worst(Some(Disconnected), Some(Stale)), Some(Disconnected));
 }
 
 #[tokio::test]
@@ -689,7 +898,11 @@ async fn events_cache_single_flight_and_serves_stale_while_refreshing() {
         "stale served without waiting: {:?}",
         t0.elapsed()
     );
-    assert_eq!(refresh.await.unwrap(), 2);
+    assert_eq!(
+        refresh.await.unwrap(),
+        1,
+        "tickers only for markets with Polymarket ids"
+    );
     assert_eq!(f.calls("/events").len(), 2);
 }
 

@@ -122,7 +122,7 @@ const news: WidgetModule<NewsConfig> = {
   minSize: { w: 3, h: 6 },
   Settings,
   View,
-  group: "News",
+  group: "Market data",
   usesMarket: true,
 };
 

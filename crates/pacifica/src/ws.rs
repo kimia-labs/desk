@@ -9,7 +9,7 @@ use desk_model::{Event, Market, Pubkey, Result, Subscription, VenueId, VenueStat
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, interval, sleep};
+use tokio::time::{Instant, interval, interval_at, sleep};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 use crate::Pacifica;
@@ -23,7 +23,25 @@ const STALE_AFTER: Duration = Duration::from_secs(5);
 const DEAD_AFTER: Duration = Duration::from_secs(40);
 /// Hard server cap is 24h; recycle before it.
 const MAX_LIFETIME: Duration = Duration::from_secs(23 * 3600);
+/// A `/kline` costs 12 of the 100 credits/min IP quota: one hi/lo read per gap caps
+/// background use at ~36%, so user reads (chart candles, book) never queue behind it.
+const HILO_MIN_GAP: Duration = Duration::from_secs(20);
+/// Upper bound on the REST account seed (5 parallel reads, limiter queue included).
+const ACCOUNT_SEED_TIMEOUT: Duration = Duration::from_secs(20);
+/// Account events wait for the seed, so a failed one is retried after this.
+const ACCOUNT_SEED_RETRY: Duration = Duration::from_secs(5);
+/// No Pacifica account yet (never deposited): re-check rarely, it only changes on a deposit.
+const NOT_ONBOARDED_RETRY: Duration = Duration::from_secs(60);
 type HiLoFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+type AccountSeed<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = (Pubkey, Result<AccountState>)> + Send + 'a>,
+>;
+/// Pacifica: max 20 subscriptions per channel per connection.
+const MAX_PER_CHANNEL: usize = 20;
+/// Gap between subscribe/unsubscribe messages. A burst gets `429 Too many subscribe/unsubscribe
+/// messages` and the rejected subs are silently lost. Doubles on each 429, up to the max.
+const SUB_GAP: Duration = Duration::from_millis(100);
+const SUB_GAP_MAX: Duration = Duration::from_secs(2);
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_CAP_MS: u64 = 30_000;
 
@@ -42,6 +60,34 @@ fn random() -> u64 {
         .finish()
 }
 
+/// Drops wire subs past `MAX_PER_CHANNEL` per source (Pacifica rejects them anyway), with a warning.
+fn cap_per_channel(wire: BTreeSet<String>) -> BTreeSet<String> {
+    let mut per: HashMap<String, usize> = HashMap::new();
+    let mut dropped = 0;
+    let kept = wire
+        .into_iter()
+        .filter(|s| {
+            let source = serde_json::from_str::<Value>(s)
+                .ok()
+                .and_then(|v| v["source"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let n = per.entry(source).or_default();
+            *n += 1;
+            let keep = *n <= MAX_PER_CHANNEL;
+            dropped += usize::from(!keep);
+            keep
+        })
+        .collect();
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            max = MAX_PER_CHANNEL,
+            "pacifica ws: over the per-channel cap"
+        );
+    }
+    kept
+}
+
 /// What the desired subscriptions mean on the wire, plus routing for incoming data.
 #[derive(Default)]
 pub(crate) struct WsState {
@@ -54,6 +100,11 @@ pub(crate) struct WsState {
     pub acct: AccountState,
     have_info: bool,
     have_positions: bool,
+    /// The REST seed landed, so `acct.orders` is the real open-orders list. Until then no
+    /// account goes out: an empty list would read as "every order filled".
+    seeded: bool,
+    /// Set by `handle` on a subscribe 429; the session takes it and resends slower.
+    pub rate_limited: bool,
 }
 
 impl WsState {
@@ -67,6 +118,7 @@ impl WsState {
         let mut wire = BTreeSet::new();
         for s in subs {
             match s {
+                // The shared `prices` channel already carries every symbol: no wire sub.
                 Subscription::Ticker { symbol } => {
                     self.tickers.insert(symbol.clone());
                 }
@@ -105,25 +157,39 @@ impl WsState {
             self.account = account;
             self.have_info = false;
             self.have_positions = false;
+            self.seeded = false;
             self.acct.info = Default::default();
             self.acct.positions.clear();
             self.acct.orders.clear();
         }
-        // Prices drive tickers and account marks (uPnL).
-        if !self.tickers.is_empty() || account.is_some() {
-            wire.insert(json!({"source":"prices"}).to_string());
-        }
-        wire
+        // Always on: one sub streams every symbol's ticker (so the server keeps them all) and the
+        // account marks (uPnL).
+        wire.insert(json!({"source":"prices"}).to_string());
+        cap_per_channel(wire)
     }
 
+    /// REST snapshot under whatever the stream already delivered (the stream is newer).
     pub fn seed(&mut self, st: AccountState) {
-        self.acct = st;
+        if !self.have_info {
+            self.acct.info = st.info;
+        }
+        if !self.have_positions {
+            self.acct.positions = st.positions;
+        }
+        for (symbol, mark) in st.marks {
+            self.acct.marks.entry(symbol).or_insert(mark);
+        }
+        self.acct.leverage = st.leverage;
+        // ponytail: order updates streamed while the seed was in flight (~1s) are replaced;
+        // merge by order id if that window ever shows.
+        self.acct.orders = st.orders;
         self.have_info = true;
         self.have_positions = true;
+        self.seeded = true;
     }
 
     fn account_event(&self) -> Option<Event> {
-        (self.account.is_some() && self.have_info && self.have_positions)
+        (self.account.is_some() && self.seeded && self.have_info && self.have_positions)
             .then(|| Event::Account(self.acct.snapshot()))
     }
 
@@ -161,13 +227,9 @@ impl WsState {
             }
             Some("prices") => {
                 let rows = d.as_array().map(Vec::as_slice).unwrap_or_default();
+                // Every symbol, wanted or not: the server hub keeps the latest of each.
                 let mut out: Vec<Event> = rows
                     .iter()
-                    .filter(|r| {
-                        r.get("symbol")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| self.tickers.contains(s))
-                    })
                     .filter_map(parse::ticker)
                     .map(Event::Ticker)
                     .collect();
@@ -245,8 +307,10 @@ impl WsState {
             }
             Some(_) => vec![], // subscribe acks, pong
             None => {
-                if v.get("code").is_some() {
-                    tracing::warn!(text, "pacifica ws: error");
+                match v.get("code").and_then(Value::as_i64) {
+                    Some(429) => self.rate_limited = true,
+                    Some(_) => tracing::warn!(text, "pacifica ws: error"),
+                    None => {}
                 }
                 vec![]
             }
@@ -322,55 +386,55 @@ async fn session(
     }
 
     let mut st = WsState::default();
-    let mut active: BTreeSet<String> = BTreeSet::new();
+    // `wire`: what we want upstream. `sent`: what we told Pacifica. One message per `gap`
+    // closes the difference.
+    let mut wire: BTreeSet<String> = BTreeSet::new();
+    let mut sent: BTreeSet<String> = BTreeSet::new();
+    let mut gap = SUB_GAP;
+    let mut next_send = Instant::now();
     let started = Instant::now();
     let mut last_msg = Instant::now();
     let mut stale = false;
     let mut got_any = false;
-    let mut ping = interval(PING_EVERY);
+    // First ping one period in, so it never races the first subscribe.
+    let mut ping = interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut check = interval(Duration::from_secs(1));
     let mut changed = true; // apply the current set on connect
     // Single-flight 24h high/low refresh, one symbol at a time.
     let mut hilo_fetch: Option<HiLoFetch<'_>> = None;
+    let mut last_hilo: Option<Instant> = None;
+    // Runs beside the socket so a slow/queued REST seed never stalls WS reads.
+    let mut account_seed: Option<AccountSeed<'_>> = None;
 
     loop {
         if changed {
             changed = false;
             let desired = subs.borrow_and_update().clone();
             let prev_owner = st.account;
-            let wire = st.set_desired(&desired);
-            let mut msgs: Vec<String> = active
-                .difference(&wire)
-                .map(|s| format!(r#"{{"method":"unsubscribe","params":{s}}}"#))
-                .collect();
-            msgs.extend(
-                wire.difference(&active)
-                    .map(|s| format!(r#"{{"method":"subscribe","params":{s}}}"#)),
-            );
-            for m in msgs {
-                if w.send(Message::text(m)).await.is_err() {
-                    return Exit::Reconnect { healthy: got_any };
-                }
-            }
-            active = wire;
+            wire = st.set_desired(&desired);
             // Fresh REST snapshot for a new account stream (and on every reconnect, since state is per session).
-            if let Some(owner) = st.account.filter(|o| Some(*o) != prev_owner) {
-                match p.account_state(&owner).await {
-                    Ok(s) => {
-                        st.seed(s);
-                        if let Some(e) = st.account_event()
-                            && tx.send(e).await.is_err()
-                        {
-                            return Exit::Done;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(%e, "pacifica ws: account seed failed; waiting for stream")
-                    }
-                }
+            if st.account != prev_owner {
+                account_seed = st
+                    .account
+                    .map(|owner| seed_future(p, owner, Duration::ZERO));
             }
         }
         tokio::select! {
+            _ = tokio::time::sleep_until(next_send), if sent != wire => {
+                let m = if let Some(s) = sent.difference(&wire).next().cloned() {
+                    sent.remove(&s);
+                    format!(r#"{{"method":"unsubscribe","params":{s}}}"#)
+                } else {
+                    let s = wire.difference(&sent).next().cloned().expect("sets differ");
+                    let m = format!(r#"{{"method":"subscribe","params":{s}}}"#);
+                    sent.insert(s);
+                    m
+                };
+                if w.send(Message::text(m)).await.is_err() {
+                    return Exit::Reconnect { healthy: got_any };
+                }
+                next_send = Instant::now() + gap;
+            }
             m = r.next() => match m {
                 Some(Ok(Message::Text(t))) => {
                     last_msg = Instant::now();
@@ -382,6 +446,14 @@ async fn session(
                     for mut e in st.handle(t.as_str()) {
                         if let Event::Ticker(t) = &mut e { p.fill_hilo(t); }
                         if tx.send(e).await.is_err() { return Exit::Done; }
+                    }
+                    if std::mem::take(&mut st.rate_limited) {
+                        // The 429 doesn't say which sub it rejected: slow down and send them all
+                        // again (a repeat subscribe is harmless).
+                        gap = (gap * 2).min(SUB_GAP_MAX);
+                        sent.clear();
+                        next_send = Instant::now() + gap;
+                        tracing::warn!(?gap, "pacifica ws: subscribe rate limited; resending slower");
                     }
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Exit::Reconnect { healthy: got_any },
@@ -397,12 +469,33 @@ async fn session(
                 if quiet > DEAD_AFTER || started.elapsed() > MAX_LIFETIME {
                     return Exit::Reconnect { healthy: got_any };
                 }
-                if !stale && !active.is_empty() && quiet > STALE_AFTER {
+                if !stale && !sent.is_empty() && quiet > STALE_AFTER {
                     stale = true;
                     if status(tx, VenueStatus::Stale).await.is_err() { return Exit::Done; }
                 }
-                if hilo_fetch.is_none() && let Some(sym) = p.hilo.stale(&st.tickers) {
+                let hilo_due = last_hilo.is_none_or(|t| t.elapsed() >= HILO_MIN_GAP);
+                if hilo_fetch.is_none() && hilo_due && let Some(sym) = p.hilo.stale(&st.tickers) {
+                    last_hilo = Some(Instant::now());
                     hilo_fetch = Some(Box::pin(p.refresh_hilo(sym)));
+                }
+            }
+            (owner, r) = async { account_seed.as_mut().expect("guarded").await }, if account_seed.is_some() => {
+                account_seed = None;
+                match r {
+                    Ok(s) if st.account == Some(owner) => {
+                        st.seed(s);
+                        if let Some(e) = st.account_event()
+                            && tx.send(e).await.is_err()
+                        {
+                            return Exit::Done;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let retry = seed_retry_after(&e);
+                        tracing::warn!(%e, ?retry, "pacifica ws: account seed failed; retrying");
+                        account_seed = st.account.map(|o| seed_future(p, o, retry));
+                    }
                 }
             }
             r = async { hilo_fetch.as_mut().expect("guarded").await }, if hilo_fetch.is_some() => {
@@ -421,9 +514,36 @@ async fn session(
     }
 }
 
+fn seed_retry_after(e: &desk_model::Error) -> Duration {
+    match e {
+        desk_model::Error::NotOnboarded => NOT_ONBOARDED_RETRY,
+        _ => ACCOUNT_SEED_RETRY,
+    }
+}
+
+fn seed_future(p: &Pacifica, owner: Pubkey, delay: Duration) -> AccountSeed<'_> {
+    Box::pin(async move {
+        sleep(delay).await;
+        let r = tokio::time::timeout(ACCOUNT_SEED_TIMEOUT, p.account_state(&owner)).await;
+        (owner, r.unwrap_or(Err(desk_model::Error::Timeout)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_onboarded_seed_retries_slowly() {
+        assert_eq!(
+            seed_retry_after(&desk_model::Error::NotOnboarded),
+            NOT_ONBOARDED_RETRY
+        );
+        assert_eq!(
+            seed_retry_after(&desk_model::Error::Timeout),
+            ACCOUNT_SEED_RETRY
+        );
+    }
     use crate::Config;
     use desk_model::Venue;
     use tokio::net::TcpListener;
@@ -462,7 +582,7 @@ mod tests {
                 symbol: "SOL".into(),
             },
         ]);
-        assert_eq!(w1.len(), 2); // book SOL + one shared prices
+        assert_eq!(w1.len(), 2); // book SOL + the shared prices (tickers need no own sub)
         let w2 = st.set_desired(&[
             Subscription::Candles {
                 symbol: "SOL".into(),
@@ -478,11 +598,36 @@ mod tests {
         let removed: Vec<_> = w1.difference(&w2).collect();
         assert_eq!(
             removed,
-            vec![&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
+            [&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
         );
         assert_eq!(added.len(), 4); // candle + account_info/positions/orders; prices kept
         assert!(w2.contains(&json!({"source":"prices"}).to_string()));
-        assert!(st.set_desired(&[]).is_empty());
+        assert_eq!(
+            st.set_desired(&[]),
+            BTreeSet::from([json!({"source":"prices"}).to_string()]),
+            "prices is always on"
+        );
+    }
+
+    #[test]
+    fn caps_each_channel_at_twenty() {
+        let mut st = WsState::default();
+        let books: Vec<_> = (0..25)
+            .map(|i| Subscription::Book {
+                symbol: format!("S{i}"),
+            })
+            .collect();
+        let wire = st.set_desired(&books);
+        assert_eq!(wire.len(), MAX_PER_CHANNEL + 1, "20 books + prices");
+    }
+
+    #[test]
+    fn flags_subscribe_rate_limit() {
+        let mut st = WsState::default();
+        st.handle(
+            r#"{"code":429,"err":"Too many subscribe/unsubscribe messages. Please slow down."}"#,
+        );
+        assert!(st.rate_limited);
     }
 
     #[test]
@@ -550,10 +695,18 @@ mod tests {
         let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"110","funding":"0.0000125","yesterday_price":"100","volume_24h":"5","timestamp":5},{"symbol":"BTC","mark":"50000"}]}"#;
         // No account event until both info and positions arrived.
         let ev = st.handle(prices);
-        assert!(matches!(&ev[..], [Event::Ticker(t)] if t.market_id == "pacifica:SOL"));
+        assert!(
+            matches!(&ev[..], [Event::Ticker(t), Event::Ticker(_)] if t.market_id == "pacifica:SOL"),
+            "every symbol, held or not"
+        );
         assert!(st.handle(r#"{"channel":"account_info","data":{"b":"1000","ae":"1010","as":"900","mu":"100"}}"#).is_empty());
-        let ev = st.handle(r#"{"channel":"account_positions","data":[{"s":"SOL","d":"bid","a":"1","p":"100","m":"0","i":false,"l":null,"li":3}]}"#);
-        match &ev[..] {
+        let positions = r#"{"channel":"account_positions","data":[{"s":"SOL","d":"bid","a":"1","p":"100","m":"0","i":false,"l":null,"li":3}]}"#;
+        assert!(
+            st.handle(positions).is_empty(),
+            "open orders unknown until the REST seed: no account yet"
+        );
+        st.seed(AccountState::default());
+        match &st.account_event().into_iter().collect::<Vec<_>>()[..] {
             [Event::Account(a)] => {
                 assert_eq!(a.equity_usd, 1010.0);
                 assert_eq!(a.positions[0].u_pnl, 10.0);
@@ -564,7 +717,7 @@ mod tests {
         assert!(matches!(&ev[..], [Event::Account(a)] if a.open_orders[0].venue_order_id == "9"));
         // Price tick re-emits the account with the new mark.
         let ev = st.handle(&prices.replace("\"110\"", "\"120\""));
-        assert!(matches!(&ev[1], Event::Account(a) if a.positions[0].u_pnl == 20.0));
+        assert!(matches!(ev.last(), Some(Event::Account(a)) if a.positions[0].u_pnl == 20.0));
         let ev = st.handle(r#"{"channel":"candle","data":{"t":1796601600000,"T":1796601660000,"s":"SOL","i":"1m","o":"1","c":"2","h":"3","l":"0.5","v":"10","n":3}}"#);
         assert!(
             matches!(&ev[..], [Event::Candle { interval, candle, .. }] if interval == "1m" && candle.time == 1796601600)
@@ -576,6 +729,43 @@ mod tests {
             st.handle(r#"{"channel":"account_info","data":{"b":"1"}}"#)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn prices_emit_every_symbol_without_a_ticker_sub() {
+        let mut st = WsState::default();
+        let prices = r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"59.7","yesterday_price":"50","timestamp":5},{"symbol":"BTC","mark":"47000","yesterday_price":"46000","timestamp":5}]}"#;
+        let out = st.handle(prices);
+        assert_eq!(
+            out.len(),
+            2,
+            "nobody subscribed, both still come out for the hub"
+        );
+        assert!(
+            matches!(&out[0], Event::Ticker(t) if t.market_id == "pacifica:SOL" && t.mark == Some(59.7))
+        );
+    }
+
+    #[test]
+    fn seed_keeps_streamed_account_parts() {
+        let mut st = WsState::default();
+        st.set_desired(&[Subscription::Account {
+            owner: Pubkey([1; 32]),
+        }]);
+        st.handle(r#"{"channel":"account_info","data":{"b":"5","ae":"7","as":"6","mu":"1"}}"#);
+        st.handle(r#"{"channel":"prices","data":[{"symbol":"SOL","mark":"120"}]}"#);
+        st.seed(AccountState {
+            info: parse::Info {
+                equity: 1.0,
+                ..Default::default()
+            },
+            marks: HashMap::from([("SOL".into(), 100.0), ("BTC".into(), 1.0)]),
+            ..Default::default()
+        });
+        assert_eq!(st.acct.info.equity, 7.0);
+        assert_eq!(st.acct.marks["SOL"], 120.0);
+        assert_eq!(st.acct.marks["BTC"], 1.0);
+        assert!(st.account_event().is_some());
     }
 
     /// Fake server: conn 1 sends a book, goes silent (→ Stale), closes (→ Disconnected);
@@ -650,7 +840,8 @@ mod tests {
         let subs = server.await.unwrap();
         assert!(
             subs.iter()
-                .all(|s| s.contains(r#""method":"subscribe""#) && s.contains(r#""source":"book""#))
+                .all(|s| s.contains(r#""method":"subscribe""#) && s.contains(r#""source":"book""#)),
+            "{subs:?}"
         );
     }
 }

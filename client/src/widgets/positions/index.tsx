@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
@@ -10,12 +10,16 @@ import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
 import { OrdersTable } from "@/components/OrdersTable";
 import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
+import { closePosition } from "@/lib/tradeActions";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type OrderRequest, type OrderResult, type Position, type Venue } from "@/model";
+import { VENUE_LABEL, type Position, type Venue } from "@/model";
 import { source, toErrorDto } from "@/data/source";
-import { DEFAULT_SLIPPAGE_BPS, decimal, orderOutcome, stepDecimals } from "@/lib/trading";
+import { requestPanic } from "@/shell/PanicMenu";
 import { useAccount, usePositions } from "@/store/account";
 import { VENUES as ALL_VENUES, marketById } from "@/store/market";
+import { PerpActions } from "@/widgets/positions/PerpActions";
+import { liqDistance, roe } from "@/widgets/positions/positionMath";
+import { TpslCell } from "@/widgets/positions/TpslCell";
 import type { WidgetModule } from "@/widgets/types";
 
 type Config = { groupByVenue: boolean };
@@ -31,6 +35,16 @@ const sideLabel = (p: Position) => p.side[0].toUpperCase() + p.side.slice(1);
 const costBasis = (p: Position) => (p.kind === "prediction" ? p.entry * p.size : p.margin);
 const pnlPct = (p: Position) => (costBasis(p) > 0 ? p.uPnl / costBasis(p) : 0);
 
+/** Focuses the first Order ticket on the board, where B / S pick the side. */
+const OPEN_TICKET_ACTION = {
+  label: "Open ticket (B/S)",
+  onClick: () => {
+    const ticket = document.querySelector<HTMLElement>('[aria-label^="Order ticket"]');
+    if (ticket) return ticket.focus();
+    toast.info("Add an Order ticket widget to trade");
+  },
+};
+
 function closeReason(p: Position) {
   if (p.kind === "prediction") return `Sell ${sizeText(p.size)} ${sideLabel(p)} · ${marketName(p)}`;
   return `Close ${marketName(p)} ${p.side}`;
@@ -45,17 +59,34 @@ function Positions({ groupByVenue }: Config) {
   const rows: Row[] = positions.map((p) => ({ ...p, key: rowKey(p) }));
   const close = (r: Row) => setClosing(r.key);
   const closingRow = rows.find((r) => r.key === closing) ?? null;
-  if (rows.length === 0 && orders.length === 0) return <WidgetEmpty message="No open positions" />;
+  if (rows.length === 0 && orders.length === 0) return <WidgetEmpty message="No positions" action={OPEN_TICKET_ACTION} />;
 
   const perps = rows.filter((r) => r.kind !== "prediction");
   const predictions = rows.filter((r) => r.kind === "prediction");
 
   return (
     <div className="h-full overflow-auto p-3 text-[12px]">
+      <PanicButtons label={perps.length > 0 ? "Perps" : undefined} />
       {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
       {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
       {orders.length > 0 && <OrdersTable orders={orders} className="mt-4" />}
       <CloseDialog row={closingRow} onDone={() => setClosing(null)} />
+    </div>
+  );
+}
+
+/** All venues: Positions spans every market. Shares its row with the first table's title. */
+function PanicButtons({ label }: { label?: string }) {
+  return (
+    <div className="flex items-center gap-1.5 pb-1">
+      {label && <span className="mr-auto px-2 text-muted-foreground">{label}</span>}
+      <span className="ml-auto" />
+      <Button size="xs" variant="ghost" aria-label="Cancel all orders (⌘⇧X)" onClick={() => requestPanic("cancel")}>
+        Cancel all
+      </Button>
+      <Button size="xs" variant="ghost" aria-label="Close all positions (⌘⇧F)" onClick={() => requestPanic("close")}>
+        Close all
+      </Button>
     </div>
   );
 }
@@ -70,14 +101,17 @@ function Pill({ positive, children }: { positive: boolean; children: ReactNode }
 
 function Pnl({ value, pct }: { value: number; pct?: number }) {
   return (
-    <span className={cn("font-mono", value >= 0 ? "text-pos" : "text-neg")}>
-      {formatSignedUsd(value)}
+    <span className={cn(num, value >= 0 ? "text-pos" : "text-neg")}>
+      {/* tiny positions: "-$0.00" hides both the sign's meaning and the amount */}
+      {formatSignedUsd(value, value !== 0 && Math.abs(value) < 0.01 ? 4 : 2)}
       {pct !== undefined && <span className="ml-1 opacity-80">{formatPct(pct)}</span>}
     </span>
   );
 }
 
-const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
+const th = "px-2 py-1.5 text-left font-normal whitespace-nowrap text-muted-foreground";
+/** Last column soaks up spare width so actions sit next to the data, not at the far edge. */
+const actionsCol = "w-full";
 const td = "px-2 py-1.5 whitespace-nowrap";
 const num = "font-mono tabular-nums";
 
@@ -116,24 +150,31 @@ function groupRows(rows: Row[], groupByVenue: boolean): [Venue | null, Row[]][] 
   return ALL_VENUES.map((v): [Venue, Row[]] => [v, rows.filter((r) => r.venue === v)]).filter(([, rs]) => rs.length > 0);
 }
 
+/** Signed return on margin, coloured by sign. */
+function Roe({ value }: { value: number | null }) {
+  if (value === null) return <span className={num}>—</span>;
+  return <span className={cn(num, value >= 0 ? "text-pos" : "text-neg")}>{formatPct(value)}</span>;
+}
+
+function LiqDistance({ value }: { value: number | null }) {
+  return <span className={num}>{value === null ? "—" : `${formatNumber(value * 100, 1)}%`}</span>;
+}
+
+const PERP_COLUMNS = ["Market", "Venue", "Side", "Size", "Entry", "Mark", "uPnL", "ROE", "TP", "SL", "Liq. price", "Liq. dist", "Margin"];
+
 function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue: boolean; onClose: (r: Row) => void }) {
   const totalPnl = rows.reduce((s, r) => s + r.uPnl, 0);
   const totalMargin = rows.reduce((s, r) => s + r.margin, 0);
   return (
-    <table className="w-full">
-      <caption className="pb-1 text-left text-muted-foreground">Perps</caption>
+    <table className="w-full" aria-label="Perps">
       <thead className="border-b border-line">
         <tr>
-          <th className={th}>Market</th>
-          <th className={th}>Venue</th>
-          <th className={th}>Side</th>
-          <th className={th}>Size</th>
-          <th className={th}>Entry</th>
-          <th className={th}>Mark</th>
-          <th className={th}>uPnL</th>
-          <th className={th}>Liq. price</th>
-          <th className={th}>Margin</th>
-          <th className={th}>
+          {PERP_COLUMNS.map((column) => (
+            <th key={column} className={th}>
+              {column}
+            </th>
+          ))}
+          <th className={cn(th, actionsCol)}>
             <span className="sr-only">Actions</span>
           </th>
         </tr>
@@ -143,7 +184,7 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
           <Fragment key={venue ?? "all"}>
             {venue && (
               <tr>
-                <th colSpan={10} scope="colgroup" className="px-2 pt-2 pb-1 text-left font-medium text-muted-foreground">
+                <th colSpan={PERP_COLUMNS.length + 1} scope="colgroup" className="px-2 pt-2 pb-1 text-left font-medium text-muted-foreground">
                   {VENUE_LABEL[venue]}
                 </th>
               </tr>
@@ -161,12 +202,35 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
                 <td className={cn(td, num)}>{formatNumber(r.entry, priceDecimals(r))}</td>
                 <td className={cn(td, num)}>{formatNumber(r.mark, priceDecimals(r))}</td>
                 <td className={td}>
-                  <Pnl value={r.uPnl} pct={pnlPct(r)} />
+                  <Pnl value={r.uPnl} />
                 </td>
-                <td className={cn(td, num)}>{r.liqPx ? formatNumber(r.liqPx, priceDecimals(r)) : "—"}</td>
+                <td className={td}>
+                  <Roe value={roe(r)} />
+                </td>
+                <td className={td}>
+                  <TpslCell position={r} leg="takeProfit" />
+                </td>
+                <td className={td}>
+                  <TpslCell position={r} leg="stopLoss" />
+                </td>
+                {r.liqPx ? (
+                  <>
+                    <td className={cn(td, num)}>{formatNumber(r.liqPx, priceDecimals(r))}</td>
+                    <td className={td}>
+                      <LiqDistance value={liqDistance(r)} />
+                    </td>
+                  </>
+                ) : (
+                  // venues omit it when unreachable: collateral covers the position at any price
+                  <td colSpan={2} className={cn(td, "text-muted-foreground")} title="Your collateral covers this position at any price">
+                    None
+                  </td>
+                )}
                 <td className={cn(td, num)}>{formatUsd(r.margin)}</td>
-                <td className={cn(td, "text-right")}>
-                  <CloseButton row={r} onClose={onClose} />
+                <td className={td}>
+                  <PerpActions position={r}>
+                    <CloseButton row={r} onClose={onClose} />
+                  </PerpActions>
                 </td>
               </tr>
             ))}
@@ -181,7 +245,10 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
           <td className={td}>
             <Pnl value={totalPnl} />
           </td>
-          <td className={td} />
+          <td className={td}>
+            <Roe value={roe({ uPnl: totalPnl, margin: totalMargin })} />
+          </td>
+          <td colSpan={4} className={td} />
           <td className={cn(td, num)}>{formatUsd(totalMargin)}</td>
           <td className={td} />
         </tr>
@@ -205,7 +272,7 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
           <th className={th}>Mark</th>
           <th className={th}>Value</th>
           <th className={th}>uPnL</th>
-          <th className={th}>
+          <th className={cn(th, actionsCol)}>
             <span className="sr-only">Actions</span>
           </th>
         </tr>
@@ -226,7 +293,7 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
             <td className={td}>
               <Pnl value={r.uPnl} pct={pnlPct(r)} />
             </td>
-            <td className={cn(td, "text-right")}>
+            <td className={td}>
               {r.claimable ? r.positionPubkey && <ClaimButton row={r} /> : <CloseButton row={r} onClose={onClose} />}
             </td>
           </tr>
@@ -248,67 +315,15 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
   );
 }
 
-/** Market order that flattens the row: reduce-only opposite side (perps) or sell the held outcome (predictions). */
-function closeOrder(row: Row): OrderRequest {
-  const lot = marketById(`${row.venue}:${row.symbol}`)?.lot;
-  const isPrediction = row.kind === "prediction";
-  return {
-    clientId: crypto.randomUUID(),
-    symbol: row.symbol,
-    side: isPrediction || row.side === "long" ? "sell" : "buy",
-    outcome: isPrediction ? row.side : undefined,
-    kind: { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS },
-    size: { unit: "base", value: decimal(row.size, stepDecimals(lot, 6)) },
-    reduceOnly: !isPrediction,
-  };
-}
-
-function reportClose(row: Row, reason: string, result: OrderResult) {
-  const price = result.avgPrice ?? row.mark;
-  const at = row.kind === "prediction" ? formatCents(price) : formatNumber(price, priceDecimals(row));
-  const o = orderOutcome(result, reason, row.size, at);
-  toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
-}
-
-/** Venue never confirmed: close may have landed. Sticky until user asks orderStatus; never auto-retried. */
-function checkClose(row: Row, reason: string, clientId: string) {
-  toast.warning(`${reason}: not confirmed. Check before closing again.`, {
-    duration: Infinity,
-    action: {
-      label: "Check",
-      onClick: async () => {
-        try {
-          const result = await source.orderStatus(row.venue, clientId);
-          if (result === null) toast.error(`${reason} didn't go through. Nothing was filled.`);
-          else reportClose(row, reason, result);
-        } catch (e) {
-          const err = toErrorDto(e);
-          if (err.kind !== "unknown") toast.error(`Couldn't check the order: ${err.message}`);
-          checkClose(row, reason, clientId);
-        }
-      },
-    },
-  });
-}
-
 function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
   const [pending, setPending] = useState(false);
+  const confirmRef = useRef<HTMLButtonElement>(null);
 
   const confirm = async () => {
     if (!row || pending) return;
-    const reason = closeReason(row);
-    if (!(await authorize(reason))) {
-      toast.info("Close cancelled");
-      return onDone();
-    }
     setPending(true);
-    const order = closeOrder(row);
     try {
-      reportClose(row, reason, await source.placeOrder(row.venue, order));
-    } catch (e) {
-      const err = toErrorDto(e);
-      if (err.kind === "unknown") checkClose(row, reason, order.clientId);
-      else toast.error(`${reason} failed: ${err.message}`, { duration: Infinity });
+      await closePosition(row);
     } finally {
       setPending(false);
       onDone();
@@ -317,7 +332,13 @@ function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
 
   return (
     <Dialog open={row !== null} onOpenChange={(open) => !open && !pending && onDone()}>
-      <DialogContent showCloseButton={!pending}>
+      <DialogContent
+        showCloseButton={!pending}
+        onOpenAutoFocus={(e) => {
+          e.preventDefault();
+          confirmRef.current?.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{row?.kind === "prediction" ? "Sell position" : "Close position"}</DialogTitle>
           <DialogDescription>Market close at the current mark. Touch ID required.</DialogDescription>
@@ -344,7 +365,7 @@ function CloseDialog({ row, onDone }: { row: Row | null; onDone: () => void }) {
           <Button variant="secondary" disabled={pending} onClick={onDone}>
             Cancel
           </Button>
-          <Button variant="destructive" disabled={pending} onClick={confirm}>
+          <Button ref={confirmRef} variant="destructive" disabled={pending} onClick={confirm}>
             {pending && <IconLoader2 className="animate-spin" aria-hidden />}
             {pending ? "Closing…" : row?.kind === "prediction" ? "Sell" : "Close"}
           </Button>
@@ -366,7 +387,7 @@ function Settings({ config, onChange }: { config: Config; onChange: (c: Config) 
 const positions: WidgetModule<Config> = {
   type: "positions",
   title: "Positions",
-  group: "Account",
+  group: "Your activity",
   usesMarket: false,
   defaultConfig: { groupByVenue: false },
   defaultSize: { w: 8, h: 6 },

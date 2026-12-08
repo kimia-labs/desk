@@ -1,0 +1,8 @@
+# Docker build context is main/ (for server/Dockerfile). Only the Rust workspace is needed.
+target
+client
+docs
+.git
+.github
+**/.env
+**/.DS_Store

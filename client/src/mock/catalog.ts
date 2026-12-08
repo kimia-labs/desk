@@ -2,14 +2,14 @@ import type { Market, NewsItem, Position, PredictionEvent, Venue } from "@/model
 
 // Mock universe. Shapes = src/model.ts so real Rust feeds swap in without touching widgets.
 
-type PerpSeed = { coin: string; price: number; decimals: number; tick: number; venues: Venue[] };
+type PerpSeed = { coin: string; price: number; decimals: number; tick: number; maxLeverage: number; venues: Venue[] };
 
 const PERPS: PerpSeed[] = [
-  { coin: "SOL", price: 196.61, decimals: 2, tick: 0.01, venues: ["pacifica", "phoenix"] },
-  { coin: "BTC", price: 97120.5, decimals: 1, tick: 0.5, venues: ["pacifica", "phoenix"] },
-  { coin: "ETH", price: 3640.2, decimals: 2, tick: 0.05, venues: ["pacifica", "phoenix"] },
-  { coin: "HYPE", price: 24.7, decimals: 3, tick: 0.001, venues: ["pacifica"] },
-  { coin: "JUP", price: 0.8123, decimals: 4, tick: 0.0001, venues: ["pacifica"] },
+  { coin: "SOL", price: 196.61, decimals: 2, tick: 0.01, maxLeverage: 20, venues: ["pacifica", "phoenix"] },
+  { coin: "BTC", price: 97120.5, decimals: 1, tick: 0.5, maxLeverage: 50, venues: ["pacifica", "phoenix"] },
+  { coin: "ETH", price: 3640.2, decimals: 2, tick: 0.05, maxLeverage: 50, venues: ["pacifica", "phoenix"] },
+  { coin: "HYPE", price: 24.7, decimals: 3, tick: 0.001, maxLeverage: 10, venues: ["pacifica"] },
+  { coin: "JUP", price: 0.8123, decimals: 4, tick: 0.0001, maxLeverage: 10, venues: ["pacifica"] },
 ];
 
 export const EVENTS: PredictionEvent[] = [
@@ -84,6 +84,7 @@ export const MARKETS: Market[] = [
         name: `${p.coin}-PERP`,
         decimals: p.decimals,
         tick: p.tick,
+        maxLeverage: p.maxLeverage,
         isolatedOnly: false,
       }),
     ),
