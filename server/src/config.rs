@@ -15,8 +15,6 @@ pub struct Config {
     pub database_url: Option<String>,
     /// `SOLANA_RPC_URL` (Helius). Secret: it carries the key.
     pub rpc_url: String,
-    /// `JUPITER_API_KEY`: raises the Jupiter Predict request budget.
-    pub jupiter_api_key: Option<String>,
     /// `PACIFICA_API_KEY`: raises Pacifica rate limits (not auth).
     pub pacifica_api_key: Option<String>,
     /// `CORS_ORIGINS`, comma separated. Empty = no browser origin allowed.
@@ -58,7 +56,6 @@ impl Config {
                 .map_err(|_| format!("BIND_ADDR: bad address: {bind}"))?,
             database_url: get("DATABASE_URL"),
             rpc_url: get("SOLANA_RPC_URL").unwrap_or_else(|| DEFAULT_RPC.into()),
-            jupiter_api_key: get("JUPITER_API_KEY"),
             pacifica_api_key: get("PACIFICA_API_KEY"),
             cors_origins: get("CORS_ORIGINS")
                 .map(|v| {
@@ -95,7 +92,7 @@ mod tests {
         let c = cfg(&[]).unwrap();
         assert_eq!(c.bind.to_string(), DEFAULT_BIND);
         assert_eq!(c.rpc_url, DEFAULT_RPC);
-        assert!(c.database_url.is_none() && c.jupiter_api_key.is_none());
+        assert!(c.database_url.is_none() && c.pacifica_api_key.is_none());
         assert!(c.cors_origins.is_empty() && !c.log_json);
         assert_eq!(c.max_sessions, DEFAULT_MAX_SESSIONS);
         assert_eq!(c.max_sessions_per_ip, DEFAULT_MAX_SESSIONS_PER_IP);
@@ -106,14 +103,14 @@ mod tests {
     fn reads_and_trims_values() {
         let c = cfg(&[
             ("BIND_ADDR", "127.0.0.1:9000"),
-            ("JUPITER_API_KEY", "  k  "),
+            ("DATABASE_URL", "  postgres://x  "),
             ("PACIFICA_API_KEY", " "),
             ("CORS_ORIGINS", "tauri://localhost, http://localhost:1420,"),
             ("LOG_FORMAT", "json"),
         ])
         .unwrap();
         assert_eq!(c.bind.port(), 9000);
-        assert_eq!(c.jupiter_api_key.as_deref(), Some("k"));
+        assert_eq!(c.database_url.as_deref(), Some("postgres://x"));
         assert!(c.pacifica_api_key.is_none(), "blank = unset");
         assert_eq!(
             c.cors_origins,

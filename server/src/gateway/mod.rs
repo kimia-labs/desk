@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{HeaderValue, Method};
 use axum::routing::get;
-use desk_model::{Book, FundingRate, Market, PredictionEvent, Ticker, Venue, VenueId};
+use desk_model::{Book, FundingRate, Market, Ticker, Venue, VenueId};
 use tokio::sync::{Semaphore, watch};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -26,7 +26,6 @@ use crate::hub::Hub;
 /// Upstream REST results shared by all clients for this long.
 const MARKETS_TTL: Duration = Duration::from_secs(60);
 const TICKERS_TTL: Duration = Duration::from_secs(2);
-const EVENTS_TTL: Duration = Duration::from_secs(30);
 const BOOK_TTL: Duration = Duration::from_secs(1);
 /// Rates settle hourly.
 const FUNDING_TTL: Duration = Duration::from_secs(60);
@@ -44,7 +43,6 @@ pub struct State {
     pub shutdown: watch::Receiver<bool>,
     markets: TtlCache<VenueId, Vec<Market>>,
     tickers: TtlCache<VenueId, Vec<Ticker>>,
-    events: TtlCache<VenueId, Vec<PredictionEvent>>,
     books: TtlCache<(VenueId, String), Book>,
     /// Everything the venue returns; requests filter their range from it.
     funding: TtlCache<(VenueId, String), Vec<FundingRate>>,
@@ -68,7 +66,6 @@ impl State {
             shutdown,
             markets: TtlCache::new(MARKETS_TTL),
             tickers: TtlCache::new(TICKERS_TTL),
-            events: TtlCache::new(EVENTS_TTL),
             books: TtlCache::new(BOOK_TTL),
             funding: TtlCache::new(FUNDING_TTL),
         }
@@ -87,7 +84,6 @@ pub fn router(state: Arc<State>, cors_origins: &[String]) -> Router {
         .route("/v1/book", get(rest::book))
         .route("/v1/candles", get(rest::candles))
         .route("/v1/funding", get(rest::funding))
-        .route("/v1/events", get(rest::events))
         .route("/v1/stream", get(ws::upgrade))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

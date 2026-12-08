@@ -9,9 +9,12 @@ import type {
   NewsItem,
   OrderRequest,
   OrderResult,
+  OrderSide,
   PredictionEvent,
+  PredictionQuote,
   SecurityMode,
   Side,
+  Size,
   StreamEvent,
   Sub,
   Ticker,
@@ -142,6 +145,13 @@ export interface DataSource {
   /** USDC decimal string; main key, always prompts. Never auto-retry on unknown. */
   pacificaWithdraw(amount: string): Promise<void>;
   jupiterClaim(positionPubkey: string): Promise<void>;
+  /**
+   * Jupiter Predict order preview from the live Polymarket book: contracts, avg price, Jupiter fee
+   * (2%) + Polymarket fee, total. Buys: size {unit:"usd"} = deposit, fees come OUT of it; sells:
+   * {unit:"base"} = contracts. No wallet needed. Re-quote on size/side/outcome change and every
+   * few seconds while the ticket is open (one book + cached fee rate per call).
+   */
+  predictionQuote(symbol: string, side: OrderSide, outcome: Side, size: Size): Promise<PredictionQuote>;
   // streams
   /** Replaces any previous stream; first event is `desk`. Returns close. */
   openStream(onEvent: (e: StreamEvent) => void): () => void;

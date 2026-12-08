@@ -22,7 +22,7 @@ import type {
 } from "@/model";
 import { VENUE_LABEL } from "@/model";
 import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
-import { PREDICT_FEE, TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
+import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
 import type { OrderKind, TpSl } from "@/model";
 import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome } from "@/gen";
 import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
@@ -355,6 +355,11 @@ function fillPerp(market: Market, req: OrderRequest, result: OrderResult): Order
   return { ...result, filledSize: size, avgPrice: price };
 }
 
+/** Same fee model as Rust `fees()`: Jupiter 2% + Polymarket rate·p·(1−p), per contract. */
+const MOCK_VENUE_RATE = 0.01;
+const predictFees = (p: number) => ({ protocol: 0.02 * p, venue: MOCK_VENUE_RATE * p * (1 - p) });
+const allInPrice = (p: number) => p + predictFees(p).protocol + predictFees(p).venue;
+
 function fillPrediction(market: Market, req: OrderRequest, result: OrderResult): OrderResult {
   const outcome = req.outcome;
   if (outcome !== "yes" && outcome !== "no") return fail("rejected", "Pick Yes or No");
@@ -365,15 +370,15 @@ function fillPrediction(market: Market, req: OrderRequest, result: OrderResult):
     if (index < 0) fail("rejected", "No shares to sell");
     const p = positions[index];
     const shares = Math.min(req.size.unit === "base" ? value : value / price, p.size);
-    collateral[market.venue] += shares * price * (1 - PREDICT_FEE);
+    collateral[market.venue] += shares * (2 * price - allInPrice(price));
     positions = p.size - shares <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - shares } : q));
     return { ...result, filledSize: shares, avgPrice: price };
   }
-  const usd = req.size.unit === "usd" ? value : value * price;
-  const cost = usd * (1 + PREDICT_FEE);
-  if (cost > collateral[market.venue]) fail("rejected", "Insufficient balance");
+  // Fees come out of the deposit (like Jupiter): $10 buys $10 / all-in price contracts.
+  const cost = req.size.unit === "usd" ? value : value * allInPrice(price);
+  if (cost > collateral[market.venue] + 1e-9) fail("rejected", "Insufficient balance");
   collateral[market.venue] -= cost;
-  const shares = usd / price;
+  const shares = cost / allInPrice(price);
   addPosition({ venue: market.venue, kind: "prediction", symbol: market.symbol, side: outcome, size: shares, entry: price, margin: 0 });
   return { ...result, filledSize: shares, avgPrice: price };
 }
@@ -986,6 +991,34 @@ export const mockSource: DataSource = {
     if (index < 0) fail("rejected", "Nothing to claim");
     collateral.jupiter_predict += positions[index].size;
     positions = positions.filter((_, i) => i !== index);
+  },
+  async predictionQuote(symbol, side, outcome, size) {
+    await sleep(120);
+    // Flat deep book at the market's own price (matches mock fills).
+    const market = marketOf("jupiter_predict", symbol) ?? fail("rejected", "Unknown market");
+    const p = outcome === "no" ? 1 - lastOf(market) : lastOf(market);
+    const perContract = predictFees(p);
+    const amount = Number(size.value);
+    if (!(amount > 0)) fail("rejected", "size must be positive");
+    const buy = side === "buy";
+    if (buy !== (size.unit === "usd")) fail("rejected", "buys are sized in USD, sells in shares");
+    const contracts = buy ? amount / (p + perContract.protocol + perContract.venue) : amount;
+    const protocolFeeUsd = contracts * perContract.protocol;
+    const venueFeeUsd = contracts * perContract.venue;
+    const notionalUsd = contracts * p;
+    const feeUsd = protocolFeeUsd + venueFeeUsd;
+    return {
+      contracts,
+      avgPrice: p,
+      notionalUsd,
+      protocolFeeUsd,
+      venueFeeUsd,
+      feeUsd,
+      totalUsd: buy ? notionalUsd + feeUsd : notionalUsd - feeUsd,
+      slippageBps: 0,
+      maxPayoutUsd: contracts,
+      partial: false,
+    };
   },
 
   openStream(onEvent) {

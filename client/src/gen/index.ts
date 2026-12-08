@@ -200,6 +200,45 @@ export type PredictionEvent = { id: string, title: string, category: string,
  */
 endsAt: number, volumeUsd: number, source: string, outcomes: Array<PredictionOutcome>, };
 
+export type PredictionQuote = { 
+/**
+ * Contracts bought or sold.
+ */
+contracts: number, 
+/**
+ * Average fill price of the chosen outcome, 0–1.
+ */
+avgPrice: number, 
+/**
+ * contracts × avg_price.
+ */
+notionalUsd: number, 
+/**
+ * Jupiter's fee (2% of notional).
+ */
+protocolFeeUsd: number, 
+/**
+ * Polymarket's taker fee (rate × contracts × p × (1 − p)).
+ */
+venueFeeUsd: number, feeUsd: number, 
+/**
+ * Buy: USD spent (notional + fees; the rest of the deposit is refunded).
+ * Sell: USD received (notional − fees).
+ */
+totalUsd: number, 
+/**
+ * Average vs best price, basis points, ≥ 0.
+ */
+slippageBps: number, 
+/**
+ * $1 per contract if the outcome wins.
+ */
+maxPayoutUsd: number, 
+/**
+ * Book too thin for the full size: the quote covers what is there.
+ */
+partial: boolean, };
+
 export type NewsItem = { id: string, source: string, title: string, url: string, coins: Array<string>, 
 /**
  * Unix ms.

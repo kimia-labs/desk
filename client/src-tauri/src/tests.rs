@@ -262,6 +262,26 @@ impl Setup for Arc<FakeSetup> {
     async fn wallet_balances(&self, _: &Pubkey) -> Result<(f64, f64)> {
         Ok((1.5, 42.0))
     }
+    async fn jupiter_quote(
+        &self,
+        symbol: &str,
+        _: OrderSide,
+        _: Side,
+        _: &Size,
+    ) -> Result<PredictionQuote> {
+        Ok(PredictionQuote {
+            contracts: symbol.len() as f64,
+            avg_price: 0.5,
+            notional_usd: 1.0,
+            protocol_fee_usd: 0.02,
+            venue_fee_usd: 0.0,
+            fee_usd: 0.02,
+            total_usd: 1.02,
+            slippage_bps: 0.0,
+            max_payout_usd: 2.0,
+            partial: false,
+        })
+    }
 }
 
 type Events = Arc<Mutex<Vec<StreamEvent>>>;
@@ -995,6 +1015,22 @@ async fn wallet_import_export_and_security_persist() {
     );
     let r3 = rig_with(0, ks, dir);
     assert_eq!(r3.app.wallet_status().kind, WalletKind::Key);
+}
+
+#[tokio::test]
+async fn prediction_quote_needs_no_wallet() {
+    let r = rig();
+    let q = r
+        .app
+        .prediction_quote(
+            "POLY-1",
+            OrderSide::Buy,
+            Side::Yes,
+            &Size::Usd(Decimal::TEN),
+        )
+        .await
+        .unwrap();
+    assert_eq!((q.contracts, q.fee_usd), (6.0, 0.02));
 }
 
 #[tokio::test]

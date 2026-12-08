@@ -2,8 +2,8 @@
 
 Central Desk backend, phase P0: shared market data. Plan: `tasks/backend-plan.md`.
 
-One upstream connection per venue (Pacifica, Phoenix, Jupiter Predict), shared by every
-client. Clients subscribe over one WebSocket; REST reads are cached so all users share the
+One upstream connection per venue (Pacifica, Phoenix), shared by every client. Jupiter
+Predict is not served here: its data is Polymarket's, fetched on the user's device only. Clients subscribe over one WebSocket; REST reads are cached so all users share the
 server's venue rate limits gracefully; candles are stored in Postgres.
 **Non-custodial:** no keys, no signing, no orders. Clients sign and send orders to venues.
 
@@ -47,7 +47,6 @@ cd server && cp .env.example .env && docker compose up --build   # server + Post
 | `GET /v1/tickers?venue=` | cached 2 s |
 | `GET /v1/book?venue=&symbol=` | live snapshot if streamed, else cached 1 s |
 | `GET /v1/candles?venue=&symbol=&interval=&from=&to=` | unix seconds, ≤ 5000 bars; from Postgres, venue backfill |
-| `GET /v1/events` | Jupiter Predict, cached 30 s |
 | `GET /v1/stream` | WebSocket, below |
 
 Errors: HTTP status + `ErrorDto` body (`{"kind","message","code?","retryAfterMs?"}`), same as the app.

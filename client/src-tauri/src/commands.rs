@@ -5,7 +5,8 @@ use std::sync::Arc;
 use desk_engine::algo::{AlgoSpec, AlgoState};
 use desk_model::{
     Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, Market, NewsItem, OrderRequest,
-    OrderResult, PredictionEvent, Side, Ticker, TpSl, VenueAccount, VenueId,
+    OrderResult, OrderSide, PredictionEvent, PredictionQuote, Side, Size, Ticker, TpSl,
+    VenueAccount, VenueId,
 };
 use desk_news::News;
 use tauri::State;
@@ -361,4 +362,17 @@ pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
 #[tauri::command]
 pub async fn jupiter_claim(app: S<'_>, position_pubkey: String) -> R<Option<String>> {
     Ok(app.jupiter_claim(&position_pubkey).await?)
+}
+
+/// Jupiter Predict order preview: contracts, average price, fees, total. Buys: `Size::Usd`
+/// deposit (fees come out of it); sells: `Size::Base` contracts.
+#[tauri::command]
+pub async fn prediction_quote(
+    app: S<'_>,
+    symbol: String,
+    side: OrderSide,
+    outcome: Side,
+    size: Size,
+) -> R<PredictionQuote> {
+    Ok(app.prediction_quote(&symbol, side, outcome, &size).await?)
 }

@@ -931,12 +931,15 @@ dependencies = [
  "base64 0.22.1",
  "bs58",
  "desk-model",
+ "desk-polymarket",
  "ed25519-dalek 2.2.0",
+ "futures-util",
  "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tracing",
 ]
 
@@ -1018,13 +1021,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk-polymarket"
+version = "0.1.0"
+dependencies = [
+ "desk-model",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "tracing",
+]
+
+[[package]]
 name = "desk-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
  "desk-engine",
- "desk-jup-predict",
  "desk-model",
  "desk-pacifica",
  "desk-phoenix",

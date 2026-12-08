@@ -25,6 +25,7 @@ export type {
   OrderStatus,
   Position,
   PredictionEvent,
+  PredictionQuote,
   PredictionOutcome,
   SecurityMode,
   Side,

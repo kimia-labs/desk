@@ -2,8 +2,6 @@ import type { Curve, OrderSide, Shape } from "@/gen";
 import type { Market, OrderResult, Position, Side, TpSl } from "@/model";
 
 export const TAKER_FEE = 0.0005;
-/** Jupiter Predict fee band is ~2.6–4.7%; estimates use the midpoint. */
-export const PREDICT_FEE = 0.035;
 export const PREDICT_MIN_USD = 5;
 export const LEVERAGES = [1, 2, 3, 5, 10, 20];
 export const DEFAULT_SLIPPAGE_BPS = 50;

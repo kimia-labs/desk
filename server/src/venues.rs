@@ -1,8 +1,9 @@
 //! Venue clients from config. Read-only use: the server never signs, so no state dirs.
+//! No Jupiter Predict: its market data is Polymarket's, which the app fetches on the user's
+//! device only (never through this server).
 
 use std::sync::Arc;
 
-use desk_jup_predict::JupPredict;
 use desk_model::Venue;
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
@@ -19,9 +20,5 @@ pub fn from_config(cfg: &Config) -> Vec<Arc<dyn Venue>> {
         rpc_url: cfg.rpc_url.clone(),
         ..Default::default()
     });
-    let jupiter = JupPredict::new(desk_jup_predict::Config {
-        api_key: cfg.jupiter_api_key.clone(),
-        ..desk_jup_predict::Config::new(cfg.rpc_url.clone())
-    });
-    vec![Arc::new(pacifica), Arc::new(phoenix), Arc::new(jupiter)]
+    vec![Arc::new(pacifica), Arc::new(phoenix)]
 }

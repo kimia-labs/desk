@@ -1,5 +1,5 @@
 # Local stack: desk-server + Postgres.  From main/server:  docker compose up --build
-# Secrets (SOLANA_RPC_URL, JUPITER_API_KEY…) go in server/.env (see .env.example); never commit it.
+# Secrets (SOLANA_RPC_URL, PACIFICA_API_KEY…) go in server/.env (see .env.example); never commit it.
 services:
   postgres:
     image: postgres:17-alpine

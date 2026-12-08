@@ -129,7 +129,6 @@ async fn rig_with(tweak: impl FnOnce(&mut Config)) -> Rig {
         bind: "127.0.0.1:0".parse().unwrap(),
         database_url: None,
         rpc_url: String::new(),
-        jupiter_api_key: None,
         pacifica_api_key: None,
         cors_origins: vec![],
         max_sessions: 2,

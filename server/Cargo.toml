@@ -10,7 +10,6 @@ desk-engine = { path = "../crates/engine" }
 desk-wire = { path = "../crates/wire" }
 desk-pacifica = { path = "../crates/pacifica" }
 desk-phoenix = { path = "../crates/phoenix" }
-desk-jup-predict = { path = "../crates/jup-predict" }
 axum = { version = "0.8", features = ["ws"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -4,6 +4,11 @@ import { toErrorDto, type DataSource } from "./source";
 // Market data from desk-server (main/server); wallet, account, orders and algos stay on the
 // local Rust source, which signs and sends orders to venues directly. The server WS reconnects
 // with backoff and re-sends the full sub set; the server replays snapshots on subscribe.
+// Jupiter Predict data is Polymarket's and is fetched on the device only: every read and
+// stream sub for it goes to local Rust, never to the server.
+
+const ON_DEVICE: Venue = "jupiter_predict";
+const onDevice = (venue: string) => venue === ON_DEVICE;
 
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
@@ -50,17 +55,22 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
   let socket: Socket | null = null;
   /** Reconnect the open stream now, skipping any backoff wait. */
   let reconnectNow = () => {};
-  const sendSubs = () => socket?.readyState === OPEN && socket.send(JSON.stringify({ op: "set", subs }));
+  const sendSubs = () =>
+    socket?.readyState === OPEN &&
+    socket.send(JSON.stringify({ op: "set", subs: subs.filter((s) => !onDevice(s.venue)) }));
 
   return {
     ...local,
     kind: "server",
 
-    markets: (venue) => get("/v1/markets", { venue }),
-    tickers: (venue) => get("/v1/tickers", { venue }),
-    events: () => get("/v1/events"),
-    book: (venue, symbol) => get("/v1/book", { venue, symbol }),
-    candles: (venue, symbol, interval, from, to) => get("/v1/candles", { venue, symbol, interval, from, to }),
+    markets: (venue) => (onDevice(venue) ? local.markets(venue) : get("/v1/markets", { venue })),
+    tickers: (venue) => (onDevice(venue) ? local.tickers(venue) : get("/v1/tickers", { venue })),
+    events: () => local.events(),
+    book: (venue, symbol) => (onDevice(venue) ? local.book(venue, symbol) : get("/v1/book", { venue, symbol })),
+    candles: (venue, symbol, interval, from, to) =>
+      onDevice(venue)
+        ? local.candles(venue, symbol, interval, from, to)
+        : get("/v1/candles", { venue, symbol, interval, from, to }),
     fundingHistory: (venue, symbol, from, to) => get("/v1/funding", { venue, symbol, from, to }),
 
     openStream(onEvent) {
@@ -69,10 +79,11 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
       let retry: ReturnType<typeof setTimeout> | undefined;
       const served = new Set<Venue>();
 
-      // Rust keeps desk/account/algo; its venue status describes the account link, which the
-      // desk event already carries. Feed status comes from the server.
-      const closeLocal = local.openStream((e) => e.type !== "status" && onEvent(e));
-      local.setSubs([]);
+      // Rust keeps desk/account/algo and the on-device venue's feed. Other venues' Rust status
+      // describes only the account link (the desk event carries it); their feed status comes
+      // from the server.
+      const closeLocal = local.openStream((e) => (e.type !== "status" || onDevice(e.data.venue)) && onEvent(e));
+      local.setSubs(subs.filter((s) => onDevice(s.venue)));
 
       const connect = () => {
         const ws = openSocket(`${base.replace(/^http/, "ws")}/v1/stream`);
@@ -117,12 +128,13 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
 
     setSubs(next) {
       subs = next;
+      local.setSubs(subs.filter((s) => onDevice(s.venue)));
       sendSubs();
     },
 
     /** Feed Retry: reconnect the server stream now (and the local venue link for the account). */
     async reconnect(venue) {
-      reconnectNow();
+      if (!onDevice(venue)) reconnectNow();
       await local.reconnect(venue);
     },
   };

@@ -75,6 +75,7 @@ export const tauriSource: DataSource = {
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
+  predictionQuote: (symbol, side, outcome, size) => call("prediction_quote", { symbol, side, outcome, size }),
 
   openStream(onEvent) {
     // Rust batches: one message = the events of one ~50ms tick, in order

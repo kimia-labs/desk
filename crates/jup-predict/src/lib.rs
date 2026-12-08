@@ -8,6 +8,7 @@
 //!   `/execute`. Landing creates a pending order; a keeper fills it later. No cancel exists.
 
 mod api;
+mod data;
 mod http;
 mod poll;
 mod rpc;
@@ -33,6 +34,7 @@ use tokio::time::Instant;
 
 use api::{Built, ParsedEvent, s};
 pub use api::{PendingOrder, PredictPosition, gamma_id};
+pub use data::{PROTOCOL_FEE_RATE, fees};
 use http::{Http, Prio, now_ms};
 use rpc::{Rpc, TokenState};
 use track::{Track, Tracks};
@@ -68,6 +70,10 @@ pub struct Config {
     /// App-data dir where order records are persisted before every send (so `order_status`
     /// survives restarts). `None` = memory only.
     pub state_dir: Option<PathBuf>,
+    /// Polymarket endpoints for market data (overridable for tests).
+    pub clob_url: String,
+    pub gamma_url: String,
+    pub ws_url: String,
 }
 
 impl Config {
@@ -78,6 +84,9 @@ impl Config {
             rpc_url: rpc_url.into(),
             max_rps: None,
             state_dir: None,
+            clob_url: desk_polymarket::CLOB_URL.into(),
+            gamma_url: desk_polymarket::GAMMA_URL.into(),
+            ws_url: desk_polymarket::WS_URL.into(),
         }
     }
 
@@ -108,6 +117,97 @@ pub struct JupPredict {
     /// Single-flight guard for event refreshes (the data lock above is never held across I/O).
     events_refresh: tokio::sync::Mutex<()>,
     tracks: Tracks,
+    /// Market data (Polymarket, from this device).
+    data: data::Data,
+}
+
+/// Worse first: Disconnected > Stale > Ok.
+fn worst(a: Option<VenueStatus>, b: Option<VenueStatus>) -> Option<VenueStatus> {
+    let rank = |s: &VenueStatus| match s {
+        VenueStatus::Ok => 0,
+        VenueStatus::Stale => 1,
+        VenueStatus::Disconnected | VenueStatus::NeedsKey => 2,
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if rank(&a) >= rank(&b) { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// `Venue::run`: the account is polled on Jupiter (its rate budget); market data streams from
+/// Polymarket. One venue status = the worse of the two.
+async fn run_split(
+    v: &JupPredict,
+    mut subs: watch::Receiver<Vec<Subscription>>,
+    tx: mpsc::Sender<Event>,
+) {
+    let is_account = |s: &Subscription| matches!(s, Subscription::Account { .. });
+    let (acct_tx, acct_rx) = watch::channel(vec![]);
+    let (mkt_tx, mkt_rx) = watch::channel(vec![]);
+    let (poll_tx, mut poll_rx) = mpsc::channel::<Event>(64);
+    let (data_tx, mut data_rx) = mpsc::channel::<data::Msg>(256);
+
+    let split = async {
+        loop {
+            let all = subs.borrow_and_update().clone();
+            let (acct, mkt): (Vec<_>, Vec<_>) = all.into_iter().partition(is_account);
+            acct_tx.send_if_modified(|cur| (*cur != acct).then(|| *cur = acct).is_some());
+            mkt_tx.send_if_modified(|cur| (*cur != mkt).then(|| *cur = mkt).is_some());
+            tokio::select! {
+                r = subs.changed() => if r.is_err() { break },
+                _ = tx.closed() => break,
+            }
+        }
+        drop((acct_tx, mkt_tx)); // ends both halves
+    };
+    let poll = async {
+        if let Err(e) = poll::run(v, acct_rx, poll_tx).await {
+            tracing::warn!("jup-predict account poll ended: {e}");
+        }
+    };
+    let market = data::run_market(v, mkt_rx, data_tx);
+    let out = tx.clone();
+    // Owns both receivers: when it ends (app gone), the poll and market halves see it and stop.
+    let merge = async move {
+        let (mut acct, mut feed, mut shown) = (None, None, None);
+        let (mut poll_done, mut data_done) = (false, false);
+        while !(poll_done && data_done) {
+            let ev = tokio::select! {
+                e = poll_rx.recv(), if !poll_done => match e {
+                    Some(Event::Status { status, .. }) => { acct = Some(status); None }
+                    Some(e) => Some(e),
+                    None => { poll_done = true; continue }
+                },
+                m = data_rx.recv(), if !data_done => match m {
+                    Some(data::Msg::Feed(s)) => { feed = s; None }
+                    Some(data::Msg::Event(e)) => Some(e),
+                    None => { data_done = true; continue }
+                },
+            };
+            if let Some(e) = ev {
+                if out.send(e).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let now = worst(acct, feed);
+            if now != shown {
+                shown = now;
+                if let Some(status) = now
+                    && out
+                        .send(Event::Status {
+                            venue: VenueId::JupiterPredict,
+                            status,
+                        })
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::join!(split, poll, market, merge);
 }
 
 fn rejected(code: &str, message: impl Into<String>) -> Error {
@@ -183,6 +283,7 @@ impl JupPredict {
             http: Http::new(&cfg.base_url, cfg.api_key.clone(), cfg.rps()),
             rpc: Rpc::new(&cfg.rpc_url),
             tracks: Tracks::open(cfg.state_dir.clone()),
+            data: data::Data::new(&cfg.clob_url, &cfg.gamma_url, &cfg.ws_url),
             cfg,
             events: std::sync::Mutex::new(None),
             events_refresh: tokio::sync::Mutex::new(()),
@@ -222,6 +323,8 @@ impl JupPredict {
         }
         match self.fetch_events().await {
             Ok(all) => {
+                self.data
+                    .remember(all.iter().flat_map(|e| e.ids.iter().cloned()));
                 let all = Arc::new(all);
                 *self.events.lock().unwrap() = Some((Instant::now(), all.clone()));
                 Ok(all)
@@ -256,7 +359,7 @@ impl JupPredict {
                 }
                 Err(e) => return Err(e),
             };
-            all.extend(api::parse_events(&v, now_ms()));
+            all.extend(api::parse_events(&v));
             if v["pagination"]["hasNext"].as_bool() != Some(true) {
                 break;
             }
@@ -264,14 +367,9 @@ impl JupPredict {
         Ok(all)
     }
 
-    /// Fresh quote for one market (`GET /markets/{id}`); re-fetch right before building an order.
+    /// Fresh quote for one market (Polymarket CLOB midpoint).
     pub async fn ticker(&self, symbol: &str) -> Result<Ticker> {
-        let v = self
-            .http
-            .get(Prio::Market, &format!("/markets/{symbol}"), &[])
-            .await?;
-        api::parse_ticker(&v, now_ms())
-            .ok_or_else(|| Error::Decode(format!("market {symbol}: no pricing")))
+        self.read_ticker(symbol).await
     }
 
     /// All positions of `owner`, with claimable / position pubkey details.
@@ -600,12 +698,7 @@ impl Venue for JupPredict {
     }
 
     async fn tickers(&self) -> Result<Vec<Ticker>> {
-        Ok(self
-            .cached_events()
-            .await?
-            .iter()
-            .flat_map(|e| e.tickers.clone())
-            .collect())
+        self.read_tickers().await
     }
 
     async fn events(&self) -> Result<Vec<PredictionEvent>> {
@@ -618,14 +711,10 @@ impl Venue for JupPredict {
     }
 
     async fn book(&self, symbol: &str) -> Result<Book> {
-        let v = self
-            .http
-            .get(Prio::Market, &format!("/orderbook/{symbol}"), &[])
-            .await?;
-        Ok(api::parse_book(&v, now_ms()))
+        self.read_book(symbol).await
     }
 
-    /// Built from `/forecast` (5-min implied-YES points, ~7 days); no OHLC endpoint exists.
+    /// Polymarket midpoint history bucketed to OHLC.
     async fn candles(
         &self,
         symbol: &str,
@@ -633,17 +722,7 @@ impl Venue for JupPredict {
         from: i64,
         to: i64,
     ) -> Result<Vec<Candle>> {
-        let step =
-            api::interval_secs(interval).ok_or_else(|| rejected("bad_interval", interval))?;
-        let v = self
-            .http
-            .get(
-                Prio::Market,
-                "/forecast",
-                &[("marketId", symbol.to_string())],
-            )
-            .await?;
-        Ok(api::forecast_candles(&v, step, from, to))
+        self.read_candles(symbol, interval, from, to).await
     }
 
     async fn account(&self, owner: &Pubkey) -> Result<VenueAccount> {
@@ -702,7 +781,8 @@ impl Venue for JupPredict {
         subs: watch::Receiver<Vec<Subscription>>,
         tx: mpsc::Sender<Event>,
     ) -> Result<()> {
-        poll::run(self, subs, tx).await
+        run_split(self, subs, tx).await;
+        Ok(())
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {

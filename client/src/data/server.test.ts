@@ -38,10 +38,15 @@ function rig() {
     setSubs: jest.fn(),
     reconnect: jest.fn(async () => {}),
     walletStatus: async () => ({ kind: "none" }),
+    markets: jest.fn(async () => ["local"]),
+    tickers: jest.fn(async () => ["local"]),
+    events: jest.fn(async () => ["local"]),
+    book: jest.fn(async () => "local"),
+    candles: jest.fn(async () => ["local"]),
   } as unknown as DataSource;
   const fetchFn = jest.fn(async (url: string) =>
-    url.includes("venue=jupiter")
-      ? new Response(JSON.stringify({ kind: "rejected", message: "venue jupiter not served" }), { status: 400 })
+    url.includes("venue=nope")
+      ? new Response(JSON.stringify({ kind: "rejected", message: "venue nope not served" }), { status: 400 })
       : new Response("[1]"),
   );
   const src = serverSource("http://srv:8080/", {
@@ -112,8 +117,36 @@ test("REST reads hit /v1 and server errors arrive as ErrorDto", async () => {
   expect(r.fetchFn.mock.calls[1][0]).toBe(
     "http://srv:8080/v1/candles?venue=phoenix&symbol=SOL&interval=1m&from=10&to=20",
   );
-  await expect(r.src.markets("jupiter_predict" as never)).rejects.toEqual({
+  await expect(r.src.markets("nope" as never)).rejects.toEqual({
     kind: "rejected",
-    message: "venue jupiter not served",
+    message: "venue nope not served",
   });
+});
+
+const JUP: Sub = { type: "book", venue: "jupiter_predict", symbol: "POLY-1" };
+
+test("jupiter_predict (Polymarket data) never touches the server: reads and subs stay on device", async () => {
+  const r = rig();
+  r.sockets[0].open();
+  r.src.setSubs([SOL, JUP]);
+  expect(r.sockets[0].sent.at(-1)).toEqual({ op: "set", subs: [SOL] });
+  expect(r.local.setSubs).toHaveBeenLastCalledWith([JUP]);
+
+  expect(await r.src.markets("jupiter_predict")).toEqual(["local"] as never);
+  expect(await r.src.tickers("jupiter_predict")).toEqual(["local"] as never);
+  expect(await r.src.events()).toEqual(["local"] as never);
+  expect(await r.src.book("jupiter_predict", "POLY-1")).toBe("local" as never);
+  expect(await r.src.candles("jupiter_predict", "POLY-1", "1h", 1, 2)).toEqual(["local"] as never);
+  expect(r.fetchFn).not.toHaveBeenCalled();
+});
+
+test("on-device venue status passes through from rust; Retry for it skips the server socket", async () => {
+  const r = rig();
+  r.sockets[0].open();
+  r.localEvents[0](status("jupiter_predict", "stale"));
+  r.localEvents[0](status("phoenix", "disconnected"));
+  expect(r.got).toEqual([status("jupiter_predict", "stale")]);
+  await r.src.reconnect("jupiter_predict");
+  expect(r.sockets).toHaveLength(1);
+  expect(r.local.reconnect).toHaveBeenCalledWith("jupiter_predict");
 });

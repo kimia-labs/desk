@@ -49,6 +49,7 @@ fn generate() -> String {
         Trade,
         PredictionOutcome,
         PredictionEvent,
+        PredictionQuote,
         NewsItem,
         CalendarKind,
         CalendarEvent,

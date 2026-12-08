@@ -11,8 +11,8 @@ use desk_engine::algo::{AlgoSpec, AlgoState, Exec, MarketRules, Runner};
 use desk_engine::{Accounts, merge_books, run_venue};
 use desk_model::{
     Book, Candle, Decimal, Desk, Error, Event, Fill, FundingRate, Market, OrderRequest,
-    OrderResult, PredictionEvent, Pubkey, Result, Side, Signer, Subscription, Ticker, TpSl, Venue,
-    VenueAccount, VenueId, VenueStatus,
+    OrderResult, OrderSide, PredictionEvent, PredictionQuote, Pubkey, Result, Side, Signer, Size,
+    Subscription, Ticker, TpSl, Venue, VenueAccount, VenueId, VenueStatus,
 };
 use desk_signer::{FileVault, KeySigner, Keystore, MAIN, PACIFICA_AGENT, TouchIdMode};
 use desk_wire::{BATCH_EVERY, Batch};
@@ -48,6 +48,14 @@ pub trait Setup: Send + Sync {
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>>;
     /// The wallet's own (SOL, USDC), outside any venue. Read-only RPC.
     async fn wallet_balances(&self, owner: &Pubkey) -> Result<(f64, f64)>;
+    /// Jupiter Predict order preview (live Polymarket book + fees). Read-only.
+    async fn jupiter_quote(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        outcome: Side,
+        size: &Size,
+    ) -> Result<PredictionQuote>;
 }
 
 /// Where wallet keys live. New wallets go in `file` (encrypted, password or Touch ID).
@@ -1140,5 +1148,16 @@ impl App {
     pub async fn jupiter_claim(&self, position_pubkey: &str) -> Result<Option<String>> {
         let s = self.signer(MAIN).await?;
         self.setup.jupiter_claim(position_pubkey, &s).await
+    }
+
+    /// Needs no wallet: a preview from public data.
+    pub async fn prediction_quote(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        outcome: Side,
+        size: &Size,
+    ) -> Result<PredictionQuote> {
+        self.setup.jupiter_quote(symbol, side, outcome, size).await
     }
 }

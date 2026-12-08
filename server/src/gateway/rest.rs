@@ -6,9 +6,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State as Ext};
-use desk_model::{
-    Book, Candle, FundingRate, Market, PredictionEvent, Ticker, Venue, VenueId, VenueStatus,
-};
+use desk_model::{Book, Candle, FundingRate, Market, Ticker, Venue, VenueId, VenueStatus};
 use serde::{Deserialize, Serialize};
 
 use super::State;
@@ -110,12 +108,6 @@ pub async fn tickers(Ext(st): S, q: Q<VenueQuery>) -> Reply<Vec<Ticker>> {
     Ok(Json(
         st.tickers.get_or_fetch(q.venue, || v.tickers()).await?,
     ))
-}
-
-pub async fn events(Ext(st): S) -> Reply<Vec<PredictionEvent>> {
-    let id = VenueId::JupiterPredict;
-    let v = venue(&st, id)?;
-    Ok(Json(st.events.get_or_fetch(id, || v.events()).await?))
 }
 
 pub async fn book(Ext(st): S, q: Q<MarketQuery>) -> Reply<Book> {

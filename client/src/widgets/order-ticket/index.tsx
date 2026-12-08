@@ -21,7 +21,6 @@ import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequ
 import {
   DEFAULT_SLIPPAGE_BPS,
   LEVERAGES,
-  PREDICT_FEE,
   PREDICT_MIN_USD,
   TAKER_FEE,
   decimal,
@@ -74,6 +73,7 @@ import { RiskSizing } from "./RiskSizing";
 import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, type TpslLegs } from "./TpslSection";
 import { TypeMenu } from "./TypeMenu";
 import { useDesignerDraft } from "./useDesignerDraft";
+import { PredictionQuotePreview, predictionQuoteRows, usePredictionQuote } from "./predictionQuote";
 
 type Config = { market?: MarketRef };
 
@@ -178,6 +178,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const route = TYPE_INFO[type].route;
   const limitPrice = limit.marketId === market.id ? Number(limit.value) || 0 : 0;
   const last = ticker?.last ?? 0;
+  const venueQuote = usePredictionQuote(market.symbol, isLong ? "yes" : "no", Number(amountInput) || 0, isPrediction);
   const lot = market.lot ?? DEFAULT_LOT;
   // unknown lot: any precision (the venue decides)
   const lotDecimals = market.lot ? stepDecimals(market.lot, 0) : undefined;
@@ -214,21 +215,16 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     const side: Side = isLong ? "yes" : "no";
     const price = isLong ? last : 1 - last;
     const amount = Number(amountInput) || 0;
-    const shares = price > 0 ? amount / price : 0;
-    const fee = amount * PREDICT_FEE;
+    const shares = venueQuote?.contracts ?? (price > 0 ? amount / price : 0);
+    // fees come out of the deposit: the amount is all that leaves the account
     quote = {
       side,
-      price,
+      price: venueQuote?.avgPrice ?? price,
       size: shares,
-      cost: amount + fee,
-      fee,
+      cost: amount,
+      fee: venueQuote?.feeUsd ?? 0,
       label: `Buy ${isLong ? "Yes" : "No"}${amount > 0 ? ` ${formatUsd(amount)}` : ""}`,
-      rows: [
-        ["Est. shares", formatNumber(shares, 2)],
-        ["Avg price", formatCents(price)],
-        ["To win", formatUsd(shares)],
-        [`Fee (${formatNumber(PREDICT_FEE * 100, 1)}%)`, formatUsd(fee)],
-      ],
+      rows: venueQuote ? predictionQuoteRows(venueQuote) : [],
     };
   } else {
     const side: Side = isLong ? "long" : "short";
@@ -596,7 +592,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     return p > 0 ? formatNumber(p, market.decimals) : "—";
   };
   const addAmount = (usd: number) => setAmountInput(trim((Number(amountInput) || 0) + usd, 2));
-  const maxAmount = () => setAmountInput(trim(Math.max(0, available / (1 + PREDICT_FEE)), 2));
+  const maxAmount = () => setAmountInput(String(floorToStep(Math.max(0, available), 0.01)));
   const canTrade = wallet.kind === "key";
   const sizeLabel = type === "click" ? "Size each" : isSplit(type) ? "Total size" : "Size";
   const touchName = isLong ? "Best bid" : "Best ask";
@@ -731,15 +727,14 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       )}
 
       <dl className="flex flex-col gap-2 rounded-control bg-background/40 p-3">
-        {quote.rows.map(([k, v]) => {
-          const highlight = k === "To win";
-          return (
-            <div key={k} className="flex items-baseline justify-between">
-              <dt className="text-muted-foreground">{k}</dt>
-              <dd className={cn("font-mono tabular-nums", highlight && "text-[14px] font-semibold text-pos")}>{v}</dd>
-            </div>
-          );
-        })}
+        {isPrediction
+          ? venueQuote && <PredictionQuotePreview quote={venueQuote} />
+          : quote.rows.map(([k, v]) => (
+              <div key={k} className="flex items-baseline justify-between">
+                <dt className="text-muted-foreground">{k}</dt>
+                <dd className="font-mono tabular-nums">{v}</dd>
+              </div>
+            ))}
         {isPrediction && <p className="pt-1 text-[11px] text-faint">Fills at current ask · custodial via Jupiter</p>}
       </dl>
 

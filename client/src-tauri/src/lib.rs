@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use desk_jup_predict::JupPredict;
-use desk_model::{Decimal, Pubkey, Result, Signer, Venue};
+use desk_model::{Decimal, OrderSide, PredictionQuote, Pubkey, Result, Side, Signer, Size, Venue};
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
 use tauri::{Emitter, Manager};
@@ -73,6 +73,15 @@ impl Setup for Live {
     }
     async fn wallet_balances(&self, owner: &Pubkey) -> Result<(f64, f64)> {
         self.jupiter.wallet_balances(owner).await
+    }
+    async fn jupiter_quote(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        outcome: Side,
+        size: &Size,
+    ) -> Result<PredictionQuote> {
+        self.jupiter.quote(symbol, side, outcome, size).await
     }
 }
 
@@ -223,6 +232,7 @@ pub fn run() {
             commands::pacifica_claim_access,
             commands::pacifica_withdraw,
             commands::jupiter_claim,
+            commands::prediction_quote,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

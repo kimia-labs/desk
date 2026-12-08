@@ -33,7 +33,7 @@ Values in `<...>` come from `terraform output`. `ENV=staging` below.
 5. **Put secrets** (never in tfvars/state; leading space keeps it out of shell history):
    ```sh
     aws secretsmanager put-secret-value --secret-id desk-server/$ENV/app --secret-string \
-      '{"SOLANA_RPC_URL":"https://...","JUPITER_API_KEY":"...","PACIFICA_API_KEY":""}'
+      '{"SOLANA_RPC_URL":"https://...","PACIFICA_API_KEY":""}'
    ```
 6. **Main apply:** `terraform apply -var-file=$ENV.tfvars` (RDS takes ~10 min). Then point
    `domain_name` at `alb_dns_name` (CNAME).

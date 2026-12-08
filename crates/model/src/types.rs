@@ -322,6 +322,34 @@ pub struct PredictionOutcome {
     pub label: String,
 }
 
+/// Prediction order preview: the live book walked for the size, plus the venue's fees.
+/// Buys are sized by deposit (fees come out of it); sells by contracts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct PredictionQuote {
+    /// Contracts bought or sold.
+    pub contracts: f64,
+    /// Average fill price of the chosen outcome, 0–1.
+    pub avg_price: f64,
+    /// contracts × avg_price.
+    pub notional_usd: f64,
+    /// Jupiter's fee (2% of notional).
+    pub protocol_fee_usd: f64,
+    /// Polymarket's taker fee (rate × contracts × p × (1 − p)).
+    pub venue_fee_usd: f64,
+    pub fee_usd: f64,
+    /// Buy: USD spent (notional + fees; the rest of the deposit is refunded).
+    /// Sell: USD received (notional − fees).
+    pub total_usd: f64,
+    /// Average vs best price, basis points, ≥ 0.
+    pub slippage_bps: f64,
+    /// $1 per contract if the outcome wins.
+    pub max_payout_usd: f64,
+    /// Book too thin for the full size: the quote covers what is there.
+    pub partial: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

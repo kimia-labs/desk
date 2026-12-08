@@ -60,6 +60,96 @@ async fn live_events_market_book_candles() {
     println!("{} 1h candles", c.len());
 }
 
+/// Our data (Polymarket, from this device) must match what Jupiter itself quotes: for the top
+/// open markets, our best bid/ask equals Jupiter's `sellYesPriceUsd`/`buyYesPriceUsd` within a
+/// tick (both read at nearly the same moment). Also: a fee quote and the live stream.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_polymarket_data_matches_jupiter() {
+    use desk_model::{Event, OrderSide, Side, Size, Subscription};
+    let v = venue();
+    let markets = v.markets().await.unwrap();
+    let client = reqwest::Client::new();
+    let (mut checked, mut matched) = (0, 0);
+    for m in markets.iter().take(30) {
+        let jup: serde_json::Value = client
+            .get(format!(
+                "https://api.jup.ag/prediction/v1/markets/{}",
+                m.symbol
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if jup["status"] != "open" {
+            continue;
+        }
+        let micro = |k: &str| jup["pricing"][k].as_f64().map(|x| x / 1e6);
+        let (Some(jbid), Some(jask)) = (micro("sellYesPriceUsd"), micro("buyYesPriceUsd")) else {
+            continue;
+        };
+        let b = v.book(&m.symbol).await.unwrap();
+        let (Some(bid), Some(ask)) = (b.bids.first(), b.asks.first()) else {
+            continue;
+        };
+        checked += 1;
+        let ok = (bid.price - jbid).abs() <= 0.0011 && (ask.price - jask).abs() <= 0.0011;
+        matched += ok as usize;
+        println!(
+            "{} ours {:.3}/{:.3} jupiter {:.3}/{:.3} {}",
+            m.symbol,
+            bid.price,
+            ask.price,
+            jbid,
+            jask,
+            if ok { "ok" } else { "DIFF" }
+        );
+        if checked == 10 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2_100)).await; // Jupiter keyless budget
+    }
+    assert!(checked >= 5, "too few open markets checked: {checked}");
+    assert!(matched * 10 >= checked * 9, "{matched}/{checked} matched");
+
+    let sym = &markets[0].symbol;
+    let q = v
+        .quote(
+            sym,
+            OrderSide::Buy,
+            Side::Yes,
+            &Size::Usd("10".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+    println!("quote $10 Yes {sym}: {q:?}");
+    assert!(q.contracts > 0.0 && q.fee_usd > 0.0 && q.total_usd <= 10.0 + 1e-9);
+
+    let (_stx, srx) = tokio::sync::watch::channel(vec![Subscription::Book {
+        symbol: sym.clone(),
+    }]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let got = async {
+        loop {
+            if let Some(Event::Book { book, .. }) = rx.recv().await {
+                return book;
+            }
+        }
+    };
+    let book = tokio::select! {
+        _ = v.run(srx, tx) => panic!("run ended"),
+        b = tokio::time::timeout(std::time::Duration::from_secs(20), got) => b.expect("no WS book in 20s"),
+    };
+    println!(
+        "ws book {} bids / {} asks",
+        book.bids.len(),
+        book.asks.len()
+    );
+    assert!(!book.bids.is_empty() || !book.asks.is_empty());
+}
+
 #[tokio::test]
 #[ignore = "live mainnet"]
 async fn live_positions_public_wallet() {
