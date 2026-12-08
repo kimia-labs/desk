@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 import { NEG, NEUTRAL_400, POS, UP, WARN } from "@/widgets/chart/colors";
 import { PROVIDER, deskProvider, toSymbol } from "@/widgets/chart/provider";
 import { TIMEFRAMES } from "@/widgets/chart/chartConfig";
-import { marketShort, outcomeOf } from "../math";
+import { INTERVAL_S, marketShort, outcomeOf } from "../math";
 import { useBacktest } from "../useBacktest";
 import { Card } from "./Card";
 
@@ -38,8 +38,7 @@ const timeframeOf = (interval: string) => TIMEFRAMES.find((t) => t.label.toLower
 
 function tradeMarks(trades: BtTrade[]): TimelineMark[] {
   return trades.flatMap((t, i) => {
-    const out = outcomeOf(t);
-    const color = out === "liquidated" ? WARN : out === "open" ? NEUTRAL_400 : t.pnl > 0 ? POS : NEG;
+    const color = outcomeColor(t);
     const side = t.side === "long" ? "Long" : "Short";
     const entry: TimelineMark = {
       id: `e${i}`,
@@ -62,6 +61,31 @@ function tradeMarks(trades: BtTrade[]): TimelineMark[] {
   });
 }
 
+/** Most trade lines drawn (newest kept); the lane marks still show every trade. */
+const MAX_LINES = 300;
+/** The run's bars plus a little lead-in, capped at what one candle request returns. */
+const barsFor = (spec: RunSpec) => Math.min(Math.ceil((spec.to - spec.from) / ((INTERVAL_S as Record<string, number>)[spec.interval] ?? 3600)) + 20, 9_000);
+
+const outcomeColor = (t: BtTrade) => {
+  const out = outcomeOf(t);
+  return out === "liquidated" ? WARN : out === "open" ? NEUTRAL_400 : t.pnl > 0 ? POS : NEG;
+};
+
+/** Entry → exit at the fill prices, coloured by outcome; locked so the user can't drag them. */
+function drawTradeLines(chart: Vela, trades: BtTrade[]) {
+  if (!chart.drawings.supported) return;
+  for (const t of trades.filter((t) => t.exitTime !== undefined).slice(-MAX_LINES)) {
+    const line = chart.drawings.add("trendline", {
+      anchors: [
+        { time: t.entryTime * 1000, price: t.entryPrice },
+        { time: t.exitTime! * 1000, price: t.exitPrice ?? t.entryPrice },
+      ],
+      style: { lineColor: outcomeColor(t), lineWidth: 2, lineStyle: "solid" },
+    });
+    if (line) chart.drawings.lock(line.id, true);
+  }
+}
+
 function TradesChart({ spec, trades }: { spec: RunSpec; trades: BtTrade[] }) {
   const el = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -69,10 +93,11 @@ function TradesChart({ spec, trades }: { spec: RunSpec; trades: BtTrade[] }) {
       symbol: toSymbol(spec.markets[0]),
       timeframe: timeframeOf(spec.interval),
       priceStyle: "candles",
+      bars: barsFor(spec),
       visibleRange: { from: spec.from * 1000, to: spec.to * 1000 },
       live: false,
       volume: false,
-      drawings: false,
+      drawings: { toolbar: false },
       theme: THEME,
       upColor: POS,
       downColor: NEG,
@@ -84,6 +109,8 @@ function TradesChart({ spec, trades }: { spec: RunSpec; trades: BtTrade[] }) {
       chart.renderer.set({ countdown: false, indicatorValues: false });
       chart.marks.defineGroup({ id: GROUP, label: "Trades" });
       chart.marks.set(tradeMarks(trades));
+      drawTradeLines(chart, trades);
+      chart.setVisibleRange({ from: spec.from * 1000, to: spec.to * 1000 });
     });
     return () => {
       alive = false;

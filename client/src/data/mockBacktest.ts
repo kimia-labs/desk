@@ -60,9 +60,13 @@ function fakeResult(spec: RunSpec): BacktestResult {
   const n = Math.min(MAX_POINTS, Math.max(2, Math.floor((spec.to - spec.from) / 3600)));
   const step = (spec.to - spec.from) / (n - 1);
   let equity = spec.capital;
+  let peak = equity;
+  let maxDrawdown = 0;
   const curve: BtPoint[] = Array.from({ length: n }, (_, i) => {
     const dip = i > n * 0.4 && i < n * 0.55 ? -0.004 : 0;
-    equity *= 1 + Math.sin(i / 7) * 0.004 + 0.0012 + dip;
+    if (i > 0) equity *= 1 + Math.sin(i / 7) * 0.004 + 0.0012 + dip; // starts at capital
+    peak = Math.max(peak, equity);
+    maxDrawdown = Math.max(maxDrawdown, 1 - equity / peak);
     return { time: Math.round(spec.from + i * step), equity };
   });
   const span = spec.to - spec.from;
@@ -90,7 +94,7 @@ function fakeResult(spec: RunSpec): BacktestResult {
     stats: {
       netPnl,
       returnPct: netPnl / spec.capital,
-      maxDrawdown: 0.031,
+      maxDrawdown,
       sharpe: 1.4,
       winRate: closed.filter((t) => t.pnl > 0).length / closed.length,
       profitFactor: 2,
