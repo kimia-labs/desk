@@ -107,6 +107,16 @@ pub trait Venue: Send + Sync {
         })
     }
 
+    /// Own funding payments at or after `since` (unix ms), any order. Venues without an account
+    /// funding history keep this default (`Rejected`, code `unsupported`).
+    async fn funding_payments(
+        &self,
+        _owner: &Pubkey,
+        _since: i64,
+    ) -> Result<Vec<crate::FundingPayment>> {
+        Err(unsupported("funding payments"))
+    }
+
     /// Long-running: connects, follows `subs`, reconnects with backoff, pushes `Event`s.
     /// Returns when `tx` is closed or `subs` sender is dropped. Errors only if unrecoverable.
     async fn run(

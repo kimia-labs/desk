@@ -1,4 +1,5 @@
 use desk_engine::algo::AlgoState;
+use desk_engine::pair::PairState;
 use desk_model::{Book, Candle, Desk, Event, Ticker, Trade, VenueAccount, VenueId, VenueStatus};
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,8 @@ pub enum StreamEvent {
     Desk(Desk),
     /// Desktop app only: an algo order's progress; sent on every change.
     Algo(AlgoState),
+    /// Desktop app only: a funding-arb pair; sent on every change.
+    Pair(PairState),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +91,7 @@ impl StreamEvent {
             Self::Account(a) => Some(format!("account|{}", a.venue.as_str())),
             Self::Desk(_) => Some("desk".into()),
             Self::Algo(a) => Some(format!("algo|{}", a.id)),
+            Self::Pair(p) => Some(format!("pair|{}", p.id)),
             Self::Trades(_) | Self::Status(_) => None,
         }
     }

@@ -43,6 +43,9 @@ export const tauriSource: DataSource = {
   algoResume: (id) => call("algo_resume", { id }),
   algoCancel: (id) => call("algo_cancel", { id }),
   algoList: () => call("algo_list"),
+  pairOpen: (spec) => call("pair_open", { spec }),
+  pairClose: (id) => call("pair_close", { id }),
+  pairs: () => call("pairs"),
 
   walletStatus: () => call("wallet_status"),
   walletCreate: (password, touchId) => call("wallet_create", { password, touchId }),
@@ -74,6 +77,7 @@ export const tauriSource: DataSource = {
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),
+  pacificaDeposit: (amount) => call("pacifica_deposit", { amount }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
   predictionQuote: (symbol, side, outcome, size) => call("prediction_quote", { symbol, side, outcome, size }),
 

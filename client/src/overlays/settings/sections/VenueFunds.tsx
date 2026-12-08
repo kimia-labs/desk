@@ -4,7 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { NumericInput } from "@/components/ui/numeric-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { fundsError } from "@/lib/trading";
-import { PHOENIX_FUNDS_NOTE, movePhoenixFunds, withdrawPacifica, type FundsAsset } from "@/lib/venueSetup";
+import { PACIFICA_MIN_DEPOSIT, PHOENIX_FUNDS_NOTE, depositPacifica, movePhoenixFunds, withdrawPacifica, type FundsAsset } from "@/lib/venueSetup";
 import type { Venue } from "@/model";
 import { useAccount } from "@/store/account";
 
@@ -67,13 +67,23 @@ export function PhoenixFundsDialog({ direction, onClose }: { direction: FundsDir
 
 /** Pacifica USDC withdraw to the main wallet ($1 fee, Touch ID or password every time). */
 export function PacificaWithdrawForm({ disabled }: { disabled: boolean }) {
+  const available = useAvailableUsd("pacifica");
+  return <PacificaFundsForm verb="Withdraw" min={PACIFICA_MIN_WITHDRAW} available={available} move={withdrawPacifica} disabled={disabled} />;
+}
+
+/** Pacifica USDC deposit from the main wallet (≥ 10 USDC, Touch ID or password every time). */
+export function PacificaDepositForm({ disabled }: { disabled: boolean }) {
+  return <PacificaFundsForm verb="Deposit" min={PACIFICA_MIN_DEPOSIT} move={depositPacifica} disabled={disabled} />;
+}
+
+function PacificaFundsForm(p: { verb: string; min: number; available?: number; move: (amount: string) => Promise<boolean>; disabled: boolean }) {
+  const { verb, disabled } = p;
   const [amount, setAmount] = useState("");
   const [isRunning, setRunning] = useState(false);
-  const available = useAvailableUsd("pacifica");
-  const reason = fundsError(amount, { asset: "USDC", decimals: ASSET_DECIMALS.USDC, min: PACIFICA_MIN_WITHDRAW, available });
+  const reason = fundsError(amount, { asset: "USDC", decimals: ASSET_DECIMALS.USDC, min: p.min, available: p.available });
   const submit = async () => {
     setRunning(true);
-    if (await withdrawPacifica(amount)) setAmount("");
+    if (await p.move(amount)) setAmount("");
     setRunning(false);
   };
   return (
@@ -89,12 +99,12 @@ export function PacificaWithdrawForm({ disabled }: { disabled: boolean }) {
         value={amount}
         onChange={setAmount}
         placeholder="USDC"
-        aria-label="Withdraw amount (USDC)"
+        aria-label={`${verb} amount (USDC)`}
         className="w-24"
         disabled={disabled || isRunning}
       />
       <Button type="submit" variant="secondary" size="sm" disabled={disabled || isRunning || reason !== null}>
-        {buttonLabel(amount, reason, "Withdraw")}
+        {isRunning ? "Signing…" : buttonLabel(amount, reason, verb)}
       </Button>
     </form>
   );

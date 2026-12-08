@@ -2,6 +2,7 @@
 //! plus the algo order runner (`algo`) and the venue stream supervisor (`run_venue`).
 
 pub mod algo;
+pub mod pair;
 mod supervise;
 
 pub use supervise::run_venue;

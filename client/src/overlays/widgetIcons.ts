@@ -1,5 +1,6 @@
 import {
   IconActivity,
+  IconArrowsDiff,
   IconArrowsExchange,
   IconBriefcase,
   IconCalendarEvent,
@@ -44,6 +45,7 @@ export const WIDGET_ICON: Record<WidgetType, Icon> = {
   aggr: IconChartBar,
   tickers: IconMarquee2,
   funding: IconPercentage,
+  "funding-arb": IconArrowsDiff,
   oi: IconScale,
   liquidations: IconFlame,
   watchlist: IconStar,

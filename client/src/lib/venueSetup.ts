@@ -47,8 +47,15 @@ export async function withdrawPacifica(amount: string): Promise<boolean> {
   return true;
 }
 
-/** Deposit stays off until Pacifica confirms the deposit program id. */
-export const PACIFICA_DEPOSIT_BLOCKED = "Coming soon: waiting on Pacifica to confirm the deposit program";
+export const PACIFICA_MIN_DEPOSIT = 10;
+
+export async function depositPacifica(amount: string): Promise<boolean> {
+  const what = `Deposit ${amount} USDC to Pacifica`;
+  let sig = "";
+  if (!(await run(what, async () => void (sig = await source.pacificaDeposit(amount))))) return false;
+  toast.success(`${what}: confirmed`, { action: { label: "View tx", onClick: () => void openExternal(`https://solscan.io/tx/${sig}`) } });
+  return true;
+}
 
 export async function activatePhoenix() {
   if (!(await run("Activate Phoenix", () => source.phoenixRegister()))) return;

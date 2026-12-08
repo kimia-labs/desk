@@ -193,6 +193,21 @@ pub struct ApiMarket {
     /// Needed by conditional (TP/SL) orders; None only if the API stops sending it.
     #[serde(default)]
     pub asset_id: Option<u32>,
+    #[serde(default)]
+    pub taker_fee: Option<f64>,
+    /// 3600 live.
+    #[serde(default)]
+    pub funding_interval_seconds: Option<i64>,
+    #[serde(default)]
+    pub stats_snapshot: Option<StatsSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsSnapshot {
+    /// Unix seconds, as a string ("1796734800"), on the hour.
+    #[serde(default)]
+    pub funding_start_interval_timestamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -207,6 +222,21 @@ impl ApiMarket {
             tick_size: self.tick_size,
             base_lots_decimals: self.base_lots_decimals,
         }
+    }
+
+    /// Unix ms of the first settlement after `now_ms`: interval start + k × interval
+    /// (k ≥ 1, so a stale cached start still lands on the next boundary).
+    pub fn next_funding_at(&self, now_ms: i64) -> Option<i64> {
+        let start = self
+            .stats_snapshot
+            .as_ref()?
+            .funding_start_interval_timestamp
+            .as_deref()?
+            .parse::<i64>()
+            .ok()?
+            * 1000;
+        let step = self.funding_interval_seconds.filter(|s| *s > 0)? * 1000;
+        Some(start + ((now_ms - start).max(0) / step + 1) * step)
     }
 
     pub fn to_model(&self) -> Market {
@@ -224,6 +254,8 @@ impl ApiMarket {
             max_leverage: self.leverage_tiers.first().map(|t| t.max_leverage as u32),
             event_id: None,
             isolated_only: self.isolated_only,
+            min_notional_usd: None,
+            taker_fee: self.taker_fee,
         }
     }
 }
@@ -832,6 +864,23 @@ mod tests {
         let t1 = Instant::now();
         h.throttle().await;
         assert!(t1.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn next_funding_is_start_plus_interval_stepped_past_now() {
+        // Live BTC row (2026-12-08), trimmed.
+        let j = r#"{"symbol":"BTC","assetId":1,"marketStatus":"active","marketPubkey":"AXFz1MuzMUBHi5UKJuK3FDCQ73o3rSzubGU2mPr4LLU7","splinePubkey":"Dh9NrYjzzdvcYgFSbrkATQ1rPkPjDovXWnFVhfWmD2ZF","tickSize":100,"baseLotsDecimals":4,"takerFee":0.00035,"fundingIntervalSeconds":3600,"fundingPeriodSeconds":28800,"isolatedOnly":false,"statsSnapshot":{"slot":479012344,"slotIndex":244,"openInterestBaseLots":"1841603","fundingStartIntervalTimestamp":"1796734800","cumulativeFundingRate":"81153"}}"#;
+        let mut m: ApiMarket = serde_json::from_str(j).unwrap();
+        let start = 1_796_734_800_000;
+        assert_eq!(m.next_funding_at(start + 1), Some(start + 3_600_000));
+        // Stale cached meta: still the next boundary after now.
+        assert_eq!(
+            m.next_funding_at(start + 3 * 3_600_000 + 5),
+            Some(start + 4 * 3_600_000)
+        );
+        assert_eq!(m.to_model().taker_fee, Some(0.00035));
+        m.stats_snapshot = None;
+        assert_eq!(m.next_funding_at(start), None);
     }
 
     #[test]

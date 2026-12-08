@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use desk_engine::algo::{AlgoSpec, AlgoState};
+use desk_engine::pair::{PairSpec, PairState};
 use desk_model::{
     Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, Market, NewsItem, OrderRequest,
     OrderResult, OrderSide, PredictionEvent, PredictionQuote, Side, Size, Ticker, TpSl,
@@ -171,6 +172,24 @@ pub fn algo_cancel(app: S<'_>, id: String) -> R<()> {
 #[tauri::command]
 pub fn algo_list(app: S<'_>) -> Vec<AlgoState> {
     app.algo_list()
+}
+
+/// Funding-arb pair: checks both venues, sends both legs at once. Progress streams as `pair`.
+#[tauri::command]
+pub async fn pair_open(app: S<'_>, spec: PairSpec) -> R<PairState> {
+    Ok(app.pair_open(spec).await?)
+}
+
+/// Both legs reduce-only; Open or Unhedged pairs.
+#[tauri::command]
+pub async fn pair_close(app: S<'_>, id: String) -> R<PairState> {
+    Ok(app.pair_close(&id).await?)
+}
+
+/// Every pair, newest first (closed and failed ones too).
+#[tauri::command]
+pub fn pairs(app: S<'_>) -> Vec<PairState> {
+    app.pairs()
 }
 
 #[tauri::command]
@@ -357,6 +376,12 @@ pub async fn pacifica_claim_access(app: S<'_>, code: String) -> R<()> {
 #[tauri::command]
 pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
     Ok(app.pacifica_withdraw(amount).await?)
+}
+
+/// `amount`: USDC decimal string, ≥ 10. Returns the tx signature.
+#[tauri::command]
+pub async fn pacifica_deposit(app: S<'_>, amount: Decimal) -> R<String> {
+    Ok(app.pacifica_deposit(amount).await?)
 }
 
 #[tauri::command]

@@ -5,12 +5,12 @@ import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { shortKey } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { PACIFICA_DEPOSIT_BLOCKED, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
 import { VENUE_LABEL, type Venue, type VenueAccount } from "@/model";
 import { useAccount, useDesk } from "@/store/account";
 import { useUi } from "@/store/ui";
 import { SettingRow } from "@/overlays/settings/SettingRow";
-import { PacificaWithdrawForm, PhoenixFundsDialog, type FundsDirection } from "@/overlays/settings/sections/VenueFunds";
+import { PacificaDepositForm, PacificaWithdrawForm, PhoenixFundsDialog, type FundsDirection } from "@/overlays/settings/sections/VenueFunds";
 
 const GEO_HINT: Record<Venue, string> = {
   phoenix: "Restricted in your region",
@@ -56,8 +56,8 @@ export function VenuesSection() {
       >
         <PacificaBetaCode disabled={!canSign} />
       </SettingRow>
-      <SettingRow icon={IconCash} title="Pacifica deposit" description={PACIFICA_DEPOSIT_BLOCKED}>
-        <Button variant="secondary" size="sm" disabled title={PACIFICA_DEPOSIT_BLOCKED}>Deposit</Button>
+      <SettingRow icon={IconCash} title="Pacifica deposit" description="USDC from your main wallet, at least 10. Touch ID or password every time.">
+        <PacificaDepositForm disabled={!canSign} />
       </SettingRow>
       <SettingRow icon={IconCash} title="Pacifica withdraw" description="USDC to your main wallet. $1 fee, Touch ID or password every time.">
         <PacificaWithdrawForm disabled={!canSign} />

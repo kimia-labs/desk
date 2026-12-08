@@ -15,7 +15,8 @@ import { isTyping } from "@/lib/hotkeys";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { BETA_CODE, PACIFICA_DEPOSIT_BLOCKED, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { PacificaDepositForm } from "@/overlays/settings/sections/VenueFunds";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
@@ -902,10 +903,8 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
   if (venue === "pacifica") {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled title={PACIFICA_DEPOSIT_BLOCKED}>
-          Deposit to Pacifica
-        </Button>
-        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first. {PACIFICA_DEPOSIT_BLOCKED}.</p>
+        <PacificaDepositForm disabled={false} />
+        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first, at least 10 USDC.</p>
       </div>
     );
   }

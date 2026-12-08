@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use desk_engine::algo::{
     AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
 };
+use desk_engine::pair::{PairLeg, PairLegSpec, PairSpec, PairState, PairStatus};
 use desk_model::*;
 use desk_wire::{CandleUpdate, ErrorKind, Merged, StatusUpdate, TradesUpdate};
 use ts_rs::{Config, TS};
@@ -72,6 +73,12 @@ fn generate() -> String {
         AlgoStatus,
         Resting,
         AlgoState,
+        // desk-engine pairs
+        PairLegSpec,
+        PairSpec,
+        PairStatus,
+        PairLeg,
+        PairState,
         // app
         OrderOutcome,
         ErrorKind,

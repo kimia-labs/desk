@@ -13,6 +13,7 @@ export type WidgetType =
   | "trades"
   | "market-header"
   | "funding"
+  | "funding-arb"
   | "oi"
   | "liquidations"
   | "watchlist"

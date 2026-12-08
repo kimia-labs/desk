@@ -1,7 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { formatSignedUsd, formatUsd } from "@/lib/format";
-import { PACIFICA_DEPOSIT_BLOCKED } from "@/lib/venueSetup";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type Venue, type VenueAccount, type VenueStatus } from "@/model";
 import { useAccount, canTrade } from "@/store/account";
@@ -22,12 +21,10 @@ const GATE_LABEL: Record<VenueGate, string> = {
   beta_required: "Beta code needed",
 };
 
-type FundsAction = { label: string; blockedReason?: string };
-
 /** Funds moves each venue supports; the forms live in Settings → Venues. */
-const FUNDS_ACTIONS: Record<Venue, FundsAction[]> = {
-  pacifica: [{ label: "Deposit", blockedReason: PACIFICA_DEPOSIT_BLOCKED }, { label: "Withdraw" }],
-  phoenix: [{ label: "Deposit" }, { label: "Withdraw" }],
+const FUNDS_ACTIONS: Record<Venue, string[]> = {
+  pacifica: ["Deposit", "Withdraw"],
+  phoenix: ["Deposit", "Withdraw"],
   jupiter_predict: [],
 };
 
@@ -98,14 +95,14 @@ function FundsButtons({ venue }: { venue: Venue }) {
   if (actions.length === 0) return null;
   return (
     <div className="mt-auto flex gap-2">
-      {actions.map(({ label, blockedReason }) => (
+      {actions.map((label) => (
         <Button
           key={label}
           size="sm"
           variant="secondary"
           className="flex-1"
-          disabled={!canSign || blockedReason !== undefined}
-          title={blockedReason ?? (canSign ? `${label} in Settings → Venues` : "Connect a wallet that can sign")}
+          disabled={!canSign}
+          title={canSign ? `${label} in Settings → Venues` : "Connect a wallet that can sign"}
           onClick={openVenueSettings}
         >
           {label}

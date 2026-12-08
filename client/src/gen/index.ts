@@ -97,7 +97,15 @@ lot?: number, minSize?: number, maxLeverage?: number, eventId?: string,
 /**
  * Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
  */
-isolatedOnly: boolean, };
+isolatedOnly: boolean, 
+/**
+ * Smallest opening order in USD notional, where the venue has one (Pacifica).
+ */
+minNotionalUsd?: number, 
+/**
+ * Taker fee as a fraction (0.00035 = 0.035%), base tier. None when unknown.
+ */
+takerFee?: number, };
 
 export type Ticker = { marketId: string, 
 /**
@@ -379,6 +387,57 @@ anchor?: string | null, message?: string | null,
  */
 startedAt: number, updatedAt: number, };
 
+export type PairLegSpec = { venue: VenueId, 
+/**
+ * The venue's own symbol ("XAU" on Pacifica, "GOLD" on Phoenix).
+ */
+symbol: string, };
+
+export type PairSpec = { long: PairLegSpec, short: PairLegSpec, 
+/**
+ * Base units per leg. Rounded down to the coarser lot of the two venues.
+ */
+size: string, 
+/**
+ * Capped at each venue's max. Phoenix margins cross-account, so there it only sizes the
+ * free-margin check.
+ */
+leverage: number, maxSlippageBps: number, };
+
+export type PairStatus = "opening" | "open" | "closing" | "closed" | "failed" | "unhedged";
+
+export type PairLeg = { venue: VenueId, symbol: string, 
+/**
+ * What this pair holds on the venue now, base units.
+ */
+size: string, 
+/**
+ * Average entry of what is held.
+ */
+entry?: number | null, 
+/**
+ * USD, positive = received.
+ */
+fundingUsd: number, 
+/**
+ * True when `funding_usd` is the hourly estimate, not the venue's own payments.
+ */
+fundingEstimated: boolean, };
+
+export type PairState = { id: string, long: PairLeg, short: PairLeg, leverage: number, maxSlippageBps: number, status: PairStatus, message?: string | null, 
+/**
+ * Orders sent so far; also the next client-id sequence number.
+ */
+orders: number, 
+/**
+ * Unix ms.
+ */
+openedAt: number, updatedAt: number, 
+/**
+ * Last hour boundary (unix ms) funding was accrued for.
+ */
+fundingHour: number, };
+
 export type OrderOutcome = { result?: OrderResult, error?: ErrorDto, };
 
 export type ErrorKind = "network" | "timeout" | "http" | "rate_limited" | "rejected" | "geo_blocked" | "not_onboarded" | "auth" | "signer" | "decode" | "unknown" | "other";
@@ -442,7 +501,7 @@ export type BookVenue = VenueId | Merged;
 
 export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, } | { "type": "trades", venue: VenueId, symbol: string, };
 
-export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk } | { "type": "algo", "data": AlgoState };
+export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk } | { "type": "algo", "data": AlgoState } | { "type": "pair", "data": PairState };
 
 export type BookUpdate = { marketId: string, book: Book, };
 

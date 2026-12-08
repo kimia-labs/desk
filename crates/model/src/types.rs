@@ -196,6 +196,12 @@ pub struct Market {
     /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
     #[serde(default)]
     pub isolated_only: bool,
+    /// Smallest opening order in USD notional, where the venue has one (Pacifica).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_notional_usd: Option<f64>,
+    /// Taker fee as a fraction (0.00035 = 0.035%), base tier. None when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taker_fee: Option<f64>,
 }
 
 impl Market {
@@ -296,6 +302,18 @@ pub struct FundingRate {
     pub time: i64,
     /// Hourly, as a fraction. Positive = longs pay shorts.
     pub rate: f64,
+}
+
+/// One funding settlement on an own position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FundingPayment {
+    pub symbol: String,
+    /// USD; positive = received.
+    pub payout_usd: f64,
+    /// Position size it was paid on, base units (unsigned).
+    pub position_size: f64,
+    /// Unix ms.
+    pub at: i64,
 }
 
 /// One public print (tape row).

@@ -125,24 +125,41 @@ impl Venue for FakeVenue {
             tick: 0.01,
             lot: Some(0.01),
             min_size: Some(0.01),
-            max_leverage: None,
+            max_leverage: Some(10),
             event_id: None,
             isolated_only: false,
+            min_notional_usd: None,
+            taker_fee: None,
         }])
     }
     async fn tickers(&self) -> Result<Vec<Ticker>> {
         Ok(vec![])
     }
     async fn book(&self, _: &str) -> Result<Book> {
-        Err(Error::RateLimited {
-            retry_after_ms: 1500,
+        if self.id == VenueId::JupiterPredict {
+            return Err(Error::RateLimited {
+                retry_after_ms: 1500,
+            });
+        }
+        let l = |price| Level {
+            price,
+            size: 50.0,
+            venue: self.id,
+        };
+        Ok(Book {
+            bids: vec![l(99.0)],
+            asks: vec![l(101.0)],
+            updated_at: 1,
         })
     }
     async fn candles(&self, _: &str, _: &str, _: i64, _: i64) -> Result<Vec<Candle>> {
         Ok(vec![])
     }
     async fn account(&self, _: &Pubkey) -> Result<VenueAccount> {
-        Ok(acct(self.id, 10.0))
+        Ok(VenueAccount {
+            available_usd: Some(500.0),
+            ..acct(self.id, 10.0)
+        })
     }
     async fn run(
         &self,
@@ -252,6 +269,14 @@ impl Setup for Arc<FakeSetup> {
         main.sign(b"withdraw", SignPurpose::Withdraw).await?;
         self.withdraws.lock().unwrap().push((main.pubkey(), amount));
         Ok(())
+    }
+    async fn pacifica_deposit(&self, main: &dyn Signer, amount: Decimal) -> Result<String> {
+        main.sign(b"deposit", SignPurpose::Deposit).await?;
+        self.withdraws
+            .lock()
+            .unwrap()
+            .push((main.pubkey(), -amount));
+        Ok("sig".into())
     }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         *self.main.lock().unwrap() = main;
@@ -744,7 +769,12 @@ async fn trading_needs_a_signing_wallet() {
             .all(|v| v.signed_by.lock().unwrap().is_empty())
     );
     assert!(matches!(
-        ErrorDto::from(r.app.book(VenueId::Phoenix, "SOL").await.unwrap_err()),
+        ErrorDto::from(
+            r.app
+                .book(VenueId::JupiterPredict, "SOL")
+                .await
+                .unwrap_err()
+        ),
         ErrorDto {
             kind: ErrorKind::RateLimited,
             retry_after_ms: Some(1500),
@@ -783,9 +813,11 @@ async fn orders_sign_with_main_or_pacifica_agent() {
     assert_eq!(*r.setup.main.lock().unwrap(), Some(main));
     // Withdraw signs with the main key even with an agent bound.
     r.app.pacifica_withdraw(Decimal::TEN).await.unwrap();
+    // Deposit too: the agent key can't move funds (logged as a negative withdraw).
+    r.app.pacifica_deposit(Decimal::TEN).await.unwrap();
     assert_eq!(
         *r.setup.withdraws.lock().unwrap(),
-        vec![(main, Decimal::TEN)]
+        vec![(main, Decimal::TEN), (main, -Decimal::TEN)]
     );
 
     r.app.place_order(VenueId::Pacifica, &req()).await.unwrap();
@@ -1273,4 +1305,110 @@ async fn algo_streams_follows_its_book_persists_and_restores_paused() {
     let saved: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(r.dir.join("algos.json")).unwrap()).unwrap();
     assert!(saved.is_empty(), "finished algos are not persisted");
+}
+
+fn pair_spec() -> desk_engine::pair::PairSpec {
+    use desk_engine::pair::{PairLegSpec, PairSpec};
+    let leg = |venue| PairLegSpec {
+        venue,
+        symbol: "SOL".into(),
+    };
+    PairSpec {
+        long: leg(VenueId::Phoenix),
+        short: leg(VenueId::Pacifica),
+        size: Decimal::ONE,
+        leverage: 3,
+        max_slippage_bps: 50,
+    }
+}
+
+#[tokio::test]
+async fn pair_opens_streams_persists_closes_and_restores() {
+    use desk_engine::pair::PairStatus;
+    let dir = temp_dir();
+    let r = rig_with(0, keys(), dir.clone());
+    let e = r.app.pair_open(pair_spec()).await.unwrap_err();
+    assert!(e.to_string().contains("no wallet"), "{e}");
+    r.create().await;
+
+    let p = r.app.pair_open(pair_spec()).await.unwrap();
+    assert_eq!(p.status, PairStatus::Open);
+    assert_eq!((p.long.size, p.short.size), (Decimal::ONE, Decimal::ONE));
+    let streamed: Vec<PairStatus> = r
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Pair(p) => Some(p.status),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, [PairStatus::Opening, PairStatus::Open]);
+    let v = serde_json::to_value(StreamEvent::Pair(p.clone())).unwrap();
+    assert_eq!(
+        (v["type"].as_str(), v["data"]["status"].as_str()),
+        (Some("pair"), Some("open"))
+    );
+
+    // Survives a restart as is.
+    let again = rig_with(0, keys(), dir.clone());
+    assert_eq!(again.app.pairs(), vec![p.clone()]);
+
+    let closed = r.app.pair_close(&p.id).await.unwrap();
+    assert_eq!(closed.status, PairStatus::Closed);
+    let e = r.app.pair_close(&p.id).await.unwrap_err();
+    assert!(e.to_string().contains("nothing to close"), "{e}");
+
+    // A pair caught mid-open by a crash comes back Unhedged.
+    let mut mid = p.clone();
+    mid.status = PairStatus::Opening;
+    std::fs::write(dir.join("pairs.json"), serde_json::to_vec(&[mid]).unwrap()).unwrap();
+    let again = rig_with(0, keys(), dir);
+    let restored = again.app.pairs();
+    assert_eq!(restored[0].status, PairStatus::Unhedged);
+    assert!(
+        restored[0]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("check both")
+    );
+}
+
+#[tokio::test]
+async fn pair_open_refused_before_sending_when_checks_fail() {
+    let r = rig();
+    r.create().await;
+    let mut spec = pair_spec();
+    spec.leverage = 11; // fake markets allow 10x
+    let e = r.app.pair_open(spec).await.unwrap_err();
+    assert!(e.to_string().contains("allows 1–10x"), "{e}");
+    let mut spec = pair_spec();
+    spec.size = Decimal::from(20); // 2020 notional / 3x = 673 > 500 free
+    let e = r.app.pair_open(spec).await.unwrap_err();
+    assert!(e.to_string().contains("free margin"), "{e}");
+    assert!(
+        r.venues
+            .iter()
+            .all(|v| v.signed_by.lock().unwrap().is_empty())
+    );
+    assert!(r.app.pairs().is_empty());
+}
+
+/// Read-only: the Pacifica deposit tx as `pacifica_deposit` would send it, simulated unsigned
+/// (sigVerify off) for a real USDC holder. `DEPOSITOR` = any wallet with ≥ 10 USDC and some SOL.
+#[tokio::test]
+#[ignore = "live mainnet RPC"]
+async fn live_pacifica_deposit_simulates() {
+    let rpc = std::env::var("RPC_URL").unwrap_or("https://api.mainnet-beta.solana.com".into());
+    let who = Pubkey::from_base58(&std::env::var("DEPOSITOR").unwrap()).unwrap();
+    let pacifica = desk_pacifica::Pacifica::new(desk_pacifica::Config::default());
+    let phoenix = desk_phoenix::Phoenix::new(desk_phoenix::Config {
+        rpc_url: rpc,
+        ..Default::default()
+    });
+    let ix = crate::solana_ix(&pacifica.deposit_instruction(&who, Decimal::TEN).unwrap());
+    let (units, _) = phoenix.simulate(&[ix], &who).await.unwrap();
+    println!("deposit simulated ok: {units} CU");
 }

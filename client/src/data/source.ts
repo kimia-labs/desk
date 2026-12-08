@@ -25,7 +25,7 @@ import type {
   WalletCreated,
   WalletStatus,
 } from "@/model";
-import type { AlgoSpec, AlgoState, EquityPoint, FundingRate, OrderOutcome, SessionStatus } from "@/gen";
+import type { AlgoSpec, AlgoState, EquityPoint, FundingRate, OrderOutcome, PairSpec, PairState, SessionStatus } from "@/gen";
 
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
@@ -90,6 +90,13 @@ export interface DataSource {
   algoResume(id: string): Promise<AlgoState>;
   algoCancel(id: string): Promise<void>;
   algoList(): Promise<AlgoState[]>;
+  // funding-arb pairs (run in Rust; progress streams as `pair` events)
+  /** Checks both venues first (nothing sent on a failed check), then both legs at once. */
+  pairOpen(spec: PairSpec): Promise<PairState>;
+  /** Both legs reduce-only; open or unhedged pairs. */
+  pairClose(id: string): Promise<PairState>;
+  /** Every pair, newest first (closed and failed too). */
+  pairs(): Promise<PairState[]>;
   // wallet
   walletStatus(): Promise<WalletStatus>;
   /**
@@ -144,6 +151,8 @@ export interface DataSource {
   pacificaClaimAccess(code: string): Promise<void>;
   /** USDC decimal string; main key, always prompts. Never auto-retry on unknown. */
   pacificaWithdraw(amount: string): Promise<void>;
+  /** On-chain USDC deposit (≥ 10, decimal string) from the main wallet; resolves to the tx signature. Never auto-retry on unknown. */
+  pacificaDeposit(amount: string): Promise<string>;
   jupiterClaim(positionPubkey: string): Promise<void>;
   /**
    * Jupiter Predict order preview from the live Polymarket book: contracts, avg price, Jupiter fee

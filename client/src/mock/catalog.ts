@@ -86,6 +86,9 @@ export const MARKETS: Market[] = [
         tick: p.tick,
         maxLeverage: p.maxLeverage,
         isolatedOnly: false,
+        // live base-tier taker fees; Pacifica's $10 minimum order
+        takerFee: venue === "phoenix" ? 0.00035 : 0.0004,
+        minNotionalUsd: venue === "pacifica" ? 10 : undefined,
       }),
     ),
   ),

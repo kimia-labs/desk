@@ -80,7 +80,8 @@ impl Topic {
             StreamEvent::Status(_)
             | StreamEvent::Account(_)
             | StreamEvent::Desk(_)
-            | StreamEvent::Algo(_) => None,
+            | StreamEvent::Algo(_)
+            | StreamEvent::Pair(_) => None,
         }
     }
 

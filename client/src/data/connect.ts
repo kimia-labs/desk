@@ -3,6 +3,7 @@ import type { Candle, Desk, Market, StreamEvent, Sub, Venue, VenueAccount } from
 import { initSource, source, type DataSourceKind } from "@/data/source";
 import { setWallet, useAccount } from "@/store/account";
 import { STALE_AFTER_MS, TRADES_KEPT, VENUES, useMarket, type Feed } from "@/store/market";
+import { putPair } from "@/store/pairs";
 
 // Starts the active DataSource and pipes its stream into the stores.
 
@@ -86,6 +87,7 @@ let heldDesk: Desk | null = null;
 function enqueue(e: StreamEvent) {
   // candles go straight to the chart; they never touch the store
   if (e.type === "candle") return emitCandle(e.data.marketId, e.data.interval, e.data.candle);
+  if (e.type === "pair") return putPair(e.data);
   queue.push(e);
   flushTimer ??= setTimeout(flush, FLUSH_MS);
 }

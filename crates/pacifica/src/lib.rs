@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_model::candles::{fill_gaps, interval_secs};
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Fill, FundingRate, Market, OrderKind, OrderRequest,
-    OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker,
-    TpSl, Venue, VenueAccount, VenueId,
+    Book, Candle, Decimal, Error, Event, Fill, FundingPayment, FundingRate, Market, OrderKind,
+    OrderRequest, OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer,
+    Subscription, Ticker, TpSl, Venue, VenueAccount, VenueId,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -51,8 +51,7 @@ pub struct Config {
     pub api_key: Option<String>,
     /// Put into every order's signed data once the user approved it.
     pub builder_code: Option<String>,
-    /// USDC deposit program accounts. None until the program id is confirmed with Pacifica:
-    /// `bridge/info` says `pCfAcx…`, live deposits go through `PCFA5…`. See `DepositConfig`.
+    /// USDC deposit program accounts (default: the live `PCFA5…` program). None disables deposit.
     pub deposit: Option<DepositConfig>,
     /// Solana RPC (Helius) for on-chain checks. Never hardcode; comes from app config.
     pub rpc_url: Option<String>,
@@ -68,7 +67,7 @@ impl Default for Config {
             ws_url: MAINNET_WS.into(),
             api_key: None,
             builder_code: None,
-            deposit: None,
+            deposit: Some(DepositConfig::live()),
             rpc_url: None,
             state_dir: None,
         }
@@ -635,6 +634,19 @@ impl Venue for Pacifica {
         parse::funding_history(&self.rest.get("/funding_rate/history", &q).await?, from, to)
     }
 
+    // ponytail: first page only (newest FUNDING_PAGE rows across all symbols); page by
+    // `next_cursor` if pairs held for weeks across many coins come up short.
+    async fn funding_payments(&self, owner: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
+        let q = [
+            ("account", owner.to_string()),
+            ("limit", FUNDING_PAGE.to_string()),
+        ];
+        match self.rest.get("/funding/history", &q).await {
+            Err(Error::NotOnboarded) => Ok(vec![]),
+            r => parse::funding_payments(&r?, since),
+        }
+    }
+
     async fn run(
         &self,
         subs: watch::Receiver<Vec<Subscription>>,
@@ -803,6 +815,7 @@ mod tests {
             max_leverage: 20,
             min_order_usd: d("10"),
             max_order_usd: d("1000000"),
+            isolated_only: false,
         }
     }
 

@@ -13,6 +13,7 @@ import openOrders from "@/widgets/open-orders";
 import eventExplorer from "@/widgets/event-explorer";
 import calendar from "@/widgets/calendar";
 import funding from "@/widgets/funding";
+import fundingArb from "@/widgets/funding-arb";
 import oi from "@/widgets/oi";
 import screener from "@/widgets/screener";
 import fills from "@/widgets/fills";
@@ -30,7 +31,7 @@ import cli from "@/widgets/cli";
 
 const MODULES: AnyWidgetModule[] = [
   ...[marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, algos, news, eventCard, openOrders, eventExplorer, calendar],
-  ...[funding, oi, screener, fills, trades, liquidations, dom, market, aggr, tickers, margin, activity, complexOrders, cli],
+  ...[funding, fundingArb, oi, screener, fills, trades, liquidations, dom, market, aggr, tickers, margin, activity, complexOrders, cli],
 ];
 
 /** type → module. Types without one show "Coming soon" in the palette. */
@@ -50,6 +51,7 @@ export const CATALOG: { type: WidgetType; title: string; group: WidgetGroup; blu
   { type: "aggr", title: "Aggr", group: "Market data", blurb: "Buy vs sell volume over time" },
   { type: "tickers", title: "Tickers", group: "Market data", blurb: "Scrolling price bar" },
   { type: "funding", title: "Funding compare", group: "Market data", blurb: "Funding APR across venues" },
+  { type: "funding-arb", title: "Funding arb", group: "Market data", blurb: "Pacifica vs Phoenix funding spread, open hedged pairs" },
   { type: "oi", title: "OI / Long-short", group: "Market data", blurb: "Open interest and skew" },
   { type: "liquidations", title: "Liquidations feed", group: "Market data", blurb: "Live liquidations" },
   { type: "watchlist", title: "Watchlist", group: "Market data", blurb: "Click a row to drive a link group" },
