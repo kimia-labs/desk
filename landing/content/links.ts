@@ -6,10 +6,12 @@ export const SITE_URL = "https://desk.kimia.live";
 
 export const X_URL = "https://x.com/KimiaProtocol";
 
+export const SUPPORT_EMAIL = "kimia.support@gmail.com";
+
 export const NAV_LINKS: Link[] = [
-  { label: "Venues", href: "#venues" },
-  { label: "Security", href: "#security" },
-  { label: "Notes", href: "#notes" },
+  { label: "Venues", href: "/#venues" },
+  { label: "Security", href: "/#security" },
+  { label: "Notes", href: "/#notes" },
 ];
 
 export const FOOTER_COLUMNS: { title: string; links: Link[] }[] = [
@@ -31,9 +33,9 @@ export const FOOTER_COLUMNS: { title: string; links: Link[] }[] = [
   {
     title: "Legal",
     links: [
-      { label: "Terms of Use", href: "#" },
-      { label: "Privacy Policy", href: "#" },
-      { label: "Risk Disclosure", href: "#" },
+      { label: "Terms of Use", href: "/terms" },
+      { label: "Privacy Policy", href: "/privacy" },
+      { label: "Risk Disclosure", href: "/terms#risk" },
     ],
   },
 ];

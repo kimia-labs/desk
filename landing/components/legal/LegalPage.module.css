@@ -1,0 +1,91 @@
+.doc {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 72px 24px 96px;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: #cfcfcf;
+}
+.doc p {
+  margin: 0 0 10px;
+}
+.doc a {
+  color: #fff;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.head {
+  padding-bottom: 32px;
+  border-bottom: 1px solid var(--line);
+}
+.head h1 {
+  margin-bottom: 10px;
+}
+.lede {
+  color: var(--muted);
+}
+.meta {
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.sections {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.section {
+  padding: 28px 0 18px;
+  border-bottom: 1px solid var(--line);
+  /* clear the page top when reached by a #section link */
+  scroll-margin-top: 24px;
+}
+.number {
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+.title {
+  margin: 4px 0 10px;
+  font-size: 17px;
+  font-weight: 500;
+  color: #f2f2f2;
+}
+.subhead {
+  margin: 16px 0 6px;
+  font-size: 14.5px;
+  font-weight: 500;
+  color: #f2f2f2;
+}
+
+/* small tables as labelled rows: the first column is the row's heading */
+.rows {
+  margin: 4px 0 14px;
+}
+.row {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.row dt {
+  color: #f2f2f2;
+}
+.row dd {
+  margin: 2px 0 0;
+}
+.cellHead {
+  display: inline-block;
+  min-width: 120px;
+  font-family: var(--font-mono), monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+@media (max-width: 760px) {
+  .doc {
+    padding: 48px 20px 64px;
+  }
+}
