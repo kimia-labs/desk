@@ -28,9 +28,9 @@ export function Hero() {
         <div className={s.console}>
           <Image
             src="/desk-app.webp"
-            alt="Kimia Desk board: SOL-PERP market header, watchlist, chart, merged orderbook and order ticket"
-            width={2848}
-            height={1704}
+            alt="Kimia Desk board: SOL chart with orderbook, order ticket, news feed, prediction market event card and DOM ladder"
+            width={2576}
+            height={1619}
             sizes="(max-width: 1320px) 80vw, 1050px"
             loading="eager"
             className={s.consoleImg}
