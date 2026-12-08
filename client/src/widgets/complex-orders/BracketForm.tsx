@@ -4,17 +4,17 @@ import { IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { source, toErrorDto } from "@/data/source";
 import { tickerSub, useSubs } from "@/data/connect";
 import { formatNumber, formatUsd } from "@/lib/format";
 import { playFill } from "@/lib/sound";
 import { authorize } from "@/lib/touchId";
-import { LEVERAGES, needsReview, orderOutcome, stepDecimals } from "@/lib/trading";
+import { leverageError, needsReview, orderOutcome, stepDecimals } from "@/lib/trading";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type ErrorDto, type Market, type OrderResult } from "@/model";
 import { useAccount } from "@/store/account";
 import { useMarket } from "@/store/market";
+import { LeverageField } from "@/widgets/order-ticket/LeverageField";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { AmountField, NumberField, Segmented } from "@/widgets/order-ticket/fields";
@@ -59,7 +59,7 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
   const quote = bracketQuote(draft, ctx);
   const label = `Bracket ${isLong ? "Long" : "Short"}${quote.size > 0 ? ` ${formatNumber(quote.size, 4)}` : ""} ${market.symbol}`;
   const describe = `${label} ${market.name} on ${VENUE_LABEL[market.venue]}`;
-  const reason = accountBlock() ?? bracketError(draft, ctx);
+  const reason = accountBlock() ?? leverageError(draft.leverage, market.maxLeverage) ?? bracketError(draft, ctx);
   const rows: [string, string][] = [
     [draft.entryType === "limit" ? "Entry" : "Est. entry", quote.entry > 0 ? formatNumber(quote.entry, market.decimals) : "—"],
     ...tpslReviewRows(bracketLegs(draft), market.decimals),
@@ -185,18 +185,7 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
         <Label htmlFor={`${id}-lev`} className="text-[12px] font-normal text-muted-foreground">
           Leverage
         </Label>
-        <Select value={String(draft.leverage)} onValueChange={(v) => patch({ leverage: Number(v) })}>
-          <SelectTrigger id={`${id}-lev`} size="sm" className="font-mono">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {LEVERAGES.map((l) => (
-              <SelectItem key={l} value={String(l)} className="font-mono">
-                {l}x
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <LeverageField id={`${id}-lev`} value={draft.leverage} max={market.maxLeverage} symbol={market.symbol} onChange={(leverage) => patch({ leverage })} />
       </div>
       <div className="grid grid-cols-2 gap-2">
         <NumberField id={`${id}-tp`} label="Take profit" placeholder="Trigger price" decimals={priceDecimals} value={draft.takeProfit} onChange={(takeProfit) => patch({ takeProfit })} />

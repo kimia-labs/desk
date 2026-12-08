@@ -910,6 +910,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk-backtest"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "desk-model",
+ "desk-pacifica",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "ts-rs",
+]
+
+[[package]]
 name = "desk-engine"
 version = "0.1.0"
 dependencies = [
@@ -1046,6 +1061,7 @@ dependencies = [
  "desk-phoenix",
  "desk-wire",
  "futures-util",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

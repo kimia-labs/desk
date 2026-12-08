@@ -23,13 +23,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use desk_model::{
-    Book, Candle, Error, Event, Fill, Market, OrderKind, OrderRequest, OrderResult, OrderSide,
-    Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Venue, VenueAccount,
-    VenueId,
+    Book, Candle, Error, Event, Fill, FundingRate, Market, OrderKind, OrderRequest, OrderResult,
+    OrderSide, Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Venue,
+    VenueAccount, VenueId,
 };
 use phoenix_rise::ix::prelude::Direction;
 use serde_json::json;
-use solana_instruction::Instruction;
+pub use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey as SPubkey;
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -488,8 +488,7 @@ impl Phoenix {
         );
         let (err, units, logs) = self.rpc.simulate(&unsigned).await?;
         if let Some(err) = err {
-            tracing::info!(?logs, "phoenix simulation failed");
-            return Err(tx::map_tx_error(&err, &probe));
+            return Err(tx::map_sim_error(&err, &logs, &probe));
         }
         Ok((units.unwrap_or(tx::MAX_CU as u64), fee))
     }
@@ -652,12 +651,12 @@ impl Phoenix {
             &vec![[0u8; 64]; m.header.num_required_signatures as usize],
             &tx::message_bytes(m),
         );
-        let (err, after) = self
+        let (err, after, logs) = self
             .rpc
             .simulate_lamports_after(&unsigned, authority)
             .await?;
         if let Some(e) = err {
-            return Err(tx::map_tx_error(&e, &[]));
+            return Err(tx::map_sim_error(&e, &logs, &[]));
         }
         let spent = before.saturating_sub(after.unwrap_or(0));
         if spent > max_lamports {
@@ -690,7 +689,25 @@ impl Phoenix {
             .map(|(sig, _)| sig)
     }
 
-    /// STATE-CHANGING (user pays ~0.04 SOL rent): sign (Approve), hand to Phoenix which adds the
+    /// Read-only: the `move_funds` tx for `authority`, simulated unsigned. Returns CU used.
+    pub async fn simulate_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: desk_model::Decimal,
+        authority: &Pubkey,
+    ) -> Result<u64> {
+        let (ixs, _) = tx::funds_ixs(
+            &self.keys().await?,
+            tx::spk(authority),
+            deposit,
+            asset,
+            amount,
+        )?;
+        self.simulate(&ixs, authority).await.map(|(cu, _)| cu)
+    }
+
+    /// STATE-CHANGING (user pays ~0.028 SOL rent + fees, measured 2026-12-08): sign (Approve), hand to Phoenix which adds the
     /// onboarder signature and submits, then confirm. Returns the tx signature.
     pub async fn register(&self, signer: &dyn Signer) -> Result<String> {
         let pk = signer.pubkey();
@@ -814,16 +831,22 @@ impl Venue for Phoenix {
         to: i64,
     ) -> Result<Vec<Candle>> {
         rest::check_interval(interval)?;
-        let c: Vec<ApiCandle> = self
-            .http
-            .get(&format!(
-                "/v1/candles/{symbol}?timeframe={interval}&startTime={}&endTime={}&limit=2500",
-                from * 1000,
-                to * 1000
-            ))
-            .await?;
+        let step = desk_model::candles::interval_secs(interval).unwrap_or(60);
+        let mut c: Vec<ApiCandle> = vec![];
+        for (a, b) in desk_model::candles::windows(from, to, step, rest::CANDLES_MAX) {
+            let page: Vec<ApiCandle> = self
+                .http
+                .get(&format!(
+                    "/v1/candles/{symbol}?timeframe={interval}&startTime={}&endTime={}&limit={}",
+                    a * 1000,
+                    b * 1000,
+                    rest::CANDLES_MAX
+                ))
+                .await?;
+            c.extend(page);
+        }
         let units = self.cached_units(symbol);
-        let mut v: Vec<Candle> = c
+        let v: Vec<Candle> = c
             .iter()
             .map(|c| c.to_model(1000))
             .map(|c| match &units {
@@ -832,8 +855,38 @@ impl Venue for Phoenix {
             })
             .filter(|c| c.time >= from && c.time <= to)
             .collect();
-        v.sort_by_key(|c| c.time);
-        Ok(v)
+        Ok(desk_model::candles::dedup(v))
+    }
+
+    /// Hourly settled rates from `/v1/funding/{sym}/rates` (percent per hour), back to listing.
+    /// One request spans < 1 year and returns the newest `limit` points, so walk windows.
+    async fn funding_history(&self, symbol: &str, from: i64, to: i64) -> Result<Vec<FundingRate>> {
+        let mut out = vec![];
+        let mut end = to.min(ws::now_ms());
+        while end > from {
+            let start = (end - rest::FUNDING_WINDOW_MS).max(from);
+            let page: rest::FundingRates = self
+                .http
+                .get(&format!(
+                    "/v1/funding/{symbol}/rates?startTime={start}&endTime={end}&limit={}",
+                    rest::FUNDING_LIMIT
+                ))
+                .await?;
+            let rows = page.to_model();
+            let full = rows.len() >= rest::FUNDING_LIMIT;
+            let oldest = rows.first().map(|r| r.time);
+            out.extend(rows.into_iter().filter(|r| (from..=to).contains(&r.time)));
+            end = match (full, oldest) {
+                // capped: the newest `limit` came back; continue just before the oldest
+                (true, Some(t)) => t - 1,
+                (false, Some(_)) => start - 1,
+                // an empty window = before listing
+                (_, None) => break,
+            };
+        }
+        out.sort_by_key(|r| r.time);
+        out.dedup_by_key(|r| r.time);
+        Ok(out)
     }
 
     async fn account(&self, owner: &Pubkey) -> Result<VenueAccount> {
@@ -1135,6 +1188,21 @@ mod tests {
             code(p.move_funds(true, "USDC", Decimal::ZERO, &s).await),
             "bad_amount"
         );
+        assert_eq!(s.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Live 2026-12-08: deposit from a never-activated wallet fails as InvalidAccountData; the
+    /// log line is what says "activate first".
+    #[tokio::test]
+    async fn unactivated_wallet_deposit_is_not_onboarded() {
+        let s = CountingSigner(FakeSigner::new(), Default::default());
+        let p = funds_rig(json!({
+            "err": {"InstructionError": [4, "InvalidAccountData"]},
+            "logs": ["Program log: Phoenix Eternal: DepositFunds", "Program log: DynamicTrader header is too small"],
+        }))
+        .await;
+        let r = p.move_funds(true, "USDC", Decimal::ONE, &s).await;
+        assert!(matches!(r, Err(Error::NotOnboarded)), "{r:?}");
         assert_eq!(s.1.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

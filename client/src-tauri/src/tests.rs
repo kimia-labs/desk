@@ -128,6 +128,7 @@ impl Venue for FakeVenue {
             max_leverage: None,
             event_id: None,
             isolated_only: false,
+            costs: None,
         }])
     }
     async fn tickers(&self) -> Result<Vec<Ticker>> {
@@ -252,6 +253,14 @@ impl Setup for Arc<FakeSetup> {
         main.sign(b"withdraw", SignPurpose::Withdraw).await?;
         self.withdraws.lock().unwrap().push((main.pubkey(), amount));
         Ok(())
+    }
+    async fn pacifica_deposit(&self, main: &dyn Signer, amount: Decimal) -> Result<String> {
+        main.sign(b"deposit", SignPurpose::Deposit).await?;
+        self.withdraws
+            .lock()
+            .unwrap()
+            .push((main.pubkey(), -amount));
+        Ok("sig".into())
     }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         *self.main.lock().unwrap() = main;
@@ -408,7 +417,10 @@ fn error_dto_maps_every_variant() {
         (Error::Other("o".into()), "other"),
     ];
     for (e, kind) in cases {
-        let msg = e.to_string();
+        let msg = match &e {
+            Error::Rejected { message, .. } => message.clone(),
+            e => e.to_string(),
+        };
         let v = serde_json::to_value(ErrorDto::from(e)).unwrap();
         assert_eq!(v["kind"], kind);
         assert_eq!(v["message"], msg);
@@ -420,7 +432,7 @@ fn error_dto_maps_every_variant() {
     .unwrap();
     assert_eq!(
         v,
-        json!({"kind": "rejected", "message": "rejected (42): m", "code": "42"})
+        json!({"kind": "rejected", "message": "m", "code": "42"})
     );
     let v = serde_json::to_value(ErrorDto::from(Error::RateLimited {
         retry_after_ms: 1500,
@@ -783,9 +795,11 @@ async fn orders_sign_with_main_or_pacifica_agent() {
     assert_eq!(*r.setup.main.lock().unwrap(), Some(main));
     // Withdraw signs with the main key even with an agent bound.
     r.app.pacifica_withdraw(Decimal::TEN).await.unwrap();
+    // Deposit too: the agent key can't move funds (logged as a negative withdraw).
+    r.app.pacifica_deposit(Decimal::TEN).await.unwrap();
     assert_eq!(
         *r.setup.withdraws.lock().unwrap(),
-        vec![(main, Decimal::TEN)]
+        vec![(main, Decimal::TEN), (main, -Decimal::TEN)]
     );
 
     r.app.place_order(VenueId::Pacifica, &req()).await.unwrap();
@@ -1015,6 +1029,89 @@ async fn wallet_import_export_and_security_persist() {
     );
     let r3 = rig_with(0, ks, dir);
     assert_eq!(r3.app.wallet_status().kind, WalletKind::Key);
+}
+
+#[tokio::test]
+async fn backtest_checks_inputs_then_runs_in_background() {
+    use desk_backtest::{BacktestEvent, RunSpec, RunStatus};
+
+    let r = rig();
+    let spec = |market: &str| RunSpec {
+        strategy: "sma".into(),
+        markets: vec![market.into()],
+        interval: "1h".into(),
+        from: 1_700_000_000,
+        to: 1_700_036_000,
+        capital: 1000.0,
+        slippage_bps: 1.0,
+    };
+    let bts = crate::backtests::Backtests::new(&r.dir, "/usr/bin/true".into());
+    let e = bts.start(&r.app, spec("pacifica:SOL"), |_| {}).await;
+    assert!(
+        format!("{e:?}").contains("strategy sma"),
+        "no file yet: {e:?}"
+    );
+    bts.store().write_strategy("sma", "# ok").unwrap();
+
+    let missing = crate::backtests::Backtests::new(&r.dir, "/nonexistent/python3".into());
+    let e = missing.start(&r.app, spec("pacifica:SOL"), |_| {}).await;
+    assert!(format!("{e:?}").contains("DESK_PYTHON"), "{e:?}");
+    for bad in ["pacifica:NOPE", "kraken:SOL", "SOL"] {
+        assert!(bts.start(&r.app, spec(bad), |_| {}).await.is_err(), "{bad}");
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let id = bts
+        .start(&r.app, spec("pacifica:SOL"), move |e| {
+            let _ = tx.send(e);
+        })
+        .await
+        .unwrap();
+    let summary = loop {
+        if let Some(BacktestEvent::Done { summary }) = rx.recv().await {
+            break *summary;
+        }
+    };
+    assert_eq!(
+        (summary.id.as_str(), summary.status),
+        (id.as_str(), RunStatus::Failed)
+    );
+    assert_eq!(
+        summary.error.unwrap().message,
+        "pacifica:SOL: no candles in this range"
+    );
+    assert!(bts.cancel(&id).is_err(), "finished runs can't be cancelled");
+    assert_eq!(bts.store().runs().len(), 1);
+}
+
+#[tokio::test]
+async fn strategy_watch_reports_external_saves_until_unwatched() {
+    let r = rig();
+    let bts = crate::backtests::Backtests::new(&r.dir, "/usr/bin/true".into());
+    bts.store().write_strategy("w", "# v1").unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    bts.watch("w", move |ms| tx.send(ms).is_ok()).unwrap();
+    assert!(bts.watch("../etc", |_| true).is_err(), "names are checked");
+    let path = bts.store().strategy_path("w").unwrap();
+    async fn save_and_wait(
+        path: &std::path::Path,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<i64>,
+    ) -> Option<i64> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::write(path, "# edited in VS Code").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+    assert!(save_and_wait(&path, &mut rx).await.expect("save seen") > 0);
+    bts.unwatch();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        save_and_wait(&path, &mut rx).await,
+        None,
+        "no events after unwatch"
+    );
 }
 
 #[tokio::test]

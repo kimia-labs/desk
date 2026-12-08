@@ -18,6 +18,7 @@ import { TradingHotkeyConfirm } from "@/shell/tradingHotkeys";
 import { CommandPalette } from "@/overlays/CommandPalette";
 import { Onboarding } from "@/overlays/Onboarding";
 import { SettingsModal } from "@/overlays/settings/SettingsModal";
+import { FundsDialog } from "@/overlays/FundsDialog";
 import { SensitiveConfirmDialog } from "@/overlays/touchId/SensitiveConfirmDialog";
 import { MigrationBanner } from "@/shell/MigrationBanner";
 import { UnlockDialog } from "@/overlays/touchId/UnlockDialog";
@@ -114,6 +115,7 @@ export default function App() {
         <CommandPalette />
         <WidgetPalette />
         <SettingsModal />
+        <FundsDialog />
         <Onboarding />
         <SensitiveConfirmDialog />
         <UnlockDialog />

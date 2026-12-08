@@ -66,6 +66,8 @@ type UiStore = {
   settingsSection: SettingsSectionId;
   ticketIntent: TicketIntent | null;
   venueGates: Partial<Record<Venue, VenueGate>>;
+  /** Open deposit/withdraw dialog (one app-wide, mounted in App). */
+  funds: FundsRequest | null;
   set: (patch: Partial<Omit<UiStore, "set" | "sendTicketIntent" | "sendDesignerCommand" | "setVenueGate">>) => void;
   sendTicketIntent: (intent: Omit<TicketIntent, "nonce">) => void;
   sendDesignerCommand: (ticketId: string, request: DesignerRequest) => void;
@@ -83,6 +85,7 @@ export const useUi = create<UiStore>()((set) => ({
   settingsSection: "general",
   ticketIntent: null,
   venueGates: {},
+  funds: null,
   set: (patch) => set(patch),
   sendTicketIntent: (intent) => set({ ticketIntent: { ...intent, nonce: Date.now() } }),
   // counter, not Date.now(): two drags can land in the same millisecond
@@ -93,3 +96,10 @@ export const useUi = create<UiStore>()((set) => ({
 
 export const openSettings = (section: SettingsSectionId = "general") =>
   useUi.getState().set({ settingsOpen: true, settingsSection: section });
+
+export type FundsVenue = "phoenix" | "pacifica";
+export type FundsDirection = "deposit" | "withdraw";
+export type FundsRequest = { venue: FundsVenue; direction: FundsDirection };
+
+/** Opens the deposit/withdraw dialog from anywhere (ticket, portfolio, settings). */
+export const openFunds = (venue: FundsVenue, direction: FundsDirection) => useUi.getState().set({ funds: { venue, direction } });

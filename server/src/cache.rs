@@ -50,6 +50,23 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         *held = Some((Instant::now(), v.clone()));
         Ok(v)
     }
+
+    /// Drops expired entries (and failed ones), keeping those being fetched. Caches with many
+    /// keys (history blocks) call this periodically so memory stays bounded.
+    pub fn sweep(&self) {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, slot| match slot.try_lock() {
+                Ok(held) => held.as_ref().is_some_and(|(at, _)| at.elapsed() < self.ttl),
+                Err(_) => true,
+            });
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
 }
 
 #[cfg(test)]
@@ -103,5 +120,21 @@ mod tests {
             3,
             "expired"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sweep_drops_expired_and_failed_entries() {
+        let cache = TtlCache::new(Duration::from_secs(10));
+        cache.get_or_fetch(1, || async { Ok(1) }).await.unwrap();
+        let _ = cache
+            .get_or_fetch(2, || async { Err::<u32, _>(Error::Timeout) })
+            .await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        cache.get_or_fetch(3, || async { Ok(3) }).await.unwrap();
+        cache.sweep();
+        assert_eq!(cache.len(), 2, "failed entry gone, both values still fresh");
+        tokio::time::advance(Duration::from_secs(6)).await;
+        cache.sweep();
+        assert_eq!(cache.len(), 1, "1 expired, 3 still fresh");
     }
 }

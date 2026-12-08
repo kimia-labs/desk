@@ -196,6 +196,20 @@ pub struct Market {
     /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
     #[serde(default)]
     pub isolated_only: bool,
+    /// Venue fees and maintenance margin (perps), for backtests and estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub costs: Option<Costs>,
+}
+
+/// Fractions of notional: 0.0004 = 4 bps.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Costs {
+    pub taker_fee: f64,
+    pub maker_fee: f64,
+    /// Equity below `maint_margin × notional` gets liquidated.
+    pub maint_margin: f64,
 }
 
 impl Market {

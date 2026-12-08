@@ -25,6 +25,7 @@ import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SE
 import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
 import type { OrderKind, TpSl } from "@/model";
 import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome } from "@/gen";
+import { mockBacktests } from "./mockBacktest";
 import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
@@ -127,6 +128,8 @@ const books = new Map<string, Book>(MARKETS.map((m) => [m.id, buildBook(m, seedP
 let news: NewsItem[] = NEWS_SEED;
 let positions: OpenPosition[] = POSITION_SEEDS.map((p) => ({ ...p }));
 const collateral: Record<Venue, number> = { ...COLLATERAL };
+/** The wallet's own SOL/USDC; deposits and withdrawals move funds between it and `collateral`. */
+const walletFunds = { sol: 1.2345, usdc: 250.5 };
 const results = new Map<string, OrderResult>();
 let openOrders: OpenOrder[] = [];
 /** Dev: every order ends in this state until set back to "none". */
@@ -639,6 +642,7 @@ const live = async (venue: Venue) => {
 
 export const mockSource: DataSource = {
   kind: "mock",
+  ...mockBacktests,
 
   async markets(venue) {
     await live(venue);
@@ -897,7 +901,7 @@ export const mockSource: DataSource = {
   async walletBalances() {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
     await sleep(200);
-    return { sol: 1.2345, usdc: 250.5 };
+    return { ...walletFunds };
   },
   async walletChangePassword(oldPassword, newPassword) {
     checkAuth(oldPassword);
@@ -961,7 +965,10 @@ export const mockSource: DataSource = {
     // shortcut: mock values SOL at $1; only the balance moving matters here
     const delta = (direction === "deposit" ? 1 : -1) * Number(amount) - (asset === "USDC" && direction === "withdraw" ? 0.5 : 0);
     if (collateral.phoenix + delta < 0) fail("rejected", "Insufficient collateral");
+    const key = asset === "USDC" ? "usdc" : "sol";
+    if (walletFunds[key] - Number(amount) < 0 && direction === "deposit") fail("rejected", `Not enough ${asset} in the wallet`);
     collateral.phoenix += delta;
+    walletFunds[key] -= direction === "deposit" ? Number(amount) : -Number(amount);
     return randomBase58(88);
   },
   async pacificaBindAgent() {
@@ -983,6 +990,18 @@ export const mockSource: DataSource = {
     if (!(usd >= 1)) fail("rejected", "Minimum withdraw is 1 USDC");
     if (usd > collateral.pacifica) fail("rejected", "Not enough available");
     collateral.pacifica -= usd;
+    walletFunds.usdc += usd - 1;
+  },
+  async pacificaDeposit(amount) {
+    requireSigner();
+    requireApproval();
+    await sleep(800);
+    const usd = Number(amount);
+    if (!(usd >= 10)) fail("rejected", "Minimum deposit is 10 USDC");
+    if (usd > walletFunds.usdc) fail("rejected", "Not enough USDC in the wallet");
+    walletFunds.usdc -= usd;
+    collateral.pacifica += usd;
+    return randomBase58(88);
   },
   async jupiterClaim(positionPubkey) {
     requireSigner();

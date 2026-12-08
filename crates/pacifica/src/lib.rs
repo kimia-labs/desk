@@ -41,6 +41,10 @@ pub const TESTNET_WS: &str = "wss://test-ws.pacifica.fi/ws";
 const EXPIRY_MS: i64 = 60_000;
 /// Rows per `/funding_rate/history` page (the endpoint's max): ~41 days of hourly rates.
 const FUNDING_PAGE: u32 = 1_000;
+/// Safety cap on funding pages per call: 200k hours (~22 years).
+const FUNDING_MAX_PAGES: usize = 200;
+/// `/kline` refuses ranges over 4000 bars.
+const KLINE_MAX: i64 = 4_000;
 const MARKETS_TTL: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
@@ -51,8 +55,7 @@ pub struct Config {
     pub api_key: Option<String>,
     /// Put into every order's signed data once the user approved it.
     pub builder_code: Option<String>,
-    /// USDC deposit program accounts. None until the program id is confirmed with Pacifica:
-    /// `bridge/info` says `pCfAcx…`, live deposits go through `PCFA5…`. See `DepositConfig`.
+    /// USDC deposit program accounts (default: the live `PCFA5…` program). None disables deposit.
     pub deposit: Option<DepositConfig>,
     /// Solana RPC (Helius) for on-chain checks. Never hardcode; comes from app config.
     pub rpc_url: Option<String>,
@@ -68,7 +71,7 @@ impl Default for Config {
             ws_url: MAINNET_WS.into(),
             api_key: None,
             builder_code: None,
-            deposit: None,
+            deposit: Some(DepositConfig::live()),
             rpc_url: None,
             state_dir: None,
         }
@@ -555,11 +558,21 @@ impl Venue for Pacifica {
     }
 
     async fn markets(&self) -> Result<Vec<Market>> {
-        Ok(self
-            .load_markets()
-            .await?
+        let list = self.load_markets().await?;
+        // Fees are extra: a failed lookup leaves costs unknown instead of failing the list.
+        let fees = match self.rest.get("/info/fees", &[]).await {
+            Ok(v) => parse::base_fees(&v),
+            Err(e) => {
+                tracing::debug!(%e, "pacifica fees unavailable");
+                None
+            }
+        };
+        Ok(list
             .iter()
-            .map(MarketMeta::to_model)
+            .map(|m| Market {
+                costs: fees.map(|f| m.costs(f)),
+                ..m.to_model()
+            })
             .collect())
     }
 
@@ -604,13 +617,17 @@ impl Venue for Pacifica {
                 message: format!("interval {interval} unsupported"),
             });
         };
-        let q = [
-            ("symbol", symbol.to_string()),
-            ("interval", interval.to_string()),
-            ("start_time", (from * 1000).to_string()),
-            ("end_time", (to * 1000).to_string()),
-        ];
-        let bars = parse::candles(&self.rest.get("/kline", &q).await?)?;
+        let mut bars = vec![];
+        for (a, b) in desk_model::candles::windows(from, to, step, KLINE_MAX) {
+            let q = [
+                ("symbol", symbol.to_string()),
+                ("interval", interval.to_string()),
+                ("start_time", (a * 1000).to_string()),
+                ("end_time", (b * 1000).to_string()),
+            ];
+            bars.extend(parse::candles(&self.rest.get("/kline", &q).await?)?);
+        }
+        let bars = desk_model::candles::dedup(bars);
         // Pacifica only emits a bar when something traded: thin markets come back full of holes.
         Ok(fill_gaps(bars, step, to.min(rest::local_ms() / 1000)))
     }
@@ -624,15 +641,30 @@ impl Venue for Pacifica {
         parse::fills(&self.rest.get("/trades/history", &q).await?)
     }
 
-    /// Hourly settlements. The endpoint ignores time filters and pages newest first, so one
-    /// page covers the newest `FUNDING_PAGE` hours.
-    /// ponytail: older than ~41 days needs `next_cursor` paging; add if the Funding tab wants it.
+    /// Hourly settlements. The endpoint ignores time filters and pages newest first: follow
+    /// `next_cursor` until a page reaches `from` (or history ends).
     async fn funding_history(&self, symbol: &str, from: i64, to: i64) -> Result<Vec<FundingRate>> {
-        let q = [
-            ("symbol", symbol.to_string()),
-            ("limit", FUNDING_PAGE.to_string()),
-        ];
-        parse::funding_history(&self.rest.get("/funding_rate/history", &q).await?, from, to)
+        let mut out = vec![];
+        let mut cursor: Option<String> = None;
+        for _ in 0..FUNDING_MAX_PAGES {
+            let mut q = vec![
+                ("symbol", symbol.to_string()),
+                ("limit", FUNDING_PAGE.to_string()),
+            ];
+            q.extend(cursor.take().map(|c| ("cursor", c)));
+            let page = self.rest.get_envelope("/funding_rate/history", &q).await?;
+            let rows = parse::funding_history(&page["data"], i64::MIN, i64::MAX)?;
+            let oldest = rows.first().map(|r| r.time);
+            out.extend(rows.into_iter().filter(|r| (from..=to).contains(&r.time)));
+            let more = page["has_more"].as_bool().unwrap_or(false);
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if !more || cursor.is_none() || oldest.is_none_or(|t| t <= from) {
+                break;
+            }
+        }
+        out.sort_by_key(|r| r.time);
+        out.dedup_by_key(|r| r.time);
+        Ok(out)
     }
 
     async fn run(
@@ -985,6 +1017,29 @@ mod live {
         let c = v.candles("SOL", "1h", to - 6 * 3600, to).await.unwrap();
         assert!(c.len() >= 5, "{}", c.len());
         assert!(c.windows(2).all(|w| w[0].time < w[1].time));
+    }
+
+    /// Over the 4000-bar `/kline` cap, and funding beyond one 1000-row page.
+    #[tokio::test]
+    #[ignore = "live mainnet"]
+    async fn long_history() {
+        let v = p();
+        let to = rest::local_ms() / 1000 / 3600 * 3600 - 3600;
+        let c = v.candles("BTC", "1h", to - 5000 * 3600, to).await.unwrap();
+        assert!(c.len() > 4_500, "{}", c.len());
+        assert!(c.windows(2).all(|w| w[1].time - w[0].time == 3600));
+        let now = rest::local_ms();
+        let f = v
+            .funding_history("BTC", now - 100 * 86_400_000, now)
+            .await
+            .unwrap();
+        println!("pacifica BTC {} bars, {} funding rows", c.len(), f.len());
+        assert!(
+            (2_350..=2_410).contains(&f.len()),
+            "100 days hourly: {}",
+            f.len()
+        );
+        assert!(f.windows(2).all(|w| w[1].time > w[0].time));
     }
 
     #[tokio::test]

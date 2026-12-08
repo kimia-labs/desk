@@ -1223,6 +1223,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "block2",
+ "desk-backtest",
  "desk-engine",
  "desk-jup-predict",
  "desk-model",
@@ -1244,6 +1245,19 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "zeroize",
+]
+
+[[package]]
+name = "desk-backtest"
+version = "0.1.0"
+dependencies = [
+ "desk-model",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "ts-rs",
 ]
 
 [[package]]

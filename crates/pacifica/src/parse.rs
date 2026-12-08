@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Fill, FundingRate, Level, Market, MarketKind, OpenOrder,
+    Book, Candle, Costs, Decimal, Error, Fill, FundingRate, Level, Market, MarketKind, OpenOrder,
     OpenOrderType, OrderResult, OrderSide, OrderStatus, Position, Result, Side, Ticker, Trade,
     VenueAccount, VenueId, VenueStatus,
 };
@@ -86,7 +86,25 @@ fn market_row(r: &Value) -> Option<MarketMeta> {
     })
 }
 
+/// `/info/fees`: the base tier (level 0) as (taker, maker). Fee tiers are per account; a
+/// backtest assumes the base tier.
+pub fn base_fees(v: &Value) -> Option<(f64, f64)> {
+    let tier = v.as_array()?.iter().find(|t| t["level"] == 0)?;
+    let rate = |k: &str| tier[k].as_str()?.parse().ok();
+    Some((rate("taker_fee_rate")?, rate("maker_fee_rate")?))
+}
+
 impl MarketMeta {
+    /// ponytail: maintenance assumed half the initial margin (Phoenix's published ratio);
+    /// read it from the API if Pacifica ever exposes it.
+    pub fn costs(&self, (taker_fee, maker_fee): (f64, f64)) -> Costs {
+        Costs {
+            taker_fee,
+            maker_fee,
+            maint_margin: 0.5 / f64::from(self.max_leverage.max(1)),
+        }
+    }
+
     pub fn to_model(&self) -> Market {
         Market {
             id: Market::make_id(V, &self.symbol),
@@ -103,6 +121,7 @@ impl MarketMeta {
             max_leverage: Some(self.max_leverage),
             event_id: None,
             isolated_only: false,
+            costs: None,
         }
     }
 }
@@ -617,6 +636,26 @@ fn id_string(v: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn base_fee_tier_and_costs() {
+        let d = json!([
+            {"level":1,"maker_fee_rate":"0.00012","taker_fee_rate":"0.00038"},
+            {"level":0,"maker_fee_rate":"0.00015","taker_fee_rate":"0.0004"}
+        ]);
+        let fees = base_fees(&d).unwrap();
+        assert_eq!(fees, (0.0004, 0.00015));
+        assert_eq!(base_fees(&json!([])), None);
+        let eth = market_row(&json!({"symbol":"ETH","tick_size":"0.1","lot_size":"0.0001","max_leverage":50,"min_order_size":"10","max_order_size":"5000000"})).unwrap();
+        assert_eq!(
+            eth.costs(fees),
+            Costs {
+                taker_fee: 0.0004,
+                maker_fee: 0.00015,
+                maint_margin: 0.01
+            }
+        );
+    }
 
     #[test]
     fn fills_rows() {

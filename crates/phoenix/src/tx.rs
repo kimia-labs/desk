@@ -737,7 +737,7 @@ pub fn api_ix(i: &ApiIx) -> Result<Instruction> {
     })
 }
 
-/// Most a register tx may take from the user (rent for trader accounts is ~0.04 SOL).
+/// Most a register tx may take from the user (rent + fees measured 0.0279 SOL, 2026-12-08).
 pub const MAX_REGISTER_LAMPORTS: u64 = 100_000_000;
 const COMPUTE_BUDGET_ID: &str = "ComputeBudget111111111111111111111111111111";
 
@@ -869,6 +869,57 @@ pub fn writable_accounts(ixs: &[Instruction]) -> Vec<String> {
 // ---------- errors ----------
 
 /// `meta.err` / simulation err -> `Error::Rejected` with the venue's numeric code where present.
+fn sim_logs(v: &Value) -> Vec<String> {
+    v["logs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| l.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Program log when the trader PDA doesn't exist yet (seen live 2026-12-08, DepositFunds/ReallocTrader).
+const UNREGISTERED_TRADER_LOG: &str = "DynamicTrader header is too small";
+
+/// Failed simulation -> typed error. The program reports a never-activated wallet only as
+/// InvalidAccountData, so the logs decide NotOnboarded.
+pub fn map_sim_error(err: &Value, logs: &[String], ixs: &[Instruction]) -> Error {
+    tracing::warn!(?logs, "phoenix simulation failed");
+    if logs.iter().any(|l| l.contains(UNREGISTERED_TRADER_LOG)) {
+        return Error::NotOnboarded;
+    }
+    if let Some((have, need)) = logs.iter().find_map(|l| insufficient_lamports(l)) {
+        return Error::Rejected {
+            code: INSUFFICIENT_SOL.into(),
+            message: format!(
+                "Not enough SOL: needs {} SOL, wallet has {} SOL. Add at least {} SOL (plus a little for network fees) and try again.",
+                sol(need),
+                sol(have),
+                sol(need.saturating_sub(have)),
+            ),
+        };
+    }
+    map_tx_error(err, ixs)
+}
+
+/// `Error::Rejected` code when the wallet can't cover rent/fees/transfer.
+pub const INSUFFICIENT_SOL: &str = "insufficient_sol";
+
+/// System program log: "Transfer: insufficient lamports 26730684, need 27879040" -> (have, need).
+fn insufficient_lamports(log: &str) -> Option<(u64, u64)> {
+    let rest = log.split("insufficient lamports ").nth(1)?;
+    let (have, need) = rest.split_once(", need ")?;
+    Some((have.trim().parse().ok()?, need.trim().parse().ok()?))
+}
+
+/// Lamports -> SOL text, rounded up to 4 decimals so "add X" is never short.
+fn sol(lamports: u64) -> String {
+    let tenth_milli = lamports.div_ceil(100_000);
+    format!("{}.{:04}", tenth_milli / 10_000, tenth_milli % 10_000)
+}
+
 pub fn map_tx_error(err: &Value, ixs: &[Instruction]) -> Error {
     if let Some([idx, inner]) = err
         .get("InstructionError")
@@ -1042,12 +1093,12 @@ impl Rpc {
             .ok_or_else(|| Error::Decode("balance".into()))
     }
 
-    /// Simulate and return `addr`'s lamports after the tx (None if the simulation failed).
+    /// Simulate and return `addr`'s lamports after the tx (None if the simulation failed) + logs.
     pub async fn simulate_lamports_after(
         &self,
         tx: &[u8],
         addr: &SPubkey,
-    ) -> Result<(Option<Value>, Option<u64>)> {
+    ) -> Result<(Option<Value>, Option<u64>, Vec<String>)> {
         let r = self
             .call(
                 "simulateTransaction",
@@ -1057,7 +1108,7 @@ impl Rpc {
             .await?;
         let v = &r["value"];
         let err = v.get("err").filter(|e| !e.is_null()).cloned();
-        Ok((err, v["accounts"][0]["lamports"].as_u64()))
+        Ok((err, v["accounts"][0]["lamports"].as_u64(), sim_logs(v)))
     }
 
     pub async fn simulate(&self, tx: &[u8]) -> Result<(Option<Value>, Option<u64>, Vec<String>)> {
@@ -1069,15 +1120,7 @@ impl Rpc {
             .await?;
         let v = &r["value"];
         let err = v.get("err").filter(|e| !e.is_null()).cloned();
-        let logs = v["logs"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|l| l.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok((err, v["unitsConsumed"].as_u64(), logs))
+        Ok((err, v["unitsConsumed"].as_u64(), sim_logs(v)))
     }
 
     pub async fn send(&self, tx: &[u8]) -> Result<String> {
@@ -1504,6 +1547,9 @@ pub(crate) mod tests {
             leverage_tiers: vec![LeverageTier { max_leverage: 25.0 }],
             isolated_only: false,
             asset_id: Some(0),
+            taker_fee: None,
+            maker_fee: None,
+            risk_factors: None,
         }
     }
 
@@ -2039,6 +2085,27 @@ pub(crate) mod tests {
         assert_eq!(s.len(), 3);
         assert!(s[1].data.ends_with(&10_000_000u64.to_le_bytes()));
         assert_eq!(withdraw_sol_ixs(&keys(), auth, 1).unwrap().len(), 1);
+    }
+
+    /// Live 2026-12-08: activation from a wallet 0.0012 SOL short of the rent.
+    #[test]
+    fn insufficient_sol_is_readable() {
+        let logs = vec!["Transfer: insufficient lamports 26730684, need 27879040".to_string()];
+        let err = json!({"InstructionError": [0, {"Custom": 1}]});
+        match map_sim_error(&err, &logs, &[]) {
+            Error::Rejected { code, message } => {
+                assert_eq!(code, INSUFFICIENT_SOL);
+                assert!(
+                    message.contains(
+                        "needs 0.0279 SOL, wallet has 0.0268 SOL. Add at least 0.0012 SOL"
+                    ),
+                    "{message}"
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(sol(1_000_000_000), "1.0000");
+        assert_eq!(insufficient_lamports("Program log: something else"), None);
     }
 
     #[test]

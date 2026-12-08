@@ -25,7 +25,18 @@ import type {
   WalletCreated,
   WalletStatus,
 } from "@/model";
-import type { AlgoSpec, AlgoState, EquityPoint, FundingRate, OrderOutcome, SessionStatus } from "@/gen";
+import type {
+  AlgoSpec,
+  AlgoState,
+  BacktestEvent,
+  BacktestResult,
+  EquityPoint,
+  FundingRate,
+  OrderOutcome,
+  RunSpec,
+  RunSummary,
+  SessionStatus,
+} from "@/gen";
 
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
@@ -144,6 +155,12 @@ export interface DataSource {
   pacificaClaimAccess(code: string): Promise<void>;
   /** USDC decimal string; main key, always prompts. Never auto-retry on unknown. */
   pacificaWithdraw(amount: string): Promise<void>;
+  /**
+   * On-chain USDC deposit (≥ 10) from the main wallet into its Pacifica account. Resolves to the
+   * tx signature once confirmed on Solana; Pacifica credits it shortly after (watch `desk`).
+   * Main key, always prompts. Never auto-retry on "unknown".
+   */
+  pacificaDeposit(amount: string): Promise<string>;
   jupiterClaim(positionPubkey: string): Promise<void>;
   /**
    * Jupiter Predict order preview from the live Polymarket book: contracts, avg price, Jupiter fee
@@ -152,6 +169,28 @@ export interface DataSource {
    * few seconds while the ticket is open (one book + cached fee rate per call).
    */
   predictionQuote(symbol: string, side: OrderSide, outcome: Side, size: Size): Promise<PredictionQuote>;
+  // backtests (run on this machine; market data fetched per run, nothing cached)
+  /** Starts a run; `onEvent` gets fetching/waiting/running/log, then exactly one `done`. Resolves to the run id. */
+  backtestRun(spec: RunSpec, onEvent: (e: BacktestEvent) => void): Promise<string>;
+  backtestCancel(id: string): Promise<void>;
+  /** Past runs (newest 50), newest first. */
+  backtestRuns(): Promise<RunSummary[]>;
+  /** Trades, equity and stats of a `done` run. */
+  backtestResult(id: string): Promise<BacktestResult>;
+  /** Strategy file names (no `.py`), sorted. Names: letters, digits, - and _. */
+  strategies(): Promise<string[]>;
+  strategyRead(name: string): Promise<string>;
+  strategyWrite(name: string, code: string): Promise<void>;
+  strategyDelete(name: string): Promise<void>;
+  /** Opens the file in `app` (e.g. "Visual Studio Code") or the default .py editor. */
+  strategyOpenExternal(name: string, app?: string): Promise<void>;
+  /**
+   * `onChange(modifiedMs)` fires when the file changes on disk (0 = deleted): reload it, rerun
+   * if the user asked for run-on-save. One watch at a time; resolves to a stop function.
+   */
+  strategyWatch(name: string, onChange: (modifiedMs: number) => void): Promise<() => void>;
+  /** Shows the Backtest window (`?window=backtest`), creating it on first use. */
+  backtestWindowOpen(): Promise<void>;
   // streams
   /** Replaces any previous stream; first event is `desk`. Returns close. */
   openStream(onEvent: (e: StreamEvent) => void): () => void;

@@ -94,6 +94,7 @@ fn parse_event(e: &Value) -> Option<ParsedEvent> {
             max_leverage: None,
             event_id: Some(id.clone()),
             isolated_only: false,
+            costs: None,
         });
         if let (Some(yes), Some(condition)) = (s(&m["clobTokenIds"][0]), s(&m["conditionId"])) {
             ids.push((market_id.clone(), Ids { yes, condition }));

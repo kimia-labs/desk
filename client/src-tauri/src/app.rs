@@ -43,6 +43,8 @@ pub trait Setup: Send + Sync {
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()>;
     async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()>;
     async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()>;
+    /// On-chain USDC deposit (min 10) into the main wallet's Pacifica account; tx signature.
+    async fn pacifica_deposit(&self, main: &dyn Signer, amount: Decimal) -> Result<String>;
     /// Main account Pacifica orders go out for when signed by the agent key. None = sign as main.
     fn pacifica_main(&self, main: Option<Pubkey>);
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>>;
@@ -251,7 +253,7 @@ fn load_algos(dir: &Path) -> Vec<AlgoState> {
     })
 }
 
-fn unix_ms() -> i64 {
+pub(crate) fn unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -1142,6 +1144,13 @@ impl App {
     pub async fn pacifica_withdraw(&self, amount: Decimal) -> Result<()> {
         let s = self.signer(MAIN).await?;
         self.setup.pacifica_withdraw(&s, amount).await
+    }
+
+    /// Pacifica USDC deposit from the main wallet. Main key, always Touch ID; sent once, an
+    /// unconfirmed tx is `Unknown` and never retried.
+    pub async fn pacifica_deposit(&self, amount: Decimal) -> Result<String> {
+        let s = self.signer(MAIN).await?;
+        self.setup.pacifica_deposit(&s, amount).await
     }
 
     /// Claim a resolved winning prediction position. `None` = nothing to claim.

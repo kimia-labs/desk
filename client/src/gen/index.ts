@@ -97,7 +97,17 @@ lot?: number, minSize?: number, maxLeverage?: number, eventId?: string,
 /**
  * Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
  */
-isolatedOnly: boolean, };
+isolatedOnly: boolean, 
+/**
+ * Venue fees and maintenance margin (perps), for backtests and estimates.
+ */
+costs?: Costs, };
+
+export type Costs = { takerFee: number, makerFee: number, 
+/**
+ * Equity below `maint_margin × notional` gets liquidated.
+ */
+maintMargin: number, };
 
 export type Ticker = { marketId: string, 
 /**
@@ -378,6 +388,80 @@ anchor?: string | null, message?: string | null,
  * Unix ms.
  */
 startedAt: number, updatedAt: number, };
+
+export type RunSpec = { 
+/**
+ * Strategy file name in the strategies folder, without `.py`.
+ */
+strategy: string, markets: Array<string>, 
+/**
+ * "1m" | "5m" | "15m" | "1h" | "4h" | "1d".
+ */
+interval: string, 
+/**
+ * Unix seconds, inclusive.
+ */
+from: number, to: number, 
+/**
+ * Starting equity, USD.
+ */
+capital: number, 
+/**
+ * Added to every fill's price, against the trader.
+ */
+slippageBps: number, };
+
+export type BacktestEvent = { "type": "fetching", market: string, done: number, total: number, } | { "type": "waiting", retryMs: number, } | { "type": "running", progress: number, } | { "type": "log", line: string, } | { "type": "done", summary: RunSummary, };
+
+export type RunStatus = "done" | "failed" | "cancelled" | "timed_out";
+
+export type RunSummary = { id: string, spec: RunSpec, 
+/**
+ * Unix ms.
+ */
+createdAt: number, status: RunStatus, stats?: BtStats, error?: BtError, };
+
+export type BtStats = { netPnl: number, 
+/**
+ * Fraction: 0.12 = +12%.
+ */
+returnPct: number, cagr?: number, 
+/**
+ * Fraction of peak equity, positive.
+ */
+maxDrawdown: number, sharpe?: number, sortino?: number, winRate?: number, profitFactor?: number, trades: number, fees: number, 
+/**
+ * Positive = earned.
+ */
+funding: number, 
+/**
+ * Fraction of bars with a position open.
+ */
+exposure: number, };
+
+export type BtTrade = { market: string, side: Side, size: number, 
+/**
+ * Unix s.
+ */
+entryTime: number, entryPrice: number, 
+/**
+ * Absent while still open at the end of the run.
+ */
+exitTime?: number, exitPrice?: number, 
+/**
+ * Net of fees and funding.
+ */
+pnl: number, fees: number, funding: number, liquidated: boolean, };
+
+export type BtPoint = { 
+/**
+ * Unix s.
+ */
+time: number, equity: number, };
+
+export type BacktestResult = { stats: BtStats, trades: Array<BtTrade>, equity: Array<BtPoint>, };
+
+export type BtError = { message: string, line?: number, trace: string, };
 
 export type OrderOutcome = { result?: OrderResult, error?: ErrorDto, };
 

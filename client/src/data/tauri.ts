@@ -1,5 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import type { BacktestEvent } from "@/gen";
 import type { StreamEvent } from "@/model";
 import { toErrorDto, type DataSource } from "./source";
 
@@ -74,8 +75,34 @@ export const tauriSource: DataSource = {
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),
+  pacificaDeposit: (amount) => call("pacifica_deposit", { amount }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
   predictionQuote: (symbol, side, outcome, size) => call("prediction_quote", { symbol, side, outcome, size }),
+
+  backtestRun(spec, onEvent) {
+    const channel = new Channel<BacktestEvent>();
+    channel.onmessage = onEvent;
+    return call("backtest_run", { spec, channel });
+  },
+  backtestCancel: (id) => call("backtest_cancel", { id }),
+  backtestRuns: () => call("backtest_runs"),
+  backtestResult: (id) => call("backtest_result", { id }),
+  strategies: () => call("strategies"),
+  strategyRead: (name) => call("strategy_read", { name }),
+  strategyWrite: (name, code) => call("strategy_write", { name, code }),
+  strategyDelete: (name) => call("strategy_delete", { name }),
+  strategyOpenExternal: (name, app) => call("strategy_open_external", { name, app }),
+  async strategyWatch(name, onChange) {
+    const channel = new Channel<number>();
+    let live = true;
+    channel.onmessage = (ms) => live && onChange(ms);
+    await call("strategy_watch", { name, channel });
+    return () => {
+      live = false;
+      void call("strategy_unwatch").catch((e) => console.error("strategy_unwatch failed", e));
+    };
+  },
+  backtestWindowOpen: () => call("backtest_window_open"),
 
   openStream(onEvent) {
     // Rust batches: one message = the events of one ~50ms tick, in order

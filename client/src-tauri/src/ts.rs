@@ -5,6 +5,10 @@
 
 use std::path::PathBuf;
 
+use desk_backtest::{
+    BacktestEvent, BacktestResult, BtError, BtPoint, BtStats, BtTrade, RunSpec, RunStatus,
+    RunSummary,
+};
 use desk_engine::algo::{
     AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
 };
@@ -41,6 +45,7 @@ fn generate() -> String {
         VenueAccount,
         Desk,
         Market,
+        Costs,
         Ticker,
         Level,
         Book,
@@ -72,6 +77,16 @@ fn generate() -> String {
         AlgoStatus,
         Resting,
         AlgoState,
+        // desk-backtest
+        RunSpec,
+        BacktestEvent,
+        RunStatus,
+        RunSummary,
+        BtStats,
+        BtTrade,
+        BtPoint,
+        BacktestResult,
+        BtError,
         // app
         OrderOutcome,
         ErrorKind,

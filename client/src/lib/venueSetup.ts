@@ -1,6 +1,5 @@
 import { toast } from "sonner";
 import { source, toErrorDto } from "@/data/source";
-import { openExternal } from "@/lib/persist";
 import { authorize } from "@/lib/touchId";
 import { setWallet } from "@/store/account";
 import { useUi } from "@/store/ui";
@@ -8,7 +7,11 @@ import { useUi } from "@/store/ui";
 // One-time venue setup, shared by the order ticket's CTA and Settings → Venues.
 // Approvals always ask for Touch ID or the password, whatever the unlock window.
 
-export const PHOENIX_RENT_NOTE = "One-time setup. Pays about 0.04 SOL in account rent.";
+// measured live 2026-12-08: 0.0279 SOL incl. fees
+export const PHOENIX_RENT_NOTE = "One-time setup. Needs about 0.03 SOL in the wallet for account rent.";
+
+/** Rust `tx::INSUFFICIENT_SOL`: simulation showed the wallet can't cover rent/fees. */
+export const INSUFFICIENT_SOL = "insufficient_sol";
 
 async function run(what: string, command: () => Promise<void>): Promise<boolean> {
   if (!(await authorize(what, { always: true }))) {
@@ -26,7 +29,12 @@ async function run(what: string, command: () => Promise<void>): Promise<boolean>
       return false;
     }
     if (err.code === BETA_CODE) useUi.getState().setVenueGate("pacifica", "beta_required");
-    toast.error(`${what} failed: ${err.message}`);
+    // checked before signing: nothing was sent, the fix is topping up SOL
+    if (err.code === INSUFFICIENT_SOL) {
+      toast.warning(`${what}: not enough SOL`, { description: `${err.message} Nothing was sent.`, duration: 15_000 });
+      return false;
+    }
+    toast.error(`${what} failed`, { description: err.message });
     return false;
   }
 }
@@ -41,30 +49,10 @@ export async function claimPacificaBeta(code: string): Promise<boolean> {
   return true;
 }
 
-export async function withdrawPacifica(amount: string): Promise<boolean> {
-  if (!(await run(`Withdraw ${amount} USDC from Pacifica`, () => source.pacificaWithdraw(amount)))) return false;
-  toast.success(`Withdraw of ${amount} USDC requested`);
-  return true;
-}
-
-/** Deposit stays off until Pacifica confirms the deposit program id. */
-export const PACIFICA_DEPOSIT_BLOCKED = "Coming soon: waiting on Pacifica to confirm the deposit program";
-
 export async function activatePhoenix() {
   if (!(await run("Activate Phoenix", () => source.phoenixRegister()))) return;
   useUi.getState().setVenueGate("phoenix", null);
   toast.success("Phoenix activated");
-}
-
-export type FundsAsset = "USDC" | "SOL";
-export const PHOENIX_FUNDS_NOTE = "USDC withdrawals pay a 0.50 USDC venue fee. Network fee is under 0.001 SOL.";
-
-export async function movePhoenixFunds(direction: "deposit" | "withdraw", asset: FundsAsset, amount: string): Promise<boolean> {
-  const what = `${direction === "deposit" ? "Deposit" : "Withdraw"} ${amount} ${asset}`;
-  let sig = "";
-  if (!(await run(what, async () => void (sig = await source.phoenixFunds(direction, asset, amount))))) return false;
-  toast.success(`${what}: confirmed`, { action: { label: "View tx", onClick: () => void openExternal(`https://solscan.io/tx/${sig}`) } });
-  return true;
 }
 
 export async function approvePacificaKey() {

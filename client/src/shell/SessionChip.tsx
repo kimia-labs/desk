@@ -3,6 +3,7 @@ import { IconLock, IconLockOpen } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
+import { useAccount } from "@/store/account";
 import { useSession } from "@/store/session";
 import { NavTip } from "@/shell/NavTip";
 
@@ -14,11 +15,15 @@ function formatLeft(ms: number) {
   return `${Math.max(0, Math.ceil(ms / 1000))}s`;
 }
 
-/** Trading lock state in the top nav: click to lock, or to unlock with Touch ID. Hidden in every-trade mode. */
+/**
+ * Trading lock state in the top nav: click to lock, or to unlock with Touch ID. Hidden in
+ * every-trade mode and when there's no signing key (no wallet / watch-only): nothing to unlock.
+ */
 export function SessionChip() {
   const mode = useSession((s) => s.mode);
   const isUnlocked = useSession((s) => s.isUnlocked);
-  if (mode.mode !== "session") return null;
+  const hasKey = useAccount((s) => s.wallet.kind === "key");
+  if (mode.mode !== "session" || !hasKey) return null;
   return isUnlocked ? <UnlockedChip /> : <LockedChip />;
 }
 

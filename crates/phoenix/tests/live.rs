@@ -40,6 +40,37 @@ async fn live_markets_book_candles() {
     assert!(c.windows(2).all(|w| w[1].time - w[0].time == 3600));
 }
 
+/// Over the 2500-bar cap: chunked, contiguous, no duplicates. Funding back to listing.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_long_history() {
+    let p = px();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let to = now / 3600 * 3600 - 3600;
+    let from = to - 6000 * 3600;
+    let c = p.candles("BTC", "1h", from, to).await.unwrap();
+    println!("BTC 1h {} bars over 6000h", c.len());
+    assert!(c.len() > 5_500, "{}", c.len());
+    assert!(
+        c.windows(2).all(|w| w[1].time > w[0].time),
+        "sorted, unique"
+    );
+
+    let f = p.funding_history("BTC", 0, now * 1000).await.unwrap();
+    let first = f.first().unwrap().time;
+    println!("BTC funding {} rows from {first}", f.len());
+    assert!(f.len() > 8_760, "more than a year: {}", f.len());
+    assert!(first < 1_764_000_000_000, "reaches 2025-11 launch: {first}");
+    assert!(
+        f.iter()
+            .all(|r| r.time % 3_600_000 == 0 && r.rate.abs() < 0.01)
+    );
+    assert!(f.windows(2).all(|w| w[1].time > w[0].time));
+}
+
 #[tokio::test]
 #[ignore = "live mainnet"]
 async fn live_tickers_and_funding_units() {
@@ -305,4 +336,57 @@ async fn live_priority_fee() {
     assert!(desk_phoenix::tx::parse_helius_fee(&r).is_some(), "{r}");
     let fee = rpc.priority_fee(&accts, 200_000).await;
     assert!((1_000..=200_000).contains(&fee));
+}
+
+/// Read-only: deposit/withdraw txs for `DESK_PUBKEY`, simulated unsigned; prints program logs.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_simulate_funds() {
+    use desk_model::Decimal;
+    use desk_phoenix::tx;
+    let Ok(pk) = std::env::var("DESK_PUBKEY") else {
+        return;
+    };
+    let owner = tx::spk(&Pubkey::from_base58(pk.trim()).unwrap());
+    let keys = px().keys().await.unwrap();
+    let url = std::env::var("HELIUS_RPC_URL").unwrap_or_else(|_| Config::default().rpc_url);
+    let rpc = tx::Rpc::new(&url);
+    for (deposit, asset, amount) in [
+        (true, "USDC", Decimal::ONE),
+        (true, "SOL", Decimal::new(1, 2)),
+    ] {
+        let (ixs, _) = tx::funds_ixs(&keys, owner, deposit, asset, amount).unwrap();
+        let probe = tx::with_budget(tx::MAX_CU, 0, &ixs);
+        let m = tx::compile(&owner, &probe, solana_hash::Hash::default()).unwrap();
+        let wire = tx::wire(
+            &vec![[0u8; 64]; m.header.num_required_signatures as usize],
+            &tx::message_bytes(&m),
+        );
+        let (err, cu, logs) = rpc.simulate(&wire).await.unwrap();
+        println!("--- deposit={deposit} {asset}: err={err:?} cu={cu:?}");
+        for l in logs {
+            println!("  {l}");
+        }
+        let typed = px()
+            .simulate_funds(deposit, asset, amount, &Pubkey(owner.to_bytes()))
+            .await;
+        println!("typed: {typed:?}");
+    }
+    // activation (register) tx as Phoenix builds it, simulated unsigned
+    let r = px()
+        .build_register_tx(&Pubkey(owner.to_bytes()))
+        .await
+        .unwrap();
+    let wire = tx::wire(
+        &vec![[0u8; 64]; r.message.header.num_required_signatures as usize],
+        &tx::message_bytes(&r.message),
+    );
+    let (err, _, logs) = rpc.simulate(&wire).await.unwrap();
+    println!("--- register: err={err:?}");
+    for l in logs
+        .iter()
+        .filter(|l| !l.contains("invoke") && !l.contains("success") && !l.contains("consumed"))
+    {
+        println!("  {l}");
+    }
 }

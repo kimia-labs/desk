@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
+    Book, Candle, Costs, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
     OrderSide, OrderStatus, Position, Result, Side, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -193,6 +193,12 @@ pub struct ApiMarket {
     /// Needed by conditional (TP/SL) orders; None only if the API stops sending it.
     #[serde(default)]
     pub asset_id: Option<u32>,
+    #[serde(default)]
+    pub taker_fee: Option<f64>,
+    #[serde(default)]
+    pub maker_fee: Option<f64>,
+    #[serde(default)]
+    pub risk_factors: Option<RiskFactors>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -201,12 +207,28 @@ pub struct LeverageTier {
     pub max_leverage: f64,
 }
 
+/// Maintenance requirement as bps of the initial margin (5000 = half of `1 / max_leverage`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskFactors {
+    pub maintenance_bps: f64,
+}
+
 impl ApiMarket {
     pub fn units(&self) -> Units {
         Units {
             tick_size: self.tick_size,
             base_lots_decimals: self.base_lots_decimals,
         }
+    }
+
+    fn costs(&self) -> Option<Costs> {
+        let lev = self.leverage_tiers.first()?.max_leverage;
+        Some(Costs {
+            taker_fee: self.taker_fee?,
+            maker_fee: self.maker_fee?,
+            maint_margin: self.risk_factors.as_ref()?.maintenance_bps / 10_000.0 / lev,
+        })
     }
 
     pub fn to_model(&self) -> Market {
@@ -224,6 +246,7 @@ impl ApiMarket {
             max_leverage: self.leverage_tiers.first().map(|t| t.max_leverage as u32),
             event_id: None,
             isolated_only: self.isolated_only,
+            costs: self.costs(),
         }
     }
 }
@@ -326,6 +349,45 @@ impl ApiCandle {
 }
 
 pub const TIMEFRAMES: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+/// `/v1/candles` refuses ranges over 2500 bars.
+pub const CANDLES_MAX: i64 = 2_500;
+/// `/v1/funding/{sym}/rates`: max points per call; a window must be under 1 year.
+pub const FUNDING_LIMIT: usize = 10_000;
+pub const FUNDING_WINDOW_MS: i64 = 360 * 86_400_000;
+
+/// `/v1/funding/{sym}/rates` (verified 2026-12-08): `timestamp` unix s (a few seconds after the
+/// hour when the crank ran), rate in percent per hour, oldest first.
+#[derive(Debug, Deserialize)]
+pub struct FundingRates {
+    pub rates: Vec<FundingPoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FundingPoint {
+    pub timestamp: i64,
+    pub funding_rate_percentage: String,
+}
+
+impl FundingRates {
+    /// Times rounded to the hour (ms), rates as hourly fractions; unparseable rows dropped.
+    pub fn to_model(&self) -> Vec<desk_model::FundingRate> {
+        let mut v: Vec<_> = self
+            .rates
+            .iter()
+            .filter_map(|p| {
+                let pct: f64 = p.funding_rate_percentage.parse().ok()?;
+                let hour = (p.timestamp + 1_800).div_euclid(3_600) * 3_600;
+                Some(desk_model::FundingRate {
+                    time: hour * 1000,
+                    rate: pct / 100.0,
+                })
+            })
+            .collect();
+        v.sort_by_key(|r| r.time);
+        v
+    }
+}
 
 pub fn check_interval(interval: &str) -> Result<()> {
     if TIMEFRAMES.contains(&interval) {
@@ -849,6 +911,20 @@ mod tests {
             serde_json::from_str(&j.replace(r#""isolatedOnly":false"#, r#""isolatedOnly":true"#))
                 .unwrap();
         assert!(!mm.isolated_only && iso.to_model().isolated_only);
+        assert_eq!(mm.costs, None, "no riskFactors: no partial costs");
+        let risk: ApiMarket = serde_json::from_str(&j.replace(
+            r#""isolatedOnly":false"#,
+            r#""isolatedOnly":false,"riskFactors":{"maintenance":50.0,"maintenanceBps":5000}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            risk.to_model().costs,
+            Some(Costs {
+                taker_fee: 0.00035,
+                maker_fee: 0.00005,
+                maint_margin: 0.02, // half of 1/25
+            })
+        );
     }
 
     #[test]
