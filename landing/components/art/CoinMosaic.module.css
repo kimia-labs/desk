@@ -1,0 +1,19 @@
+.mosaic {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  grid-template-rows: repeat(5, 57px);
+  height: 100%;
+  /* dot screen: the tiles and logos show through round dots, like an LED board;
+     big dots with thin gaps, brightened, so the dark gaps don't dim the colours */
+  mask-image: radial-gradient(circle, #000 1.45px, transparent 1.75px);
+  mask-size: 3.5px 3.5px;
+  filter: brightness(1.08);
+}
+.tile {
+  display: grid;
+  place-items: center;
+}
+.coin {
+  border-radius: 50%;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
+}

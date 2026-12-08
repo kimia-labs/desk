@@ -1,0 +1,60 @@
+.security {
+  composes: section from "@/styles/shared.module.css";
+  height: 350px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 66px;
+}
+.sub {
+  composes: sub center from "@/styles/shared.module.css";
+}
+/* oversized Solana marks flanking the security heading, cropped by the section edges */
+.arcLeft,
+.arcRight {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.arcLeft {
+  left: -150px;
+  rotate: -12deg;
+}
+.arcRight {
+  right: -150px;
+  rotate: 12deg;
+}
+/* caption under the security copy */
+.caption {
+  margin: 30px 0 0;
+  font-family: var(--font-mono), monospace;
+  font-size: 10px;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: #8a8a8a;
+}
+
+@media (max-width: 760px) {
+  .security {
+    height: auto;
+    padding: 56px 20px 64px;
+  }
+  .sub {
+    max-width: 300px;
+  }
+  .sub br {
+    display: none;
+  }
+  /* only a sliver of each mark shows at the edges so the copy stays clear */
+  .arcLeft svg,
+  .arcRight svg {
+    width: 160px;
+    height: auto;
+  }
+  .arcLeft {
+    left: -128px;
+  }
+  .arcRight {
+    right: -128px;
+  }
+}

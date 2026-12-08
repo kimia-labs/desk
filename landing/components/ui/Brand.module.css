@@ -1,0 +1,29 @@
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+}
+/* "Desk" set to the logo's 26px height: cap height 21px (Urbanist caps are 0.7em) on the
+   wordmark's baseline, which sits 3.3px above the image bottom */
+.word {
+  font-family: var(--font-wordmark), sans-serif;
+  color: #fff; /* same white as the logo image, also in the cream-text footer */
+  font-weight: 550;
+  font-size: 27px;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  transform: translateY(-3.3px);
+  opacity: 0.95;
+  /* the logo is a downscaled raster with soft edges; a hair of blur makes live text sit with it */
+  filter: blur(0.15px);
+}
+/* footer logo is 50px tall vs the nav's 26px: the nav "Desk" sizing scaled by 50/26 */
+.large {
+  composes: brand;
+  gap: 6px;
+}
+.large .word {
+  font-size: 52px;
+  transform: translateY(-6.3px);
+  filter: blur(0.25px);
+}

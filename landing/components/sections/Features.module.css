@@ -1,0 +1,128 @@
+.intro {
+  padding-top: 50px;
+}
+
+/* bento: tall green card left, orange over blue on the right (reference at 1x) */
+.bento {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 280px 280px;
+  margin-top: 40px;
+  border-top: 1px solid var(--line);
+}
+.tall {
+  grid-row: span 2;
+}
+.bento > :nth-child(2),
+.bento > :nth-child(3) {
+  border-left: 1px solid var(--line);
+}
+.bento > :nth-child(2) {
+  border-bottom: 1px solid var(--line);
+}
+.card {
+  position: relative;
+  overflow: hidden;
+  padding: 26px 26px 0;
+}
+.card h3 {
+  position: relative;
+  z-index: 1;
+  margin: 10px 0 0;
+  font-size: 19px;
+  font-weight: 400;
+  letter-spacing: -0.3px;
+  color: #f2f2f2;
+}
+.card p {
+  position: relative;
+  z-index: 1;
+  margin: 12px 0 0;
+  max-width: 345px;
+  font-size: 12.5px;
+  line-height: 21px;
+  color: #a3a3a3;
+}
+.narrow p {
+  max-width: 215px;
+}
+/* grained colour field filling the right 52% of a small cell; art keeps cell scale */
+.fieldSide {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 52%;
+  overflow: hidden;
+}
+.art {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: auto;
+}
+.fieldSide .art {
+  left: auto;
+  right: 0;
+  width: calc(100% / 0.52);
+}
+/* grained colour field filling the tall cell's lower 72% */
+.fieldBottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 72%;
+  overflow: hidden;
+}
+/* the venue stack sits lower so the field crops its base */
+.stackArt {
+  composes: art;
+  bottom: -14px;
+}
+
+/* bento stacks: each card gets its art as a full-width block under the copy */
+@media (max-width: 1024px) {
+  .bento {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto;
+  }
+  .tall {
+    grid-row: auto;
+    height: 520px;
+  }
+  .tall .fieldBottom {
+    height: 64%;
+  }
+  .narrow {
+    height: 380px;
+  }
+  .bento > :nth-child(2),
+  .bento > :nth-child(3) {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .bento > :nth-child(2) {
+    border-bottom: 0;
+  }
+  .card p,
+  .narrow p {
+    max-width: none;
+  }
+  .fieldSide {
+    top: auto;
+    width: 100%;
+    height: 58%;
+  }
+  /* art keeps roughly its desktop size instead of stretching across a wide stacked card */
+  .fieldSide .art {
+    width: min(100%, 520px);
+  }
+  .stackArt {
+    left: 50%;
+    right: auto;
+    width: min(100%, 560px);
+    transform: translateX(-50%);
+  }
+}

@@ -1,0 +1,63 @@
+/* security keys: centred heading over three edge-to-edge cards */
+.keys {
+  composes: section from "@/styles/shared.module.css";
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 72px;
+}
+.sub {
+  composes: sub center from "@/styles/shared.module.css";
+  max-width: 520px;
+}
+.cards {
+  align-self: stretch;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  margin-top: 56px;
+  border-top: 1px solid var(--line);
+}
+.card {
+  padding: 28px 30px 34px;
+  text-align: center;
+}
+.card + .card {
+  border-left: 1px solid var(--line);
+}
+.art svg {
+  display: block;
+  width: 100%;
+  height: 170px;
+  opacity: 0.7;
+  /* pixel screen: 3px squares on a 4px grid, so the art reads as see-through pixels */
+  mask-image: linear-gradient(90deg, #000 3px, transparent 3px), linear-gradient(#000 3px, transparent 3px);
+  mask-size: 4px 4px;
+  mask-composite: intersect;
+}
+.stat {
+  margin-top: 22px;
+  font-size: 30px;
+  letter-spacing: -1px;
+  color: #fff;
+}
+.card p {
+  margin: 10px auto 0;
+  max-width: 280px;
+  font-size: 14px;
+  line-height: 22px;
+  color: #9b9b9b;
+}
+
+@media (max-width: 760px) {
+  .keys {
+    padding: 56px 20px 0;
+  }
+  .cards {
+    grid-template-columns: 1fr;
+    margin: 40px -20px 0;
+  }
+  .card + .card {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}

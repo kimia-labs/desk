@@ -1,0 +1,75 @@
+.statement {
+  composes: section from "@/styles/shared.module.css";
+  height: 475px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  justify-items: center;
+}
+.text {
+  justify-self: start;
+  padding-left: 56px;
+  max-width: 446px;
+  font-size: 23.5px;
+  line-height: 32px;
+  letter-spacing: -0.2px;
+  color: #f0f0f0;
+}
+.text p {
+  margin: 0 0 20px;
+}
+.inlineIcon {
+  display: inline-block;
+  vertical-align: -2px;
+  margin: 0 4px;
+}
+/* product name framed by four corner marks, like a viewfinder, inside body copy */
+.bracket {
+  --c: rgba(255, 255, 255, 0.7); /* corner colour */
+  --l: 7px; /* corner arm length */
+  --t: 1.5px; /* corner stroke */
+  padding: 3px 8px 5px;
+  margin: 0 3px;
+  white-space: nowrap;
+  background:
+    linear-gradient(var(--c), var(--c)) top left / var(--l) var(--t),
+    linear-gradient(var(--c), var(--c)) top left / var(--t) var(--l),
+    linear-gradient(var(--c), var(--c)) top right / var(--l) var(--t),
+    linear-gradient(var(--c), var(--c)) top right / var(--t) var(--l),
+    linear-gradient(var(--c), var(--c)) bottom left / var(--l) var(--t),
+    linear-gradient(var(--c), var(--c)) bottom left / var(--t) var(--l),
+    linear-gradient(var(--c), var(--c)) bottom right / var(--l) var(--t),
+    linear-gradient(var(--c), var(--c)) bottom right / var(--t) var(--l);
+  background-repeat: no-repeat;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+@media (max-width: 1024px) {
+  .text {
+    font-size: 20px;
+    line-height: 28px;
+    padding-left: 40px;
+  }
+  .statement > svg {
+    width: 220px;
+    height: auto;
+  }
+}
+
+@media (max-width: 760px) {
+  .statement {
+    height: auto;
+    grid-template-columns: 1fr;
+    gap: 32px;
+    padding: 48px 20px;
+  }
+  .text {
+    padding-left: 0;
+    font-size: 19px;
+    line-height: 27px;
+  }
+  .statement > svg {
+    width: 180px;
+  }
+}
