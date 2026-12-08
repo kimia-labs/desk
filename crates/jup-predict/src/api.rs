@@ -61,7 +61,10 @@ pub(crate) fn parse_events(v: &Value, now_ms: i64) -> Vec<ParsedEvent> {
 fn parse_event(e: &Value, now_ms: i64) -> Option<ParsedEvent> {
     let id = s(&e["eventId"])?;
     let title = s(&e["metadata"]["title"]).unwrap_or_else(|| id.clone());
-    let raw = e["markets"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let raw = e["markets"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let multi = raw.len() > 1;
     let (mut markets, mut tickers, mut outcomes) = (vec![], vec![], vec![]);
     let mut ends_at = 0i64;
@@ -78,18 +81,26 @@ fn parse_event(e: &Value, now_ms: i64) -> Option<ParsedEvent> {
             venue: V,
             kind: MarketKind::Prediction,
             symbol: market_id.clone(),
-            name: if multi { format!("{title} — {mtitle}") } else { title.clone() },
+            name: if multi {
+                format!("{title} — {mtitle}")
+            } else {
+                title.clone()
+            },
             decimals: 3,
             tick: 0.001,
             lot: None,
             min_size: None,
             max_leverage: None,
             event_id: Some(id.clone()),
+            isolated_only: false,
         });
         tickers.extend(parse_ticker(m, now_ms));
         outcomes.push(PredictionOutcome { market_id, label });
     }
-    let source = raw.first().and_then(|m| s(&m["provider"])).unwrap_or_else(|| "polymarket".into());
+    let source = raw
+        .first()
+        .and_then(|m| s(&m["provider"]))
+        .unwrap_or_else(|| "polymarket".into());
     Some(ParsedEvent {
         event: PredictionEvent {
             id,
@@ -106,7 +117,7 @@ fn parse_event(e: &Value, now_ms: i64) -> Option<ParsedEvent> {
 }
 
 /// Market (from `/markets/{id}` or nested in an event) → Ticker. `last` = Yes mid (0–1).
-/// 24h change/high/low/volume are not provided per market: zeros / `last`.
+/// 24h change not provided per market: 0; high/low/volume: None.
 /// (`pricing.volume` is lifetime volume, probed in USD not µUSD, so not used as 24h.)
 pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
     let id = s(&m["marketId"])?;
@@ -122,7 +133,7 @@ pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
         change24h: 0.0,
         high24h: None,
         low24h: None,
-        volume24h: 0.0,
+        volume24h: None,
         open_interest_usd: None,
         funding_long: None,
         funding_short: None,
@@ -135,10 +146,18 @@ pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
 pub(crate) fn parse_book(v: &Value, now_ms: i64) -> Book {
     let yes = side_levels(&v["yes_dollars"], &v["yes"]);
     let no = side_levels(&v["no_dollars"], &v["no"]);
-    let lvl = |p: Decimal, size: f64| Level { price: f64::try_from(p).unwrap_or(0.0), size, venue: V };
+    let lvl = |p: Decimal, size: f64| Level {
+        price: f64::try_from(p).unwrap_or(0.0),
+        size,
+        venue: V,
+    };
     Book {
         bids: yes.into_iter().rev().map(|(p, s)| lvl(p, s)).collect(),
-        asks: no.into_iter().rev().map(|(p, s)| lvl(Decimal::ONE - p, s)).collect(),
+        asks: no
+            .into_iter()
+            .rev()
+            .map(|(p, s)| lvl(Decimal::ONE - p, s))
+            .collect(),
         updated_at: now_ms,
     }
 }
@@ -147,7 +166,10 @@ fn side_levels(dollars: &Value, cents: &Value) -> BTreeMap<Decimal, f64> {
     let mut out = BTreeMap::new();
     let (rows, scale) = match dollars.as_array() {
         Some(a) => (a.as_slice(), Decimal::ONE),
-        None => (cents.as_array().map(Vec::as_slice).unwrap_or_default(), Decimal::ONE_HUNDRED),
+        None => (
+            cents.as_array().map(Vec::as_slice).unwrap_or_default(),
+            Decimal::ONE_HUNDRED,
+        ),
     };
     for r in rows {
         let price = match &r[0] {
@@ -188,7 +210,12 @@ pub(crate) fn forecast_candles(v: &Value, step: i64, from: i64, to: i64) -> Vec<
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .filter_map(|p| Some((num(&p["end_period_ts"])? as i64, num(&p["numerical_forecast"])? / 100.0)))
+        .filter_map(|p| {
+            Some((
+                num(&p["end_period_ts"])? as i64,
+                num(&p["numerical_forecast"])? / 100.0,
+            ))
+        })
         .filter(|(t, _)| (from..=to).contains(t))
         .collect();
     pts.sort_by_key(|p| p.0);
@@ -201,7 +228,14 @@ pub(crate) fn forecast_candles(v: &Value, step: i64, from: i64, to: i64) -> Vec<
                 c.low = c.low.min(p);
                 c.close = p;
             }
-            _ => out.push(Candle { time: bucket, open: p, high: p, low: p, close: p, volume: 0.0 }),
+            _ => out.push(Candle {
+                time: bucket,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                volume: 0.0,
+            }),
         }
     }
     out
@@ -263,7 +297,9 @@ fn parse_position(p: &Value) -> Option<PredictPosition> {
         });
     let value = micro(&p["valueUsd"]).unwrap_or(size * mark);
     let cost = micro(&p["totalCostUsd"]).unwrap_or(size * entry);
-    let u_pnl = micro(&p["pnlUsdAfterFees"]).or_else(|| micro(&p["pnlUsd"])).unwrap_or(value - cost);
+    let u_pnl = micro(&p["pnlUsdAfterFees"])
+        .or_else(|| micro(&p["pnlUsd"]))
+        .unwrap_or(value - cost);
     Some(PredictPosition {
         position: Position {
             venue: V,
@@ -313,7 +349,11 @@ pub(crate) fn parse_orders(v: &Value) -> Vec<PendingOrder> {
                 Some(PendingOrder {
                     order_pubkey: s(&o["pubkey"]).or_else(|| s(&o["orderPubkey"]))?,
                     market_id: s(&o["marketMetadata"]["marketId"]).or_else(|| s(&o["marketId"]))?,
-                    side: if o["isYes"].as_bool()? { Side::Yes } else { Side::No },
+                    side: if o["isYes"].as_bool()? {
+                        Side::Yes
+                    } else {
+                        Side::No
+                    },
                     is_buy: o["isBuy"].as_bool()?,
                     contracts: num(&o["contractsMicro"]).unwrap_or(0.0) / 1e6,
                     created_at: num(&o["createdAt"]).map(|t| t as i64),
@@ -345,8 +385,13 @@ pub(crate) fn parse_order_status(v: &Value, client_id: &str) -> OrderResult {
         .as_array()
         .and_then(|h| h.iter().rev().find(|e| e["fillInfo"].is_object()))
         .map(|e| &e["fillInfo"]);
-    let filled_size = fill.and_then(|f| num(&f["filledContractsMicro"])).unwrap_or(0.0) / 1e6;
-    let avg_price = fill.and_then(|f| micro(&f["avgFillPriceUsd"])).filter(|p| *p > 0.0);
+    let filled_size = fill
+        .and_then(|f| num(&f["filledContractsMicro"]))
+        .unwrap_or(0.0)
+        / 1e6;
+    let avg_price = fill
+        .and_then(|f| micro(&f["avgFillPriceUsd"]))
+        .filter(|p| *p > 0.0);
     let closed = v["latestEventType"].as_str() == Some("order_closed");
     OrderResult {
         client_id: client_id.into(),
@@ -355,7 +400,11 @@ pub(crate) fn parse_order_status(v: &Value, client_id: &str) -> OrderResult {
         filled_size,
         avg_price,
         tx_signature: s(&v["latestSignature"]),
-        message: Some(if closed { format!("{raw} (closed)") } else { raw }),
+        message: Some(if closed {
+            format!("{raw} (closed)")
+        } else {
+            raw
+        }),
     }
 }
 
@@ -370,9 +419,11 @@ pub(crate) struct Built {
 }
 
 pub(crate) fn parse_built(v: &Value) -> Result<Built> {
-    let tx_b64 = s(&v["transaction"]).ok_or_else(|| Error::Decode("build: no transaction".into()))?;
+    let tx_b64 =
+        s(&v["transaction"]).ok_or_else(|| Error::Decode("build: no transaction".into()))?;
     let last_valid_block_height = num(&v["txMeta"]["lastValidBlockHeight"])
-        .ok_or_else(|| Error::Decode("build: no txMeta.lastValidBlockHeight".into()))? as u64;
+        .ok_or_else(|| Error::Decode("build: no txMeta.lastValidBlockHeight".into()))?
+        as u64;
     Ok(Built {
         tx_b64,
         last_valid_block_height,
@@ -386,7 +437,10 @@ pub(crate) fn parse_built(v: &Value) -> Result<Built> {
 pub fn gamma_id(jup_id: &str) -> Option<&str> {
     let rest = jup_id.strip_prefix("POLY-")?;
     let n = rest.split('-').next()?;
-    n.bytes().all(|b| b.is_ascii_digit()).then_some(n).filter(|n| !n.is_empty())
+    n.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then_some(n)
+        .filter(|n| !n.is_empty())
 }
 
 #[cfg(test)]
@@ -434,7 +488,11 @@ mod tests {
         assert!((t.last - 0.97).abs() < 1e-9);
         assert!(parse_ticker(&serde_json::json!({"marketId":"x","pricing":null}), 1).is_none());
         // numeric strings accepted
-        let t = parse_ticker(&serde_json::json!({"marketId":"x","pricing":{"buyYesPriceUsd":"500000"}}), 1).unwrap();
+        let t = parse_ticker(
+            &serde_json::json!({"marketId":"x","pricing":{"buyYesPriceUsd":"500000"}}),
+            1,
+        )
+        .unwrap();
         assert_eq!(t.last, 0.5);
     }
 
@@ -442,10 +500,16 @@ mod tests {
     fn book_parse() {
         let b = parse_book(&fx("orderbook.json"), 3);
         // yes bids: 0.967 / 0.968 / 0.969 (+dup aggregated); best first
-        assert_eq!(b.bids.iter().map(|l| l.price).collect::<Vec<_>>(), vec![0.969, 0.968, 0.967]);
+        assert_eq!(
+            b.bids.iter().map(|l| l.price).collect::<Vec<_>>(),
+            vec![0.969, 0.968, 0.967]
+        );
         assert!((b.bids[0].size - (35_831.3 + 100.0)).abs() < 1e-6);
         // asks = 1 - no bids (0.029, 0.028, 0.027) → 0.971, 0.972, 0.973
-        assert_eq!(b.asks.iter().map(|l| l.price).collect::<Vec<_>>(), vec![0.971, 0.972, 0.973]);
+        assert_eq!(
+            b.asks.iter().map(|l| l.price).collect::<Vec<_>>(),
+            vec![0.971, 0.972, 0.973]
+        );
         assert_eq!(b.asks[0].size, 14_454.99);
         assert_eq!(b.updated_at, 3);
         // null / 502-ish body → empty
@@ -464,7 +528,10 @@ mod tests {
         // points at 1796048100(+13s), +312s, +600s → bucket 1796048100; +900s → next bucket
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].time, 1_796_048_100);
-        assert_eq!((c[0].open, c[0].high, c[0].low, c[0].close), (0.9615, 0.97, 0.95, 0.96));
+        assert_eq!(
+            (c[0].open, c[0].high, c[0].low, c[0].close),
+            (0.9615, 0.97, 0.95, 0.96)
+        );
         assert_eq!(c[1].open, 0.9);
         assert_eq!(c[0].volume, 0.0);
         assert_eq!(forecast_candles(&v, 900, 1_796_049_000, i64::MAX).len(), 1);
@@ -490,7 +557,10 @@ mod tests {
         assert!(!open.claimable);
         let priced = &ps[1];
         assert_eq!(priced.position.side, Side::No);
-        assert_eq!(priced.position.symbol, "POLY-555", "metadata marketId beats hash");
+        assert_eq!(
+            priced.position.symbol, "POLY-555",
+            "metadata marketId beats hash"
+        );
         assert_eq!(priced.position.mark, 0.46);
         assert_eq!(priced.position.equity_usd, 117.254);
         assert_eq!(priced.position.u_pnl, -1.5, "pnlUsdAfterFees preferred");
@@ -509,7 +579,10 @@ mod tests {
         assert_eq!(r.status, OrderStatus::PartiallyFilled);
         assert_eq!(r.filled_size, 58.12);
         assert_eq!(r.avg_price, Some(0.08));
-        assert_eq!(r.venue_order_id.as_deref(), Some("ELqr4QiefocbfzsA7SsAtLJQsLLarxQT8pUTawQBVm1x"));
+        assert_eq!(
+            r.venue_order_id.as_deref(),
+            Some("ELqr4QiefocbfzsA7SsAtLJQsLLarxQT8pUTawQBVm1x")
+        );
         assert_eq!(r.message.as_deref(), Some("partially_filled (closed)"));
         let p = parse_order_status(&serde_json::json!({"status":"created","history":[]}), "c");
         assert_eq!(p.status, OrderStatus::Pending);
@@ -540,7 +613,10 @@ mod tests {
     fn built_parse() {
         let b = parse_built(&fx("order_build.json")).unwrap();
         assert_eq!(b.last_valid_block_height, 400_000_150);
-        assert_eq!(b.order_pubkey.as_deref(), Some("ELqr4QiefocbfzsA7SsAtLJQsLLarxQT8pUTawQBVm1x"));
+        assert_eq!(
+            b.order_pubkey.as_deref(),
+            Some("ELqr4QiefocbfzsA7SsAtLJQsLLarxQT8pUTawQBVm1x")
+        );
         assert_eq!(b.context, Some(serde_json::json!({"type":"create_order"})));
         assert!(parse_built(&serde_json::json!({"transaction":"AA=="})).is_err());
     }

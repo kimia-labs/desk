@@ -1,6 +1,8 @@
 //! Shapes that cross the IPC boundary and are not in desk-model.
 
-use desk_model::{Book, Candle, Desk, Error, Event, Ticker, VenueAccount, VenueId, VenueStatus};
+use desk_model::{
+    Book, Candle, Desk, Error, Event, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
+};
 use desk_signer::TouchIdMode;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -44,7 +46,9 @@ impl From<Error> for ErrorDto {
             Error::Network(_) => (ErrorKind::Network, None, None),
             Error::Timeout => (ErrorKind::Timeout, None, None),
             Error::Http { status, .. } => (ErrorKind::Http, Some(status.to_string()), None),
-            Error::RateLimited { retry_after_ms } => (ErrorKind::RateLimited, None, Some(retry_after_ms)),
+            Error::RateLimited { retry_after_ms } => {
+                (ErrorKind::RateLimited, None, Some(retry_after_ms))
+            }
             Error::Rejected { code, .. } => (ErrorKind::Rejected, Some(code), None),
             Error::GeoBlocked => (ErrorKind::GeoBlocked, None, None),
             Error::NotOnboarded => (ErrorKind::NotOnboarded, None, None),
@@ -54,7 +58,12 @@ impl From<Error> for ErrorDto {
             Error::Unknown(_) => (ErrorKind::Unknown, None, None),
             Error::Other(_) => (ErrorKind::Other, None, None),
         };
-        Self { kind, message, code, retry_after_ms }
+        Self {
+            kind,
+            message,
+            code,
+            retry_after_ms,
+        }
     }
 }
 
@@ -86,7 +95,9 @@ pub struct WalletStatus {
 pub enum SecurityMode {
     EveryTrade,
     /// 1..=60; the UI offers 5 / 15 / 60.
-    Window { minutes: u32 },
+    Window {
+        minutes: u32,
+    },
 }
 
 impl From<TouchIdMode> for SecurityMode {
@@ -127,7 +138,10 @@ pub enum BookVenue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Sub {
-    Ticker { venue: VenueId, symbol: String },
+    Ticker {
+        venue: VenueId,
+        symbol: String,
+    },
     /// `venue: "merged"` emits book events with `marketId = "merged:{symbol}"`.
     /// `depth` (default 50) and `venues` (default all perp venues) apply to merged only.
     Book {
@@ -141,7 +155,16 @@ pub enum Sub {
         venues: Option<Vec<VenueId>>,
     },
     /// `interval`: "1m" "5m" "15m" "1h" "4h" "1d".
-    Candles { venue: VenueId, symbol: String, interval: String },
+    Candles {
+        venue: VenueId,
+        symbol: String,
+        interval: String,
+    },
+    /// Public prints. Perp venues only.
+    Trades {
+        venue: VenueId,
+        symbol: String,
+    },
 }
 
 /// Stream message. JSON: `{"type": "...", "data": ...}`.
@@ -152,6 +175,8 @@ pub enum StreamEvent {
     /// Full snapshot. `marketId` = "{venue}:{symbol}" or "merged:{symbol}".
     Book(BookUpdate),
     Candle(CandleUpdate),
+    /// New prints, oldest first.
+    Trades(TradesUpdate),
     Account(VenueAccount),
     Status(StatusUpdate),
     /// Sent on `stream_open` and whenever any venue's account or status changes.
@@ -175,6 +200,13 @@ pub struct CandleUpdate {
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
+pub struct TradesUpdate {
+    pub market_id: String,
+    pub trades: Vec<Trade>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct StatusUpdate {
     pub venue: VenueId,
     pub status: VenueStatus,
@@ -185,7 +217,16 @@ impl From<Event> for StreamEvent {
         match e {
             Event::Ticker(t) => Self::Ticker(t),
             Event::Book { market_id, book } => Self::Book(BookUpdate { market_id, book }),
-            Event::Candle { market_id, interval, candle } => Self::Candle(CandleUpdate { market_id, interval, candle }),
+            Event::Candle {
+                market_id,
+                interval,
+                candle,
+            } => Self::Candle(CandleUpdate {
+                market_id,
+                interval,
+                candle,
+            }),
+            Event::Trades { market_id, trades } => Self::Trades(TradesUpdate { market_id, trades }),
             Event::Account(a) => Self::Account(a),
             Event::Status { venue, status } => Self::Status(StatusUpdate { venue, status }),
         }

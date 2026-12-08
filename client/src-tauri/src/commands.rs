@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use desk_model::{
-    Book, Candle, Desk, Market, OrderRequest, OrderResult, PredictionEvent, Ticker, VenueAccount, VenueId,
+    Book, CalendarEvent, Candle, Decimal, Desk, Fill, Market, NewsItem, OrderRequest, OrderResult,
+    PredictionEvent, Ticker, VenueAccount, VenueId,
 };
+use desk_news::News;
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -49,13 +51,45 @@ pub async fn book(app: S<'_>, venue: VenueId, symbol: String) -> R<Book> {
 }
 
 #[tauri::command]
-pub async fn candles(app: S<'_>, venue: VenueId, symbol: String, interval: String, from: i64, to: i64) -> R<Vec<Candle>> {
+pub async fn candles(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    interval: String,
+    from: i64,
+    to: i64,
+) -> R<Vec<Candle>> {
     Ok(app.candles(venue, &symbol, &interval, from, to).await?)
+}
+
+#[tauri::command]
+pub fn news(news: State<'_, Arc<News>>, coin: Option<String>) -> Vec<NewsItem> {
+    news.news(coin.as_deref())
+}
+
+/// `from`/`to`: unix ms.
+#[tauri::command]
+pub async fn calendar(
+    app: S<'_>,
+    news: State<'_, Arc<News>>,
+    from: i64,
+    to: i64,
+) -> R<Vec<CalendarEvent>> {
+    let predictions = app.events().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "calendar: prediction events failed");
+        vec![]
+    });
+    Ok(news.calendar(from, to, &predictions).await)
 }
 
 #[tauri::command]
 pub async fn account(app: S<'_>, venue: VenueId) -> R<VenueAccount> {
     Ok(app.account(venue).await?)
+}
+
+#[tauri::command]
+pub async fn fills(app: S<'_>, venue: VenueId) -> R<Vec<Fill>> {
+    Ok(app.fills(venue).await?)
 }
 
 #[tauri::command]
@@ -69,7 +103,12 @@ pub async fn place_order(app: S<'_>, venue: VenueId, req: OrderRequest) -> R<Ord
 }
 
 #[tauri::command]
-pub async fn cancel_order(app: S<'_>, venue: VenueId, symbol: String, venue_order_id: String) -> R<()> {
+pub async fn cancel_order(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    venue_order_id: String,
+) -> R<()> {
     Ok(app.cancel_order(venue, &symbol, &venue_order_id).await?)
 }
 
@@ -123,9 +162,31 @@ pub async fn phoenix_register(app: S<'_>) -> R<String> {
     Ok(app.phoenix_register().await?)
 }
 
+/// `asset` = "USDC" | "SOL"; `amount` is a decimal string. Returns the tx signature.
+#[tauri::command]
+pub async fn phoenix_deposit(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+    Ok(app.phoenix_funds(true, &asset, amount).await?)
+}
+
+#[tauri::command]
+pub async fn phoenix_withdraw(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+    Ok(app.phoenix_funds(false, &asset, amount).await?)
+}
+
 #[tauri::command]
 pub async fn pacifica_bind_agent(app: S<'_>) -> R<WalletStatus> {
     Ok(app.pacifica_bind_agent().await?)
+}
+
+#[tauri::command]
+pub async fn pacifica_claim_access(app: S<'_>, code: String) -> R<()> {
+    Ok(app.pacifica_claim_access(&code).await?)
+}
+
+/// `amount`: USDC decimal string.
+#[tauri::command]
+pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
+    Ok(app.pacifica_withdraw(amount).await?)
 }
 
 #[tauri::command]

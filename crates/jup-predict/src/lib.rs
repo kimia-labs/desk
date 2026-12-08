@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OrderKind, OrderRequest, OrderResult, OrderSide,
-    OrderStatus, PredictionEvent, Pubkey, Result, Side, SignPurpose, Signer, Size, Subscription,
-    Ticker, Venue, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Event, Market, OpenOrder, OrderKind, OrderRequest, OrderResult,
+    OrderSide, OrderStatus, PredictionEvent, Pubkey, Result, Side, SignPurpose, Signer, Size,
+    Subscription, Ticker, Venue, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::RoundingStrategy::ToZero;
 use rust_decimal::prelude::ToPrimitive;
@@ -31,8 +31,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-pub use api::{PendingOrder, PredictPosition, gamma_id};
 use api::{Built, ParsedEvent, s};
+pub use api::{PendingOrder, PredictPosition, gamma_id};
 use http::{Http, Prio, now_ms};
 use rpc::{Rpc, TokenState};
 use track::{Track, Tracks};
@@ -72,11 +72,18 @@ pub struct Config {
 
 impl Config {
     pub fn new(rpc_url: impl Into<String>) -> Self {
-        Self { base_url: DEFAULT_BASE_URL.into(), api_key: None, rpc_url: rpc_url.into(), max_rps: None, state_dir: None }
+        Self {
+            base_url: DEFAULT_BASE_URL.into(),
+            api_key: None,
+            rpc_url: rpc_url.into(),
+            max_rps: None,
+            state_dir: None,
+        }
     }
 
     pub fn rps(&self) -> f64 {
-        self.max_rps.unwrap_or(if self.api_key.is_some() { 1.0 } else { 0.5 })
+        self.max_rps
+            .unwrap_or(if self.api_key.is_some() { 1.0 } else { 0.5 })
     }
 }
 
@@ -104,11 +111,20 @@ pub struct JupPredict {
 }
 
 fn rejected(code: &str, message: impl Into<String>) -> Error {
-    Error::Rejected { code: code.into(), message: message.into() }
+    Error::Rejected {
+        code: code.into(),
+        message: message.into(),
+    }
 }
 
 /// See `JupPredict::guard`. `post[0]` = wallet, `post[1..]` pair with `pre`.
-fn check_post_state(owner: &str, pre_lamports: u64, pre: &[TokenState], post: &[Value], max_stable_out: u64) -> Result<()> {
+fn check_post_state(
+    owner: &str,
+    pre_lamports: u64,
+    pre: &[TokenState],
+    post: &[Value],
+    max_stable_out: u64,
+) -> Result<()> {
     let fail = |m: String| Err(rejected("tx_guard", m));
     let wallet = &post[0];
     let data_empty = match &wallet["data"] {
@@ -117,7 +133,10 @@ fn check_post_state(owner: &str, pre_lamports: u64, pre: &[TokenState], post: &[
         _ => false,
     };
     if wallet["owner"].as_str() != Some(tx::SYSTEM_PROGRAM) || !data_empty {
-        return fail(format!("tx would reassign the wallet (owner {})", wallet["owner"]));
+        return fail(format!(
+            "tx would reassign the wallet (owner {})",
+            wallet["owner"]
+        ));
     }
     let sol_out = pre_lamports.saturating_sub(rpc::lamports_of(wallet));
     if sol_out > MAX_LAMPORTS_OUT {
@@ -132,9 +151,13 @@ fn check_post_state(owner: &str, pre_lamports: u64, pre: &[TokenState], post: &[
                 || a.delegated_amount > before.delegated_amount
                 || a.close_authority != before.close_authority)
         {
-            return fail(format!("tx would change authority of a {} token account", before.mint));
+            return fail(format!(
+                "tx would change authority of a {} token account",
+                before.mint
+            ));
         }
-        *out_by_mint.entry(&before.mint).or_default() += before.amount as i128 - after.map_or(0, |a| a.amount) as i128;
+        *out_by_mint.entry(&before.mint).or_default() +=
+            before.amount as i128 - after.map_or(0, |a| a.amount) as i128;
     }
     let mut stable_out = 0i128;
     for (mint, out) in out_by_mint {
@@ -145,7 +168,11 @@ fn check_post_state(owner: &str, pre_lamports: u64, pre: &[TokenState], post: &[
         }
     }
     if stable_out > max_stable_out as i128 {
-        return fail(format!("tx would take {} USD; allowed {} USD", stable_out as f64 / 1e6, max_stable_out as f64 / 1e6));
+        return fail(format!(
+            "tx would take {} USD; allowed {} USD",
+            stable_out as f64 / 1e6,
+            max_stable_out as f64 / 1e6
+        ));
     }
     Ok(())
 }
@@ -170,7 +197,11 @@ impl JupPredict {
     /// that wins the refresh. Empty → callers wait for the one in-flight load. The data lock is
     /// never held across a fetch.
     async fn cached_events(&self) -> Result<Arc<Vec<ParsedEvent>>> {
-        let fresh = |c: &EventCache| c.as_ref().filter(|(at, _)| at.elapsed() < self.events_ttl()).map(|(_, ev)| ev.clone());
+        let fresh = |c: &EventCache| {
+            c.as_ref()
+                .filter(|(at, _)| at.elapsed() < self.events_ttl())
+                .map(|(_, ev)| ev.clone())
+        };
         let cur = self.events.lock().unwrap().clone();
         if let Some(ev) = fresh(&cur) {
             return Ok(ev);
@@ -235,16 +266,25 @@ impl JupPredict {
 
     /// Fresh quote for one market (`GET /markets/{id}`); re-fetch right before building an order.
     pub async fn ticker(&self, symbol: &str) -> Result<Ticker> {
-        let v = self.http.get(Prio::Market, &format!("/markets/{symbol}"), &[]).await?;
-        api::parse_ticker(&v, now_ms()).ok_or_else(|| Error::Decode(format!("market {symbol}: no pricing")))
+        let v = self
+            .http
+            .get(Prio::Market, &format!("/markets/{symbol}"), &[])
+            .await?;
+        api::parse_ticker(&v, now_ms())
+            .ok_or_else(|| Error::Decode(format!("market {symbol}: no pricing")))
     }
 
     /// All positions of `owner`, with claimable / position pubkey details.
     pub async fn positions(&self, owner: &Pubkey) -> Result<Vec<PredictPosition>> {
-        self.positions_q(Prio::Account, &[("ownerPubkey", owner.to_string())]).await
+        self.positions_q(Prio::Account, &[("ownerPubkey", owner.to_string())])
+            .await
     }
 
-    async fn positions_q(&self, prio: Prio, filter: &[(&str, String)]) -> Result<Vec<PredictPosition>> {
+    async fn positions_q(
+        &self,
+        prio: Prio,
+        filter: &[(&str, String)],
+    ) -> Result<Vec<PredictPosition>> {
         let mut out = vec![];
         for page in 0..10 {
             let mut q = filter.to_vec();
@@ -261,15 +301,31 @@ impl JupPredict {
 
     /// Orders whose account still exists (= pending; no cancel exists, keepers close them).
     pub async fn pending_orders(&self, owner: &Pubkey) -> Result<Vec<PendingOrder>> {
-        let v = self.http.get(Prio::Account, "/orders", &[("ownerPubkey", owner.to_string())]).await?;
+        let v = self
+            .http
+            .get(
+                Prio::Account,
+                "/orders",
+                &[("ownerPubkey", owner.to_string())],
+            )
+            .await?;
         Ok(api::parse_orders(&v))
     }
 
     /// Claim a resolved winning position ($1/contract from the vault). `Ok(None)` when the API
     /// returns no tx ("no claim required" / already auto-claimed by the keeper).
-    pub async fn claim(&self, position_pubkey: &str, signer: &dyn Signer) -> Result<Option<String>> {
-        let guard = Guard { max_stable_out: 0, min_lamports: MIN_LAMPORTS_OTHER };
-        let r = self.submit(&Build::Claim(position_pubkey.into()), signer, guard, None).await?;
+    pub async fn claim(
+        &self,
+        position_pubkey: &str,
+        signer: &dyn Signer,
+    ) -> Result<Option<String>> {
+        let guard = Guard {
+            max_stable_out: 0,
+            min_lamports: MIN_LAMPORTS_OTHER,
+        };
+        let r = self
+            .submit(&Build::Claim(position_pubkey.into()), signer, guard, None)
+            .await?;
         Ok(r.map(|(_, sig)| sig))
     }
 
@@ -278,10 +334,18 @@ impl JupPredict {
         let is_yes = match req.outcome {
             Some(Side::Yes) => true,
             Some(Side::No) => false,
-            _ => return Err(rejected("outcome_required", "prediction orders need outcome yes or no")),
+            _ => {
+                return Err(rejected(
+                    "outcome_required",
+                    "prediction orders need outcome yes or no",
+                ));
+            }
         };
         if !matches!(req.kind, OrderKind::Market { .. }) {
-            return Err(rejected("market_only", "Jupiter Prediction supports market orders only"));
+            return Err(rejected(
+                "market_only",
+                "Jupiter Prediction supports market orders only",
+            ));
         }
         let to_micro = |d: Decimal| (d * Decimal::from(1_000_000)).trunc().to_u64();
         match (req.side, &req.size) {
@@ -291,36 +355,71 @@ impl JupPredict {
                 if usd < MIN_BUY_USD {
                     return Err(rejected("min_order", "Minimum order is $5"));
                 }
-                let amount = to_micro(usd).ok_or_else(|| rejected("bad_size", "amount out of range"))?;
+                let amount =
+                    to_micro(usd).ok_or_else(|| rejected("bad_size", "amount out of range"))?;
                 let body = json!({"ownerPubkey": owner.to_string(), "marketId": req.symbol, "isYes": is_yes,
                     "isBuy": true, "depositAmount": amount.to_string(), "depositMint": USDC_MINT});
-                Ok((body, Guard { max_stable_out: amount, min_lamports: MIN_LAMPORTS_BUY }))
+                Ok((
+                    body,
+                    Guard {
+                        max_stable_out: amount,
+                        min_lamports: MIN_LAMPORTS_BUY,
+                    },
+                ))
             }
             (OrderSide::Sell, Size::Base(shares)) => {
                 // Fills floor to 0.01 contract; round down so we never sell more than asked.
                 let shares = shares.round_dp_with_strategy(2, ToZero);
-                let micro = to_micro(shares).filter(|m| *m > 0).ok_or_else(|| rejected("bad_size", "sell size rounds to 0 shares"))?;
-                let filter = [("ownerPubkey", owner.to_string()), ("marketId", req.symbol.clone()), ("isYes", is_yes.to_string())];
+                let micro = to_micro(shares)
+                    .filter(|m| *m > 0)
+                    .ok_or_else(|| rejected("bad_size", "sell size rounds to 0 shares"))?;
+                let filter = [
+                    ("ownerPubkey", owner.to_string()),
+                    ("marketId", req.symbol.clone()),
+                    ("isYes", is_yes.to_string()),
+                ];
                 let pos = self
                     .positions_q(Prio::Trade, &filter)
                     .await?
                     .into_iter()
-                    .find(|p| p.position.symbol == req.symbol && (p.position.side == Side::Yes) == is_yes)
-                    .ok_or_else(|| rejected("no_position", "no position to sell in this market/outcome"))?;
+                    .find(|p| {
+                        p.position.symbol == req.symbol && (p.position.side == Side::Yes) == is_yes
+                    })
+                    .ok_or_else(|| {
+                        rejected("no_position", "no position to sell in this market/outcome")
+                    })?;
                 if micro > pos.contracts_micro {
-                    return Err(rejected("exceeds_position", format!("position holds {} shares", pos.position.size)));
+                    return Err(rejected(
+                        "exceeds_position",
+                        format!("position holds {} shares", pos.position.size),
+                    ));
                 }
                 let body = json!({"ownerPubkey": owner.to_string(), "positionPubkey": pos.pubkey, "isYes": is_yes,
                     "isBuy": false, "contractsMicro": micro.to_string()});
-                Ok((body, Guard { max_stable_out: 0, min_lamports: MIN_LAMPORTS_OTHER }))
+                Ok((
+                    body,
+                    Guard {
+                        max_stable_out: 0,
+                        min_lamports: MIN_LAMPORTS_OTHER,
+                    },
+                ))
             }
-            _ => Err(rejected("bad_size", "buys are sized in USD, sells in shares")),
+            _ => Err(rejected(
+                "bad_size",
+                "buys are sized in USD, sells in shares",
+            )),
         }
     }
 
     /// Build → verify → simulate guard → sign user slot → (rebuild once if expired) → send.
     /// `Ok(None)` only when the build response carries no transaction.
-    async fn submit(&self, build: &Build, signer: &dyn Signer, guard: Guard, client_id: Option<&str>) -> Result<Option<(Built, String)>> {
+    async fn submit(
+        &self,
+        build: &Build,
+        signer: &dyn Signer,
+        guard: Guard,
+        client_id: Option<&str>,
+    ) -> Result<Option<(Built, String)>> {
         let owner = signer.pubkey();
         let mut attempt = 0;
         loop {
@@ -328,7 +427,13 @@ impl JupPredict {
             let v = match build {
                 Build::Order(body) => self.http.post(Prio::Trade, "/orders", body).await?,
                 Build::Claim(pk) => {
-                    self.http.post(Prio::Trade, &format!("/positions/{pk}/claim"), &json!({"ownerPubkey": owner.to_string()})).await?
+                    self.http
+                        .post(
+                            Prio::Trade,
+                            &format!("/positions/{pk}/claim"),
+                            &json!({"ownerPubkey": owner.to_string()}),
+                        )
+                        .await?
                 }
             };
             if s(&v["transaction"]).is_none() && matches!(build, Build::Claim(_)) {
@@ -346,7 +451,10 @@ impl JupPredict {
                     tracing::warn!("jup-predict: blockhash expired before send, rebuilding once");
                     continue;
                 }
-                return Err(rejected("blockhash_expired", "transaction expired before it could be sent; try again"));
+                return Err(rejected(
+                    "blockhash_expired",
+                    "transaction expired before it could be sent; try again",
+                ));
             }
             // Record THIS attempt's order + signature durably before anything leaves the machine.
             if let Some(cid) = client_id {
@@ -374,7 +482,13 @@ impl JupPredict {
         let owner_s = owner.to_string();
         let lamports = self.rpc.lamports(&owner_s).await?;
         if lamports < g.min_lamports {
-            return Err(rejected("insufficient_sol", format!("need at least {} SOL for fees and rent", g.min_lamports as f64 / 1e9)));
+            return Err(rejected(
+                "insufficient_sol",
+                format!(
+                    "need at least {} SOL for fees and rent",
+                    g.min_lamports as f64 / 1e9
+                ),
+            ));
         }
         let mut addrs = vec![owner_s.clone()];
         let mut pre = vec![];
@@ -395,21 +509,38 @@ impl JupPredict {
             return self.send_rpc(tx, built.last_valid_block_height).await;
         };
         let body = json!({"signedTransaction": tx.to_b64(), "context": ctx});
-        match self.http.post_timeout(Prio::Trade, "/execute", &body, http::EXECUTE_TIMEOUT).await {
+        match self
+            .http
+            .post_timeout(Prio::Trade, "/execute", &body, http::EXECUTE_TIMEOUT)
+            .await
+        {
             Ok(v) => match v["status"].as_str() {
                 Some("Success") => Ok(s(&v["signature"]).unwrap_or(sig)),
-                Some("Failed") => Err(rejected("execute_failed", v["error"].as_str().unwrap_or("execution failed"))),
-                _ => Err(Error::Unknown(format!("execute: unexpected response {v}; tx {sig}"))),
+                Some("Failed") => Err(rejected(
+                    "execute_failed",
+                    v["error"].as_str().unwrap_or("execution failed"),
+                )),
+                _ => Err(Error::Unknown(format!(
+                    "execute: unexpected response {v}; tx {sig}"
+                ))),
             },
             // Request refused before processing: safe to report as-is.
-            Err(e @ (Error::Rejected { .. } | Error::GeoBlocked | Error::Auth(_) | Error::RateLimited { .. })) => Err(e),
+            Err(
+                e @ (Error::Rejected { .. }
+                | Error::GeoBlocked
+                | Error::Auth(_)
+                | Error::RateLimited { .. }),
+            ) => Err(e),
             Err(e) => Err(Error::Unknown(format!("execute: {e}; tx {sig}"))),
         }
     }
 
     async fn send_rpc(&self, tx: &Tx, last_valid: u64) -> Result<String> {
         let (b64, sig) = (tx.to_b64(), tx.signature_b58());
-        self.rpc.send(&b64).await.map_err(|e| Error::Unknown(format!("send: {e}; tx {sig}")))?;
+        self.rpc
+            .send(&b64)
+            .await
+            .map_err(|e| Error::Unknown(format!("send: {e}; tx {sig}")))?;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_secs(2)).await;
             match self.rpc.signature_status(&sig).await {
@@ -419,7 +550,10 @@ impl JupPredict {
                     if self.rpc.block_height().await.is_ok_and(|h| h > last_valid)
                         && matches!(self.rpc.signature_status(&sig).await, Ok(None))
                     {
-                        return Err(rejected("blockhash_expired", "transaction expired without landing"));
+                        return Err(rejected(
+                            "blockhash_expired",
+                            "transaction expired without landing",
+                        ));
                     }
                     let _ = self.rpc.send(&b64).await; // rebroadcast (maxRetries 0)
                 }
@@ -437,31 +571,68 @@ impl Venue for JupPredict {
     }
 
     async fn markets(&self) -> Result<Vec<Market>> {
-        Ok(self.cached_events().await?.iter().flat_map(|e| e.markets.clone()).collect())
+        Ok(self
+            .cached_events()
+            .await?
+            .iter()
+            .flat_map(|e| e.markets.clone())
+            .collect())
     }
 
     async fn tickers(&self) -> Result<Vec<Ticker>> {
-        Ok(self.cached_events().await?.iter().flat_map(|e| e.tickers.clone()).collect())
+        Ok(self
+            .cached_events()
+            .await?
+            .iter()
+            .flat_map(|e| e.tickers.clone())
+            .collect())
     }
 
     async fn events(&self) -> Result<Vec<PredictionEvent>> {
-        Ok(self.cached_events().await?.iter().map(|e| e.event.clone()).collect())
+        Ok(self
+            .cached_events()
+            .await?
+            .iter()
+            .map(|e| e.event.clone())
+            .collect())
     }
 
     async fn book(&self, symbol: &str) -> Result<Book> {
-        let v = self.http.get(Prio::Market, &format!("/orderbook/{symbol}"), &[]).await?;
+        let v = self
+            .http
+            .get(Prio::Market, &format!("/orderbook/{symbol}"), &[])
+            .await?;
         Ok(api::parse_book(&v, now_ms()))
     }
 
     /// Built from `/forecast` (5-min implied-YES points, ~7 days); no OHLC endpoint exists.
-    async fn candles(&self, symbol: &str, interval: &str, from: i64, to: i64) -> Result<Vec<Candle>> {
-        let step = api::interval_secs(interval).ok_or_else(|| rejected("bad_interval", interval))?;
-        let v = self.http.get(Prio::Market, "/forecast", &[("marketId", symbol.to_string())]).await?;
+    async fn candles(
+        &self,
+        symbol: &str,
+        interval: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<Candle>> {
+        let step =
+            api::interval_secs(interval).ok_or_else(|| rejected("bad_interval", interval))?;
+        let v = self
+            .http
+            .get(
+                Prio::Market,
+                "/forecast",
+                &[("marketId", symbol.to_string())],
+            )
+            .await?;
         Ok(api::forecast_candles(&v, step, from, to))
     }
 
     async fn account(&self, owner: &Pubkey) -> Result<VenueAccount> {
-        let positions: Vec<_> = self.positions(owner).await?.into_iter().map(|p| p.position).collect();
+        let positions: Vec<_> = self
+            .positions(owner)
+            .await?
+            .into_iter()
+            .map(|p| p.position)
+            .collect();
         let open_orders = self
             .pending_orders(owner)
             .await?
@@ -469,7 +640,11 @@ impl Venue for JupPredict {
             .map(|o| OpenOrder {
                 venue: VenueId::JupiterPredict,
                 symbol: o.market_id,
-                side: if o.is_buy { OrderSide::Buy } else { OrderSide::Sell },
+                side: if o.is_buy {
+                    OrderSide::Buy
+                } else {
+                    OrderSide::Sell
+                },
                 outcome: Some(o.side),
                 price: None,
                 size: o.contracts,
@@ -479,6 +654,24 @@ impl Venue for JupPredict {
                 created_at: o.created_at.map(|s| s * 1000),
             })
             .collect();
+        // Buys deposit USDC (classic Token program); RPC failure = unknown, not 0.
+        let available_usd = match self
+            .rpc
+            .token_accounts(&owner.to_string(), tx::TOKEN_PROGRAM)
+            .await
+        {
+            Ok(accts) => Some(
+                accts
+                    .iter()
+                    .filter(|(_, t)| t.mint == USDC_MINT)
+                    .map(|(_, t)| t.amount as f64 / 1e6)
+                    .sum(),
+            ),
+            Err(e) => {
+                tracing::warn!("jup-predict usdc balance: {e}");
+                None
+            }
+        };
         Ok(VenueAccount {
             venue: VenueId::JupiterPredict,
             status: VenueStatus::Ok,
@@ -487,21 +680,30 @@ impl Venue for JupPredict {
             positions,
             open_orders,
             collateral_usd: None,
-            available_usd: None,
+            available_usd,
             margin_used_usd: None,
         })
     }
 
-    async fn run(&self, subs: watch::Receiver<Vec<Subscription>>, tx: mpsc::Sender<Event>) -> Result<()> {
+    async fn run(
+        &self,
+        subs: watch::Receiver<Vec<Subscription>>,
+        tx: mpsc::Sender<Event>,
+    ) -> Result<()> {
         poll::run(self, subs, tx).await
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
-        let (body, guard) = self.plan_order(req, &signer.pubkey()).await?;
-        let (built, sig) = self
-            .submit(&Build::Order(body), signer, guard, Some(&req.client_id))
-            .await?
-            .ok_or_else(|| Error::Decode("order build returned no transaction".into()))?;
+        self.tracks.claim(&req.client_id)?;
+        let r = async {
+            let (body, guard) = self.plan_order(req, &signer.pubkey()).await?;
+            self.submit(&Build::Order(body), signer, guard, Some(&req.client_id))
+                .await
+        }
+        .await;
+        self.tracks.release(&req.client_id);
+        let (built, sig) =
+            r?.ok_or_else(|| Error::Decode("order build returned no transaction".into()))?;
         Ok(OrderResult {
             client_id: req.client_id.clone(),
             venue_order_id: built.order_pubkey,
@@ -513,8 +715,16 @@ impl Venue for JupPredict {
         })
     }
 
-    async fn cancel_order(&self, _symbol: &str, _venue_order_id: &str, _signer: &dyn Signer) -> Result<()> {
-        Err(rejected("no_cancel", "Jupiter has no cancel; pending orders are closed by its keeper"))
+    async fn cancel_order(
+        &self,
+        _symbol: &str,
+        _venue_order_id: &str,
+        _signer: &dyn Signer,
+    ) -> Result<()> {
+        Err(rejected(
+            "no_cancel",
+            "Jupiter has no cancel; pending orders are closed by its keeper",
+        ))
     }
 
     async fn order_status(&self, _owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
@@ -526,7 +736,11 @@ impl Venue for JupPredict {
             )));
         };
         if let Some(op) = &t.order_pubkey {
-            match self.http.get(Prio::Trade, &format!("/orders/status/{op}"), &[]).await {
+            match self
+                .http
+                .get(Prio::Trade, &format!("/orders/status/{op}"), &[])
+                .await
+            {
                 Ok(v) => return Ok(Some(api::parse_order_status(&v, client_id))),
                 Err(Error::Rejected { .. }) => {} // no history yet: decide by the tx itself
                 Err(e) => return Err(e),
@@ -550,7 +764,10 @@ impl Venue for JupPredict {
                 // Expired: it can never land. Re-check once to close the race with a late land.
                 match self.rpc.signature_status(&t.signature).await? {
                     None => Ok(None),
-                    Some(_) => result(OrderStatus::Pending, "landed late; waiting for keeper".into()),
+                    Some(_) => result(
+                        OrderStatus::Pending,
+                        "landed late; waiting for keeper".into(),
+                    ),
                 }
             }
             None => result(OrderStatus::Pending, "not landed yet".into()),

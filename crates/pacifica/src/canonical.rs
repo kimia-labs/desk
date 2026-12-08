@@ -3,7 +3,7 @@
 //! Hand-written so it never depends on `serde_json::Map` order (`preserve_order`
 //! feature unification) and escapes non-ASCII as `\uXXXX` (serde_jcs does not).
 
-use desk_model::{Error, Pubkey, Result, SignPurpose, Signer};
+use desk_model::{Error, Pubkey, Result, SignPurpose, Signature, Signer};
 use serde_json::{Map, Value, json};
 
 /// Writes `v` canonically. Floats are refused: signed data carries decimal strings.
@@ -76,7 +76,12 @@ fn write_str(s: &str, out: &mut String) {
 }
 
 /// The exact bytes Pacifica verifies.
-pub fn message(op: &str, data: &Map<String, Value>, timestamp: i64, expiry_window: i64) -> Result<String> {
+pub fn message(
+    op: &str,
+    data: &Map<String, Value>,
+    timestamp: i64,
+    expiry_window: i64,
+) -> Result<String> {
     canonical(&json!({
         "timestamp": timestamp,
         "expiry_window": expiry_window,
@@ -88,7 +93,8 @@ pub fn message(op: &str, data: &Map<String, Value>, timestamp: i64, expiry_windo
 /// Signs `op` + `data` and returns the flattened request body:
 /// `{account, agent_wallet, signature, timestamp, expiry_window, ...data}`.
 /// `account` is the main wallet; when the signer is a different key it is sent as the agent.
-pub async fn signed_body(
+#[cfg(test)]
+async fn signed_body(
     op: &str,
     data: Map<String, Value>,
     account: Pubkey,
@@ -99,19 +105,40 @@ pub async fn signed_body(
 ) -> Result<Value> {
     let msg = message(op, &data, timestamp, expiry_window)?;
     let sig = signer.sign(msg.as_bytes(), purpose).await?;
-    let signer_pk = signer.pubkey();
+    Ok(body(
+        data,
+        account,
+        signer.pubkey(),
+        sig,
+        timestamp,
+        expiry_window,
+    ))
+}
+
+fn body(
+    data: Map<String, Value>,
+    account: Pubkey,
+    signer_pk: Pubkey,
+    sig: Signature,
+    timestamp: i64,
+    expiry_window: i64,
+) -> Value {
     let mut body = Map::new();
     body.insert("account".into(), account.to_string().into());
     body.insert(
         "agent_wallet".into(),
-        if signer_pk == account { Value::Null } else { signer_pk.to_string().into() },
+        if signer_pk == account {
+            Value::Null
+        } else {
+            signer_pk.to_string().into()
+        },
     );
     body.insert("signature".into(), sig.to_base58().into());
     body.insert("timestamp".into(), timestamp.into());
     body.insert("expiry_window".into(), expiry_window.into());
     // Payload last so bind_agent_wallet's own `agent_wallet` (the key being bound) wins.
     body.extend(data);
-    Ok(Value::Object(body))
+    Value::Object(body)
 }
 
 /// A signed op ready to send: endpoint, op type, payload.
@@ -121,24 +148,37 @@ pub(crate) struct Built {
     pub data: Map<String, Value>,
 }
 
-/// Signs with a timestamp taken right before signing. If signing itself (Touch ID) ate more
-/// than a third of the expiry, signs once more with a fresh timestamp (Trade signs are silent
-/// inside the unlock window). Returns the body and the timestamp that was signed.
-pub(crate) async fn signed_body_fresh(
-    req: &Built,
+/// Least signature life left at send time; a slower Touch ID fails instead of prompting again.
+pub(crate) const SEND_MARGIN_MS: i64 = 15_000;
+
+/// Signs every op under one authorization (one Touch ID), same timestamp taken right before
+/// the prompt. Returns the bodies (in order) and the signed timestamp.
+pub(crate) async fn signed_bodies(
+    reqs: &[&Built],
     account: Pubkey,
     signer: &dyn Signer,
     purpose: SignPurpose,
     expiry_window: i64,
     now: impl Fn() -> i64,
-) -> Result<(Value, i64)> {
-    let mut ts = now();
-    let mut body = signed_body(req.op, req.data.clone(), account, signer, purpose, ts, expiry_window).await?;
-    if now() - ts > expiry_window / 3 {
-        ts = now();
-        body = signed_body(req.op, req.data.clone(), account, signer, purpose, ts, expiry_window).await?;
+) -> Result<(Vec<Value>, i64)> {
+    let ts = now();
+    let msgs = reqs
+        .iter()
+        .map(|r| message(r.op, &r.data, ts, expiry_window).map(String::into_bytes))
+        .collect::<Result<Vec<_>>>()?;
+    let sigs = signer.sign_many(&msgs, purpose).await?;
+    if now() - ts > expiry_window - SEND_MARGIN_MS {
+        return Err(Error::Other(
+            "Touch ID took too long; nothing was sent. Try again.".into(),
+        ));
     }
-    Ok((body, ts))
+    let pk = signer.pubkey();
+    let bodies = reqs
+        .iter()
+        .zip(sigs)
+        .map(|(r, s)| body(r.data.clone(), account, pk, s, ts, expiry_window))
+        .collect();
+    Ok((bodies, ts))
 }
 
 #[cfg(test)]
@@ -180,14 +220,23 @@ pub(crate) mod tests {
     async fn check(signer: &FakeSigner, op: &str, data: Value, want_msg: &str, want_sig: &str) {
         let msg = message(op, &obj(data), TS, 5000).unwrap();
         assert_eq!(msg, want_msg, "{op}");
-        let sig = signer.sign(msg.as_bytes(), SignPurpose::Trade).await.unwrap();
+        let sig = signer
+            .sign(msg.as_bytes(), SignPurpose::Trade)
+            .await
+            .unwrap();
         assert_eq!(sig.to_base58(), want_sig, "{op}");
     }
 
     #[test]
     fn keys_match_research() {
-        assert_eq!(FakeSigner::main().pubkey().to_string(), "FAe4sisG95oZ42w7buUn5qEE4TAnfTTFPiguZUHmhiF");
-        assert_eq!(FakeSigner::agent().pubkey().to_string(), "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB");
+        assert_eq!(
+            FakeSigner::main().pubkey().to_string(),
+            "FAe4sisG95oZ42w7buUn5qEE4TAnfTTFPiguZUHmhiF"
+        );
+        assert_eq!(
+            FakeSigner::agent().pubkey().to_string(),
+            "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB"
+        );
     }
 
     #[tokio::test]
@@ -219,7 +268,10 @@ pub(crate) mod tests {
             r#"{"data":{"all_symbols":true,"exclude_reduce_only":false},"expiry_window":5000,"timestamp":1748970123456,"type":"cancel_all_orders"}"#,
             "wF6gWCnYNjEDDvjsNb9hZ7zaPRstnq4hrYgc8dTJmcEuhxFVZSxeLF4xbh2N1aosCaSKjWEZJHC4XK9XhwYrNff").await;
         // ensure_ascii parity: é must go out as backslash-u00e9; raw UTF-8 would sign different bytes.
-        let want = format!(r#"{{"data":{{"nil":null,"note":"caf{}u00e9"}},"expiry_window":5000,"timestamp":1748970123456,"type":"unicode_probe"}}"#, '\\');
+        let want = format!(
+            r#"{{"data":{{"nil":null,"note":"caf{}u00e9"}},"expiry_window":5000,"timestamp":1748970123456,"type":"unicode_probe"}}"#,
+            '\\'
+        );
         check(&main, "unicode_probe",
             json!({"note":"caf\u{e9}","nil":null}),
             &want,
@@ -230,33 +282,74 @@ pub(crate) mod tests {
     fn escapes_like_python() {
         let s = canonical(&json!({"a":"\"\\\n\u{1}\u{7f}😀","b":[{"z":1,"y":true}]})).unwrap();
         let b = '\\';
-        let want = format!(r#"{{"a":"{b}"{b}{b}{b}n{b}u0001{b}u007f{b}ud83d{b}ude00","b":[{{"y":true,"z":1}}]}}"#);
+        let want = format!(
+            r#"{{"a":"{b}"{b}{b}{b}n{b}u0001{b}u007f{b}ud83d{b}ude00","b":[{{"y":true,"z":1}}]}}"#
+        );
         assert_eq!(s, want);
         assert!(canonical(&json!({"x": 0.5})).is_err());
     }
 
     #[tokio::test]
-    async fn slow_prompt_re_signs_with_fresh_timestamp() {
+    async fn one_signature_batch_or_fail_no_resign() {
         use std::sync::atomic::{AtomicI64, Ordering};
         let main = FakeSigner::main();
-        let req = Built { path: "/orders/cancel", op: "cancel_order", data: obj(json!({"symbol":"BTC","order_id":1})) };
-        // Clock jumps 20s across the first sign (a long Touch ID prompt).
-        let calls = AtomicI64::new(0);
-        let now = || match calls.fetch_add(1, Ordering::SeqCst) {
-            0 => 1_000,
-            1 => 21_000,
-            _ => 21_001,
+        let req = Built {
+            path: "/orders/cancel",
+            op: "cancel_order",
+            data: obj(json!({"symbol":"BTC","order_id":1})),
         };
-        let (body, ts) = signed_body_fresh(&req, main.pubkey(), &main, SignPurpose::Trade, 30_000, now).await.unwrap();
-        assert_eq!(ts, 21_001);
-        assert_eq!(body["timestamp"], 21_001);
-        let want = signed_body("cancel_order", req.data.clone(), main.pubkey(), &main, SignPurpose::Trade, 21_001, 30_000).await.unwrap();
-        assert_eq!(body, want);
-        // Fast sign: one signature, original timestamp.
+        let lev = Built {
+            path: "/account/leverage",
+            op: "update_leverage",
+            data: obj(json!({"symbol":"BTC","leverage":5})),
+        };
         let calls = AtomicI64::new(0);
         let now = || 5_000 + calls.fetch_add(1, Ordering::SeqCst);
-        let (_, ts) = signed_body_fresh(&req, main.pubkey(), &main, SignPurpose::Trade, 30_000, now).await.unwrap();
+        let (bodies, ts) = signed_bodies(
+            &[&lev, &req],
+            main.pubkey(),
+            &main,
+            SignPurpose::Trade,
+            60_000,
+            now,
+        )
+        .await
+        .unwrap();
         assert_eq!(ts, 5_000);
+        let want = signed_body(
+            "cancel_order",
+            req.data.clone(),
+            main.pubkey(),
+            &main,
+            SignPurpose::Trade,
+            5_000,
+            60_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bodies[1], want);
+        assert_eq!(bodies[0]["leverage"], 5);
+        // Prompt ate the window: error, never a second prompt.
+        let calls = AtomicI64::new(0);
+        let now = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                1_000
+            } else {
+                50_000
+            }
+        };
+        assert!(
+            signed_bodies(
+                &[&req],
+                main.pubkey(),
+                &main,
+                SignPurpose::Trade,
+                60_000,
+                now
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -264,17 +357,47 @@ pub(crate) mod tests {
         let main = FakeSigner::main();
         let agent = FakeSigner::agent();
         let data = obj(json!({"symbol":"BTC","order_id":1}));
-        let b = signed_body("cancel_order", data.clone(), main.pubkey(), &agent, SignPurpose::Trade, TS, 5000).await.unwrap();
+        let b = signed_body(
+            "cancel_order",
+            data.clone(),
+            main.pubkey(),
+            &agent,
+            SignPurpose::Trade,
+            TS,
+            5000,
+        )
+        .await
+        .unwrap();
         assert_eq!(b["account"], main.pubkey().to_string());
         assert_eq!(b["agent_wallet"], agent.pubkey().to_string());
         assert_eq!(b["symbol"], "BTC");
         assert_eq!(b["expiry_window"], 5000);
         assert!(b.get("type").is_none() && b.get("data").is_none());
-        let b = signed_body("cancel_order", data, main.pubkey(), &main, SignPurpose::Trade, TS, 5000).await.unwrap();
+        let b = signed_body(
+            "cancel_order",
+            data,
+            main.pubkey(),
+            &main,
+            SignPurpose::Trade,
+            TS,
+            5000,
+        )
+        .await
+        .unwrap();
         assert!(b["agent_wallet"].is_null());
         // bind: payload agent_wallet (the key being bound) overrides the signer marker.
         let bind = obj(json!({"agent_wallet": agent.pubkey().to_string()}));
-        let b = signed_body("bind_agent_wallet", bind, main.pubkey(), &main, SignPurpose::Approve, TS, 5000).await.unwrap();
+        let b = signed_body(
+            "bind_agent_wallet",
+            bind,
+            main.pubkey(),
+            &main,
+            SignPurpose::Approve,
+            TS,
+            5000,
+        )
+        .await
+        .unwrap();
         assert_eq!(b["agent_wallet"], agent.pubkey().to_string());
     }
 }

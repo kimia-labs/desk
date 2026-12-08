@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use desk_jup_predict::JupPredict;
-use desk_model::{Pubkey, Result, Signer, Venue};
+use desk_model::{Decimal, Pubkey, Result, Signer, Venue};
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
 use tauri::Manager;
@@ -27,7 +27,9 @@ fn rpc_url() -> String {
     match option_env!("HELIUS_RPC_URL") {
         Some(u) if !u.trim().is_empty() => u.trim().to_owned(),
         _ => {
-            tracing::warn!("HELIUS_RPC_URL not set at build time; using the public mainnet RPC (rate limited)");
+            tracing::warn!(
+                "HELIUS_RPC_URL not set at build time; using the public mainnet RPC (rate limited)"
+            );
             PUBLIC_RPC.to_owned()
         }
     }
@@ -44,8 +46,23 @@ impl Setup for Live {
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String> {
         self.phoenix.register(main).await
     }
+    async fn phoenix_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: Decimal,
+        main: &dyn Signer,
+    ) -> Result<String> {
+        self.phoenix.move_funds(deposit, asset, amount, main).await
+    }
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
         self.pacifica.bind_agent_wallet(main, agent).await
+    }
+    async fn pacifica_claim_access(&self, main: &dyn Signer, code: &str) -> Result<()> {
+        self.pacifica.claim_access_code(main, code).await
+    }
+    async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()> {
+        self.pacifica.withdraw(main, amount).await
     }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         self.pacifica.set_main_account(main);
@@ -73,13 +90,25 @@ fn build_app(dir: PathBuf) -> Arc<App> {
         ..desk_jup_predict::Config::new(rpc)
     }));
     let venues: Vec<Arc<dyn Venue>> = vec![pacifica.clone(), phoenix.clone(), jupiter.clone()];
-    App::new(venues, Box::new(Live { pacifica, phoenix, jupiter }), desk_signer::Keystore::keychain(), dir)
+    App::new(
+        venues,
+        Box::new(Live {
+            pacifica,
+            phoenix,
+            jupiter,
+        }),
+        desk_signer::Keystore::keychain(),
+        dir,
+    )
 }
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -103,6 +132,16 @@ pub fn run() {
                 });
             }
             app.manage(core);
+            let news = Arc::new(desk_news::News::new(desk_news::Config {
+                // build-time like HELIUS_RPC_URL; absent = RSS only
+                cryptopanic_token: option_env!("CRYPTOPANIC_TOKEN")
+                    .filter(|t| !t.trim().is_empty())
+                    .map(|t| t.trim().to_owned()),
+                ..Default::default()
+            }));
+            let n = news.clone();
+            tauri::async_runtime::spawn(async move { n.run().await });
+            app.manage(news);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -113,7 +152,10 @@ pub fn run() {
             commands::events,
             commands::book,
             commands::candles,
+            commands::news,
+            commands::calendar,
             commands::account,
+            commands::fills,
             commands::desk,
             commands::place_order,
             commands::cancel_order,
@@ -127,7 +169,11 @@ pub fn run() {
             commands::security_get,
             commands::security_set,
             commands::phoenix_register,
+            commands::phoenix_deposit,
+            commands::phoenix_withdraw,
             commands::pacifica_bind_agent,
+            commands::pacifica_claim_access,
+            commands::pacifica_withdraw,
             commands::jupiter_claim,
         ])
         .build(tauri::generate_context!())

@@ -9,11 +9,22 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
+import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { shortKey } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { cn } from "@/lib/utils";
-import { PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey, depositPacifica } from "@/lib/venueSetup";
-import { VENUE_LABEL, type SecurityMode } from "@/model";
+import {
+  PACIFICA_DEPOSIT_BLOCKED,
+  PHOENIX_FUNDS_NOTE,
+  PHOENIX_RENT_NOTE,
+  activatePhoenix,
+  approvePacificaKey,
+  movePhoenixFunds,
+  withdrawPacifica,
+  type FundsAsset,
+} from "@/lib/venueSetup";
+import { Input } from "@/components/ui/input";
+import { VENUE_LABEL, type SecurityMode, type Venue } from "@/model";
 import { DEV_ORDER_STATES, source, toErrorDto, type DevOrderState, type DevVenueState } from "@/data/source";
 import { setWallet, useAccount, useDesk } from "@/store/account";
 import { VENUES, useMarket } from "@/store/market";
@@ -99,7 +110,10 @@ function WalletTab() {
 
   return (
     <div className="flex flex-col gap-1">
-      <Row label={wallet.kind === "watch_only" ? "Watch-only wallet" : "Local keypair"} hint="Stored in macOS Keychain">
+      <Row
+        label={wallet.kind === "watch_only" ? "Watch-only wallet" : "Local keypair"}
+        hint={wallet.kind === "watch_only" ? "Public key only, can't sign" : "Stored in macOS Keychain"}
+      >
         <Button variant="secondary" size="sm" onClick={copy} aria-label="Copy public key">
           <span className="font-mono">{shortKey(pubkey)}</span> <IconCopy aria-hidden />
         </Button>
@@ -198,13 +212,19 @@ function SecurityTab() {
 function VenuesTab() {
   const desk = useDesk();
   const wallet = useAccount((s) => s.wallet);
+  const gates = useUi((s) => s.venueGates);
+  const setVenueGate = useUi((s) => s.setVenueGate);
   const canSign = wallet.kind === "key";
   const signHint = wallet.kind === "watch_only" ? "Watch-only wallet can't sign" : "Connect a wallet first";
+  const [funds, setFunds] = useState<"deposit" | "withdraw" | null>(null);
   return (
     <div className="flex flex-col gap-1">
       {desk.venues.map((v) => (
-        <Row key={v.venue} label={VENUE_LABEL[v.venue]} hint={v.status === "ok" ? "Connected" : v.status === "stale" ? "Stale" : "Not connected"}>
+        <Row key={v.venue} label={VENUE_LABEL[v.venue]} hint={gates[v.venue] === "geo_blocked" ? GEO_HINT[v.venue] : v.status === "ok" ? "Connected" : v.status === "stale" ? "Stale" : "Not connected"}>
           <span className="flex items-center gap-2">
+            {gates[v.venue] === "geo_blocked" && (
+              <Button variant="secondary" size="xs" onClick={() => setVenueGate(v.venue, null)}>Retry</Button>
+            )}
             <span className={cn("h-2 w-2 rounded-full", STATUS_DOT[v.status])} aria-hidden />
             <VenueLogo venue={v.venue} size={18} />
           </span>
@@ -219,20 +239,101 @@ function VenuesTab() {
           {wallet.pacificaAgent ? "Re-approve" : "Approve trading key"}
         </Button>
       </Row>
-      <Row label="Pacifica deposit" hint="USDC collateral for Pacifica perps">
-        <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={depositPacifica}>
+      <Row
+        label="Pacifica beta code"
+        hint={gates.pacifica === "beta_required" ? "Pacifica says this wallet needs beta access" : "Only if Pacifica asks for one"}
+      >
+        <PacificaBetaCode disabled={!canSign} />
+      </Row>
+      <Row label="Pacifica deposit" hint={PACIFICA_DEPOSIT_BLOCKED}>
+        <Button variant="secondary" size="sm" disabled title={PACIFICA_DEPOSIT_BLOCKED}>
           Deposit
         </Button>
+      </Row>
+      <Row label="Pacifica withdraw" hint="USDC to your main wallet. $1 fee, Touch ID every time.">
+        <WithdrawForm disabled={!canSign} />
       </Row>
       <Row label="Phoenix account" hint={PHOENIX_RENT_NOTE}>
         <Button variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={activatePhoenix}>
           Activate
         </Button>
       </Row>
+      <Row label="Phoenix funds" hint="USDC or SOL collateral for Phoenix perps">
+        <span className="flex gap-2">
+          {(["deposit", "withdraw"] as const).map((d) => (
+            <Button key={d} variant="secondary" size="sm" disabled={!canSign} title={canSign ? undefined : signHint} onClick={() => setFunds(d)}>
+              {d === "deposit" ? "Deposit" : "Withdraw"}
+            </Button>
+          ))}
+        </span>
+      </Row>
+      <FundsDialog direction={funds} onClose={() => setFunds(null)} />
       <Row label="Jupiter Predict region" hint="Buying is blocked in some regions (e.g. US, South Korea, Australia). Selling and claiming still work." >
         <span />
       </Row>
     </div>
+  );
+}
+
+/** Phoenix deposit/withdraw: amount, fee note, confirm → Touch ID (always) → toast with tx link. */
+function FundsDialog({ direction, onClose }: { direction: "deposit" | "withdraw" | null; onClose: () => void }) {
+  const [asset, setAsset] = useState<FundsAsset>("USDC");
+  const [amount, setAmount] = useState("");
+  const [pending, setPending] = useState(false);
+  const valid = /^\d+(\.\d+)?$/.test(amount) && Number(amount) > 0;
+  const title = direction === "withdraw" ? "Withdraw from Phoenix" : "Deposit to Phoenix";
+  const submit = async () => {
+    if (!direction || !valid || pending) return;
+    setPending(true);
+    const ok = await movePhoenixFunds(direction, asset, amount);
+    setPending(false);
+    if (ok) {
+      setAmount("");
+      onClose();
+    }
+  };
+  return (
+    <Dialog open={direction !== null} onOpenChange={(o) => !o && !pending && onClose()}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{PHOENIX_FUNDS_NOTE}</DialogDescription>
+        </DialogHeader>
+        <div className="flex gap-2">
+          <Input inputMode="decimal" placeholder="Amount" aria-label="Amount" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
+          <Select value={asset} onValueChange={(v) => setAsset(v as FundsAsset)}>
+            <SelectTrigger className="w-24" aria-label="Asset"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="USDC">USDC</SelectItem>
+              <SelectItem value="SOL">SOL</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" disabled={pending} onClick={onClose}>Cancel</Button>
+          <Button disabled={!valid || pending} onClick={submit}>{pending ? "Signing…" : direction === "withdraw" ? "Withdraw" : "Deposit"}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function WithdrawForm({ disabled }: { disabled: boolean }) {
+  const [amount, setAmount] = useState("");
+  const [running, setRunning] = useState(false);
+  const valid = /^\d+(\.\d{1,6})?$/.test(amount) && Number(amount) >= 1;
+  const submit = async () => {
+    setRunning(true);
+    if (await withdrawPacifica(amount)) setAmount("");
+    setRunning(false);
+  };
+  return (
+    <form className="flex gap-1.5" onSubmit={(e) => { e.preventDefault(); if (valid) void submit(); }}>
+      <Input value={amount} onChange={(e) => setAmount(e.target.value.trim())} placeholder="USDC" inputMode="decimal" aria-label="Withdraw amount (USDC)" className="w-24" disabled={disabled || running} />
+      <Button type="submit" variant="secondary" size="sm" disabled={disabled || running || !valid}>
+        Withdraw
+      </Button>
+    </form>
   );
 }
 
@@ -244,6 +345,12 @@ function AppearanceTab() {
     </Row>
   );
 }
+
+const GEO_HINT: Record<Venue, string> = {
+  phoenix: "Restricted in your region",
+  pacifica: "Restricted in your region",
+  jupiter_predict: "Buying restricted in your region. Selling and claiming still work.",
+};
 
 const ORDER_STATE_LABEL: Record<DevOrderState, string> = {
   none: "None",

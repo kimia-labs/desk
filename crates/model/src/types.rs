@@ -92,6 +92,25 @@ pub struct OpenOrder {
     pub created_at: Option<i64>,
 }
 
+/// One own trade execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
+pub struct Fill {
+    pub id: String,
+    pub venue: VenueId,
+    pub symbol: String,
+    pub side: crate::OrderSide,
+    pub price: f64,
+    pub size: f64,
+    pub fee_usd: f64,
+    /// Realized PnL when the venue reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pnl_usd: Option<f64>,
+    /// Unix ms.
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
@@ -144,6 +163,9 @@ pub struct Market {
     pub max_leverage: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
+    /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+    #[serde(default)]
+    pub isolated_only: bool,
 }
 
 impl Market {
@@ -171,12 +193,14 @@ pub struct Ticker {
     pub last: f64,
     /// Fraction: 0.0076 = +0.76%.
     pub change24h: f64,
-    /// None when the venue doesn't provide it (Pacifica, Phoenix stats feed).
+    /// None until known. Pacifica/Phoenix: from cached 1h candles; Jupiter: never.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub high24h: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low24h: Option<f64>,
-    pub volume24h: f64,
+    /// None when the venue doesn't provide it (Jupiter Predict).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume24h: Option<f64>,
     /// Perps only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_interest_usd: Option<f64>,
@@ -221,6 +245,22 @@ pub struct Candle {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+}
+
+/// One public print (tape row).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Trade {
+    pub price: f64,
+    /// Base units.
+    pub size: f64,
+    /// Taker side.
+    pub side: crate::OrderSide,
+    /// Unix ms.
+    pub time: i64,
+    /// Venue flagged it a liquidation (Pacifica only; others always false).
+    pub liquidation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -306,4 +346,28 @@ pub struct NewsItem {
     pub coins: Vec<String>,
     /// Unix ms.
     pub published_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum CalendarKind {
+    Earnings,
+    /// Holiday close / early close.
+    MarketHours,
+    /// Prediction event end.
+    Resolution,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CalendarEvent {
+    pub id: String,
+    pub kind: CalendarKind,
+    pub title: String,
+    pub symbols: Vec<String>,
+    /// Unix ms. Date-only events (earnings, hours) = 00:00 UTC of that day.
+    pub at: i64,
+    pub source: String,
 }

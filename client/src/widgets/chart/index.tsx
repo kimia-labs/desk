@@ -108,8 +108,8 @@ function ChartBody({ id, config, market }: { id: string; config: Config; market:
   const showVolume = config.volume && !isPrediction;
   useEffect(() => {
     if (!chart || chart.presentNativeIndicators().includes("volume") === showVolume) return;
-    const handle = chart.addNativeIndicator("volume");
-    if (!showVolume) handle.remove();
+    if (showVolume) chart.addNativeIndicator("volume");
+    else chart.indicators().find((h) => h.nativeType === "volume")?.remove();
   }, [chart, showVolume]);
 
   useEffect(() => {

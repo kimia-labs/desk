@@ -49,6 +49,16 @@ size: number, status: OrderStatus, venueOrderId: string, clientId?: string,
  */
 createdAt?: number, };
 
+export type Fill = { id: string, venue: VenueId, symbol: string, side: OrderSide, price: number, size: number, feeUsd: number, 
+/**
+ * Realized PnL when the venue reports it.
+ */
+pnlUsd?: number, 
+/**
+ * Unix ms.
+ */
+at: number, };
+
 export type VenueAccount = { venue: VenueId, status: VenueStatus, equityUsd: number, uPnl: number, positions: Array<Position>, openOrders: Array<OpenOrder>, collateralUsd?: number, availableUsd?: number, marginUsedUsd?: number, };
 
 export type Desk = { totalEquityUsd: number, uPnl: number, venues: Array<VenueAccount>, };
@@ -73,7 +83,11 @@ decimals: number, tick: number,
 /**
  * Size step (base units). Absent for predictions.
  */
-lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, };
+lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, 
+/**
+ * Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+ */
+isolatedOnly: boolean, };
 
 export type Ticker = { marketId: string, 
 /**
@@ -85,9 +99,13 @@ last: number,
  */
 change24h: number, 
 /**
- * None when the venue doesn't provide it (Pacifica, Phoenix stats feed).
+ * None until known. Pacifica/Phoenix: from cached 1h candles; Jupiter: never.
  */
-high24h?: number, low24h?: number, volume24h: number, 
+high24h?: number, low24h?: number, 
+/**
+ * None when the venue doesn't provide it (Jupiter Predict).
+ */
+volume24h?: number, 
 /**
  * Perps only.
  */
@@ -123,6 +141,24 @@ export type Candle = {
  */
 time: number, open: number, high: number, low: number, close: number, volume: number, };
 
+export type Trade = { price: number, 
+/**
+ * Base units.
+ */
+size: number, 
+/**
+ * Taker side.
+ */
+side: OrderSide, 
+/**
+ * Unix ms.
+ */
+time: number, 
+/**
+ * Venue flagged it a liquidation (Pacifica only; others always false).
+ */
+liquidation: boolean, };
+
 export type PredictionOutcome = { marketId: string, label: string, };
 
 export type PredictionEvent = { id: string, title: string, category: string, 
@@ -130,6 +166,20 @@ export type PredictionEvent = { id: string, title: string, category: string,
  * Unix ms.
  */
 endsAt: number, volumeUsd: number, source: string, outcomes: Array<PredictionOutcome>, };
+
+export type NewsItem = { id: string, source: string, title: string, url: string, coins: Array<string>, 
+/**
+ * Unix ms.
+ */
+publishedAt: number, };
+
+export type CalendarKind = "earnings" | "market_hours" | "resolution";
+
+export type CalendarEvent = { id: string, kind: CalendarKind, title: string, symbols: Array<string>, 
+/**
+ * Unix ms. Date-only events (earnings, hours) = 00:00 UTC of that day.
+ */
+at: number, source: string, };
 
 export type OrderSide = "buy" | "sell";
 
@@ -191,12 +241,14 @@ export type Merged = "merged";
 
 export type BookVenue = VenueId | Merged;
 
-export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, };
+export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, } | { "type": "trades", venue: VenueId, symbol: string, };
 
-export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk };
+export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk };
 
 export type BookUpdate = { marketId: string, book: Book, };
 
 export type CandleUpdate = { marketId: string, interval: string, candle: Candle, };
+
+export type TradesUpdate = { marketId: string, trades: Array<Trade>, };
 
 export type StatusUpdate = { venue: VenueId, status: VenueStatus, };

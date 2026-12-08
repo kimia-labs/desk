@@ -4,6 +4,7 @@ import type {
   Desk,
   ErrorDto,
   ErrorKind,
+  Fill,
   Level,
   Market,
   NewsItem,
@@ -14,6 +15,7 @@ import type {
   SecurityMode,
   StreamEvent,
   Ticker,
+  Trade,
   Venue,
   VenueAccount,
   WalletStatus,
@@ -96,10 +98,10 @@ function initialTicker(market: Market): Ticker {
     marketId: market.id,
     last,
     change24h: (Math.random() - 0.4) * (isPerp ? 0.06 : 0.12),
-    // Pacifica/Phoenix send no 24h high/low (crates/model); OI is perps-only
-    high24h: isPerp ? undefined : last * 1.021,
-    low24h: isPerp ? undefined : last * 0.976,
-    volume24h: isPerp ? last * 1_000_000 * (1 + Math.random()) : 250_000 + Math.random() * 2_000_000,
+    // Jupiter sends no 24h volume (crates/model); OI is perps-only
+    high24h: last * 1.021,
+    low24h: last * 0.976,
+    volume24h: isPerp ? last * 1_000_000 * (1 + Math.random()) : undefined,
     openInterestUsd: isPerp ? last * 400_000 * (1 + Math.random()) : undefined,
     fundingLong: isPerp ? 0.0000125 : undefined,
     fundingShort: isPerp ? -0.0000125 : undefined,
@@ -116,7 +118,7 @@ function nextTicker(prev: Ticker, market: Market): Ticker {
     change24h: last / open - 1,
     high24h: prev.high24h === undefined ? undefined : Math.max(prev.high24h, last),
     low24h: prev.low24h === undefined ? undefined : Math.min(prev.low24h, last),
-    volume24h: prev.volume24h + Math.random() * prev.volume24h * 0.0005,
+    volume24h: prev.volume24h === undefined ? undefined : prev.volume24h * (1 + Math.random() * 0.0005),
     fundingLong: prev.fundingLong !== undefined ? prev.fundingLong + (Math.random() - 0.5) * 1e-6 : undefined,
     fundingShort: prev.fundingShort !== undefined ? -(prev.fundingLong ?? 0) : undefined,
     updatedAt: Date.now(),
@@ -345,6 +347,17 @@ let emit: ((e: StreamEvent) => void) | null = null;
 let timer: ReturnType<typeof setInterval> | undefined;
 let ticks = 0;
 
+/** 0–3 prints near `last`; like Rust, only Pacifica flags liquidations */
+function mockTrades(market: Market, last: number): Trade[] {
+  return Array.from({ length: Math.floor(Math.random() * 4) }, () => ({
+    price: Math.round((last * (1 + (Math.random() - 0.5) * 0.0004)) / market.tick) * market.tick,
+    size: (2000 / last) * Math.random() * 3,
+    side: Math.random() < 0.5 ? "buy" : "sell",
+    time: Date.now(),
+    liquidation: market.venue === "pacifica" && Math.random() < 0.02,
+  }));
+}
+
 function tick() {
   ticks++;
   for (const market of MARKETS) {
@@ -355,6 +368,7 @@ function tick() {
     books.set(market.id, book);
     emit?.({ type: "ticker", data: ticker });
     emit?.({ type: "book", data: { marketId: market.id, book } });
+    if (market.kind === "perp") emit?.({ type: "trades", data: { marketId: market.id, trades: mockTrades(market, ticker.last) } });
   }
   for (const symbol of new Set(MARKETS.filter((m) => m.kind === "perp").map((m) => m.symbol))) {
     emit?.({ type: "book", data: { marketId: `merged:${symbol}`, book: mergedBook(symbol) } });
@@ -425,6 +439,11 @@ export const mockSource: DataSource = {
   async news() {
     return news;
   },
+  async calendar(from, to) {
+    return EVENTS.filter((e) => e.endsAt >= from && e.endsAt <= to)
+      .map((e) => ({ id: `resolution:${e.id}`, kind: "resolution" as const, title: e.title, symbols: [], at: e.endsAt, source: "Jupiter Predict" }))
+      .sort((a, b) => a.at - b.at);
+  },
 
   async account(venue) {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
@@ -433,6 +452,25 @@ export const mockSource: DataSource = {
   async desk() {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
     return buildDesk();
+  },
+  async fills(venue) {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    // mirrors Rust: only Pacifica has a history source
+    if (venue !== "pacifica") fail("other", "fills not supported on this venue");
+    const now = Date.now();
+    return positions
+      .filter((p) => p.venue === venue)
+      .map((p, i): Fill => ({
+        id: `mock-fill-${i}`,
+        venue,
+        symbol: p.symbol,
+        side: p.side === "long" ? "buy" : "sell",
+        price: p.entry,
+        size: p.size,
+        feeUsd: p.entry * p.size * TAKER_FEE,
+        pnlUsd: 0,
+        at: now - (i + 1) * 3_600_000,
+      }));
   },
 
   async placeOrder(venue, req) {
@@ -530,10 +568,32 @@ export const mockSource: DataSource = {
     requireSigner();
     await sleep(800);
   },
+  async phoenixFunds(direction, asset, amount) {
+    requireSigner();
+    await sleep(800);
+    // shortcut: mock values SOL at $1; only the balance moving matters here
+    const delta = (direction === "deposit" ? 1 : -1) * Number(amount) - (asset === "USDC" && direction === "withdraw" ? 0.5 : 0);
+    if (collateral.phoenix + delta < 0) fail("rejected", "Insufficient collateral");
+    collateral.phoenix += delta;
+    return randomBase58(88);
+  },
   async pacificaBindAgent() {
     requireSigner();
     await sleep(800);
     setMockWallet({ ...wallet, pacificaAgent: randomBase58(44) });
+  },
+  async pacificaClaimAccess(code) {
+    requireSigner();
+    await sleep(800);
+    if (!code.trim()) fail("rejected", "empty access code");
+  },
+  async pacificaWithdraw(amount) {
+    requireSigner();
+    await sleep(800);
+    const usd = Number(amount);
+    if (!(usd >= 1)) fail("rejected", "Minimum withdraw is 1 USDC");
+    if (usd > collateral.pacifica) fail("rejected", "Not enough available");
+    collateral.pacifica -= usd;
   },
   async jupiterClaim(positionPubkey) {
     requireSigner();

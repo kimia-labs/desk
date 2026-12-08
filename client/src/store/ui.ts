@@ -4,7 +4,7 @@ import type { LinkColor } from "@/store/boards";
 
 /** Something asked an Order ticket to prefill (orderbook price click, event card Buy). */
 export type TicketIntent = {
-  /** tickets on this link group apply it; "none" = every ticket */
+  /** tickets on this link group apply it; "none" = unlinked tickets only */
   link: LinkColor;
   market?: MarketRef;
   price?: number;
@@ -15,7 +15,7 @@ export type TicketIntent = {
 type TouchIdRequest = { reason: string; resolve: (ok: boolean) => void };
 
 /** What a venue said it won't do for us this session (from order errors). */
-export type VenueGate = "geo_blocked" | "not_onboarded";
+export type VenueGate = "geo_blocked" | "not_onboarded" | "beta_required";
 
 type UiStore = {
   commandOpen: boolean;

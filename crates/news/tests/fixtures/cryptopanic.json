@@ -1,0 +1,20 @@
+{
+  "next": null,
+  "results": [
+    {
+      "id": 101,
+      "slug": "solana-etf-inflows",
+      "title": "Solana ETF inflows hit record",
+      "published_at": "2026-12-07T16:00:00Z",
+      "instruments": [{ "code": "SOL", "title": "Solana" }]
+    },
+    {
+      "id": 102,
+      "slug": "bitcoin-bounces",
+      "title": "Bitcoin Bounces as Crypto Market Fear Hits All-Time High: Is the Worst Over?",
+      "published_at": "2026-12-07T16:47:00Z",
+      "url": "https://cryptopanic.com/news/102/bitcoin-bounces",
+      "currencies": [{ "code": "BTC" }]
+    }
+  ]
+}

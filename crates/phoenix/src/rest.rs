@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use desk_model::{
-    Book, Candle, Error, Level, Market, MarketKind, Position, Result, Side, VenueAccount, VenueId,
-    VenueStatus,
+    Book, Candle, Error, Level, Market, MarketKind, OpenOrder, OrderSide, OrderStatus, Position,
+    Result, Side, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde::de::DeserializeOwned;
@@ -88,11 +88,17 @@ impl Http {
             let resp = build(&self.client).send().await.map_err(net_err)?;
             let status = resp.status().as_u16();
             if status == 429 {
-                let wait = retry_after(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+                let wait = retry_after(
+                    resp.headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok()),
+                );
                 self.back_off(wait).await;
                 attempt += 1;
                 if attempt > MAX_429_RETRIES {
-                    return Err(Error::RateLimited { retry_after_ms: wait.as_millis() as u64 });
+                    return Err(Error::RateLimited {
+                        retry_after_ms: wait.as_millis() as u64,
+                    });
                 }
                 tracing::debug!(?wait, "phoenix 429, backing off");
                 continue;
@@ -109,14 +115,21 @@ impl Http {
 
 /// Strips the URL: RPC URLs carry API keys (Helius `?api-key=`) and must never reach errors/logs.
 pub fn net_err(e: reqwest::Error) -> Error {
-    if e.is_timeout() { Error::Timeout } else { Error::Network(e.without_url().to_string()) }
+    if e.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Network(e.without_url().to_string())
+    }
 }
 
 fn http_err(status: u16, body: String) -> Error {
     if status == 451 || (status == 403 && body.to_lowercase().contains("region")) {
         return Error::GeoBlocked;
     }
-    Error::Http { status, body: truncate(&body) }
+    Error::Http {
+        status,
+        body: truncate(&body),
+    }
 }
 
 fn truncate(s: &str) -> String {
@@ -125,7 +138,10 @@ fn truncate(s: &str) -> String {
 
 /// `retry-after` in seconds (Phoenix sends `2`); default 2 s.
 pub fn retry_after(h: Option<&str>) -> Duration {
-    let secs = h.and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s >= 0.0).unwrap_or(2.0);
+    let secs = h
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| *s >= 0.0)
+        .unwrap_or(2.0);
     Duration::from_secs_f64(secs.min(60.0))
 }
 
@@ -154,7 +170,10 @@ pub struct LeverageTier {
 
 impl ApiMarket {
     pub fn units(&self) -> Units {
-        Units { tick_size: self.tick_size, base_lots_decimals: self.base_lots_decimals }
+        Units {
+            tick_size: self.tick_size,
+            base_lots_decimals: self.base_lots_decimals,
+        }
     }
 
     pub fn to_model(&self) -> Market {
@@ -171,6 +190,7 @@ impl ApiMarket {
             min_size: u.lot().to_f64(),
             max_leverage: self.leverage_tiers.first().map(|t| t.max_leverage as u32),
             event_id: None,
+            isolated_only: self.isolated_only,
         }
     }
 }
@@ -208,7 +228,11 @@ pub fn book_to_model(bids: &[(f64, f64)], asks: &[(f64, f64)], u: &Units, now_ms
             })
             .collect()
     };
-    Book { bids: lv(bids), asks: lv(asks), updated_at: now_ms }
+    Book {
+        bids: lv(bids),
+        asks: lv(asks),
+        updated_at: now_ms,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,7 +266,10 @@ pub fn check_interval(interval: &str) -> Result<()> {
     if TIMEFRAMES.contains(&interval) {
         Ok(())
     } else {
-        Err(crate::units::reject("bad_interval", format!("unsupported interval {interval}")))
+        Err(crate::units::reject(
+            "bad_interval",
+            format!("unsupported interval {interval}"),
+        ))
     }
 }
 
@@ -300,6 +327,9 @@ pub struct OrderGroup {
 #[serde(rename_all = "camelCase")]
 pub struct ApiOrder {
     pub order_sequence_number: String,
+    /// "bid" | "ask"; default so a shape change skips orders, not the whole account.
+    #[serde(default)]
+    pub side: String,
     pub price_ticks: String,
     pub size_remaining_lots: String,
     #[serde(default)]
@@ -339,18 +369,26 @@ pub struct PositionMargin {
 }
 
 fn int(s: &str) -> Result<i128> {
-    s.parse().map_err(|_| Error::Decode(format!("not an integer: {s}")))
+    s.parse()
+        .map_err(|_| Error::Decode(format!("not an integer: {s}")))
 }
 
 /// Trader state -> account. `units` maps symbol -> lot sizes.
-pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>) -> Result<VenueAccount> {
+pub fn account_to_model(
+    st: &TraderStateResponse,
+    units: &HashMap<String, Units>,
+) -> Result<VenueAccount> {
     let snap = &st.snapshot;
     if snap.capabilities.state == "uninitialized" || snap.subaccounts.is_empty() {
         return Err(Error::NotOnboarded);
     }
     let (mut equity, mut upnl, mut collateral, mut avail, mut used) = (0.0, 0.0, 0.0, 0.0, 0.0);
     let mut positions = Vec::new();
+    let mut open_orders = Vec::new();
     for sub in &snap.subaccounts {
+        if sub.subaccount_index == 0 {
+            open_orders.extend(sub_open_orders(sub, units));
+        }
         collateral += int(&sub.collateral)? as f64 / 1e6;
         if let Some(m) = &sub.margin {
             equity += m.portfolio_value.f();
@@ -406,28 +444,46 @@ pub fn account_to_model(st: &TraderStateResponse, units: &HashMap<String, Units>
         equity_usd: equity,
         u_pnl: upnl,
         positions,
-        // ponytail: resting orders available via `open_orders()`, not mapped yet (widget post-v1).
-        open_orders: vec![],
+        open_orders,
         collateral_usd: Some(collateral),
         available_usd: Some(avail),
         margin_used_usd: Some(used),
     })
 }
 
-/// Resting orders of the cross subaccount: (symbol, price_ticks, sequence, remaining lots).
-pub fn open_orders(st: &TraderStateResponse) -> Vec<(String, u64, u64, u64)> {
+/// Resting orders; `venue_order_id` = "{priceTicks}:{seq}" (what `cancel_ix` parses).
+fn sub_open_orders(sub: &Subaccount, units: &HashMap<String, Units>) -> Vec<OpenOrder> {
     let mut out = Vec::new();
-    for sub in st.snapshot.subaccounts.iter().filter(|s| s.subaccount_index == 0) {
-        for g in &sub.orders {
-            for o in &g.orders {
-                if let (Ok(p), Ok(s), Ok(r)) = (
-                    o.price_ticks.parse(),
-                    o.order_sequence_number.parse(),
-                    o.size_remaining_lots.parse(),
-                ) {
-                    out.push((g.symbol.clone(), p, s, r));
-                }
-            }
+    for g in &sub.orders {
+        let Some(u) = units.get(&g.symbol) else {
+            tracing::warn!(symbol = %g.symbol, "order in unknown market");
+            continue;
+        };
+        for o in &g.orders {
+            let side = match o.side.as_str() {
+                "bid" => OrderSide::Buy,
+                "ask" => OrderSide::Sell,
+                _ => continue,
+            };
+            let (Ok(ticks), Ok(seq), Ok(lots)) = (
+                o.price_ticks.parse(),
+                o.order_sequence_number.parse::<u64>(),
+                o.size_remaining_lots.parse(),
+            ) else {
+                continue;
+            };
+            out.push(OpenOrder {
+                venue: VenueId::Phoenix,
+                symbol: g.symbol.clone(),
+                side,
+                outcome: None,
+                price: u.ticks_to_price(ticks).to_f64(),
+                size: u.lots_to_size(lots).to_f64().unwrap_or(0.0),
+                status: OrderStatus::Open,
+                venue_order_id: format!("{ticks}:{seq}"),
+                client_id: None,
+                created_at: None,
+            });
         }
     }
     out
@@ -439,8 +495,20 @@ mod tests {
 
     fn units() -> HashMap<String, Units> {
         HashMap::from([
-            ("AAPL".to_string(), Units { tick_size: 10, base_lots_decimals: 3 }),
-            ("SOL".to_string(), Units { tick_size: 100, base_lots_decimals: 2 }),
+            (
+                "AAPL".to_string(),
+                Units {
+                    tick_size: 10,
+                    base_lots_decimals: 3,
+                },
+            ),
+            (
+                "SOL".to_string(),
+                Units {
+                    tick_size: 100,
+                    base_lots_decimals: 2,
+                },
+            ),
         ])
     }
 
@@ -459,7 +527,11 @@ mod tests {
         for _ in 0..4 {
             h.throttle().await;
         }
-        assert!(t0.elapsed() >= Duration::from_millis(290), "{:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(290),
+            "{:?}",
+            t0.elapsed()
+        );
         h.back_off(Duration::from_millis(200)).await;
         let t1 = Instant::now();
         h.throttle().await;
@@ -477,11 +549,18 @@ mod tests {
         assert_eq!(mm.lot, Some(0.01));
         assert_eq!(mm.decimals, 2);
         assert_eq!(mm.max_leverage, Some(25));
+        let iso: ApiMarket =
+            serde_json::from_str(&j.replace(r#""isolatedOnly":false"#, r#""isolatedOnly":true"#))
+                .unwrap();
+        assert!(!mm.isolated_only && iso.to_model().isolated_only);
     }
 
     #[test]
     fn book_snaps_float_noise() {
-        let u = Units { tick_size: 100, base_lots_decimals: 2 };
+        let u = Units {
+            tick_size: 100,
+            base_lots_decimals: 2,
+        };
         let b: ApiBook = serde_json::from_str(
             r#"{"slot":1,"symbol":"SOL","bids":[[61.06,19.0],[61.04999999999,2.0],[60.0,0.0]],"asks":[[61.07,144.13]],"mid":61.065}"#,
         )
@@ -505,7 +584,10 @@ mod tests {
     fn uninitialized_trader_is_not_onboarded() {
         let j = r#"{"authority":"x","traderPdaIndex":0,"slot":1,"slotIndex":1,"snapshot":{"version":1,"capabilities":{"flags":0,"state":"uninitialized","capabilities":{}},"makerFeeOverrideMultiplier":1.0,"takerFeeOverrideMultiplier":1.0,"subaccounts":[]}}"#;
         let st: TraderStateResponse = serde_json::from_str(j).unwrap();
-        assert!(matches!(account_to_model(&st, &units()), Err(Error::NotOnboarded)));
+        assert!(matches!(
+            account_to_model(&st, &units()),
+            Err(Error::NotOnboarded)
+        ));
     }
 
     /// Trimmed from a live trader (collateral in micro-USDC, short AAPL position).
@@ -518,7 +600,8 @@ mod tests {
             "orders":[{"symbol":"SOL","orders":[{"orderSequenceNumber":"42","side":"bid","orderType":"limit","priceTicks":"6000","priceUsd":"60","sizeRemainingLots":"5","initialSizeLots":"5","reduceOnly":false,"status":"open"}]}],
             "margin":{"effectiveCollateral":{"value":77139272,"decimals":6,"ui":"77.139272"},"unrealizedPnl":{"value":-123122,"decimals":6,"ui":"-0.123122"},"portfolioValue":{"value":77139272,"decimals":6,"ui":"77.139272"},"initialMargin":{"value":22011263,"decimals":6,"ui":"22.011263"},"riskState":"healthy","riskTier":"safe",
               "positions":{"AAPL":{"positionValue":{"value":-695640,"decimals":6,"ui":"-0.695640"},"positionInitialMargin":{"value":34782,"decimals":6,"ui":"0.034782"},"initialMargin":{"value":34782,"decimals":6,"ui":"0.034782"},"maintenanceMargin":{"value":17391,"decimals":6,"ui":"0.017391"},"backstopMargin":{"value":6956,"decimals":6,"ui":"0.006956"},"limitOrderMargin":{"value":0,"decimals":6,"ui":"0"},"liquidationPrice":{"value":32608140,"decimals":3,"ui":"32608.140"}}}}},
-           {"subaccountIndex":1,"sequence":0,"collateral":"1598304"}]}}"#;
+           {"subaccountIndex":1,"sequence":0,"collateral":"1598304",
+            "orders":[{"symbol":"SOL","orders":[{"orderSequenceNumber":"7","side":"ask","priceTicks":"7000","sizeRemainingLots":"1"}]}]}]}}"#;
         let st: TraderStateResponse = serde_json::from_str(j).unwrap();
         let a = account_to_model(&st, &units()).unwrap();
         assert!((a.collateral_usd.unwrap() - (77.262394 + 1.598304)).abs() < 1e-9);
@@ -531,6 +614,15 @@ mod tests {
         assert!((p.mark - 347.82).abs() < 1e-9);
         assert!((p.u_pnl + 0.0003).abs() < 1e-9);
         assert!((p.liq_px.unwrap() - 32608.14).abs() < 1e-9);
-        assert_eq!(open_orders(&st), vec![("SOL".to_string(), 6000, 42, 5)]);
+        let o = &a.open_orders[0];
+        assert_eq!(a.open_orders.len(), 1);
+        assert_eq!(
+            (o.side, o.price, o.size),
+            (OrderSide::Buy, Some(60.0), 0.05)
+        );
+        assert_eq!(
+            (o.status, o.venue_order_id.as_str()),
+            (OrderStatus::Open, "6000:42")
+        );
     }
 }

@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Decimal, Error, Level, Market, MarketKind, OrderResult, OrderStatus, Position,
-    Result, Side, Ticker, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OrderResult,
+    OrderSide, OrderStatus, Position, Result, Side, Ticker, Trade, VenueAccount, VenueId,
+    VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -32,7 +33,8 @@ fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 fn arr(v: &Value) -> Result<&Vec<Value>> {
-    v.as_array().ok_or_else(|| Error::Decode(format!("want array, got {}", short(v))))
+    v.as_array()
+        .ok_or_else(|| Error::Decode(format!("want array, got {}", short(v))))
 }
 
 fn short(v: &Value) -> String {
@@ -99,6 +101,7 @@ impl MarketMeta {
             min_size: self.lot.to_f64(),
             max_leverage: Some(self.max_leverage),
             event_id: None,
+            isolated_only: false,
         }
     }
 }
@@ -113,10 +116,14 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
     Some(Ticker {
         market_id: Market::make_id(V, symbol),
         last: mark,
-        change24h: if yesterday > 0.0 { mark / yesterday - 1.0 } else { 0.0 },
+        change24h: if yesterday > 0.0 {
+            mark / yesterday - 1.0
+        } else {
+            0.0
+        },
         high24h: None,
         low24h: None,
-        volume24h: num(r, "volume_24h").unwrap_or(0.0),
+        volume24h: num(r, "volume_24h"),
         open_interest_usd: open_interest_usd(r),
         funding_long: funding,
         funding_short: funding.map(|f| -f),
@@ -140,7 +147,11 @@ pub(crate) fn marks(prices: &Value) -> HashMap<String, f64> {
 
 /// REST `/book` data or WS `book` data: `{s, l:[[bids],[asks]], t, li?}`.
 pub(crate) fn book(d: &Value) -> Result<Book> {
-    let sides = d.get("l").and_then(Value::as_array).filter(|l| l.len() == 2).ok_or_else(|| Error::Decode(format!("book: {}", short(d))))?;
+    let sides = d
+        .get("l")
+        .and_then(Value::as_array)
+        .filter(|l| l.len() == 2)
+        .ok_or_else(|| Error::Decode(format!("book: {}", short(d))))?;
     let levels = |side: &Value| -> Result<Vec<Level>> {
         arr(side)?
             .iter()
@@ -153,19 +164,43 @@ pub(crate) fn book(d: &Value) -> Result<Book> {
             })
             .collect()
     };
-    Ok(Book { bids: levels(&sides[0])?, asks: levels(&sides[1])?, updated_at: d.get("t").and_then(Value::as_i64).unwrap_or(0) })
+    Ok(Book {
+        bids: levels(&sides[0])?,
+        asks: levels(&sides[1])?,
+        updated_at: d.get("t").and_then(Value::as_i64).unwrap_or(0),
+    })
 }
 
 /// `/kline` row or WS `candle` data: `{t (ms), o, h, l, c, v}`.
 pub(crate) fn candle(r: &Value) -> Result<Candle> {
     let g = |k| num(r, k).ok_or_else(|| Error::Decode(format!("candle {k}: {}", short(r))));
     Ok(Candle {
-        time: r.get("t").and_then(Value::as_i64).ok_or_else(|| Error::Decode("candle t".into()))? / 1000,
+        time: r
+            .get("t")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| Error::Decode("candle t".into()))?
+            / 1000,
         open: g("o")?,
         high: g("h")?,
         low: g("l")?,
         close: g("c")?,
         volume: g("v")?,
+    })
+}
+
+/// WS `trades` row. `d`: open_long | close_short = taker buy. `tc` != normal = liquidation.
+pub(crate) fn trade(r: &Value) -> Option<Trade> {
+    let d = str_of(r, "d")?;
+    Some(Trade {
+        price: num(r, "p")?,
+        size: num(r, "a")?,
+        side: if d == "open_long" || d == "close_short" {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        },
+        time: r.get("t")?.as_i64()?,
+        liquidation: str_of(r, "tc").is_some_and(|c| c != "normal"),
     })
 }
 
@@ -225,7 +260,9 @@ pub(crate) fn positions_rest(data: &Value) -> Result<Vec<Pos>> {
         .iter()
         .map(|r| {
             Ok(Pos {
-                symbol: str_of(r, "symbol").ok_or_else(|| Error::Decode("position symbol".into()))?.to_string(),
+                symbol: str_of(r, "symbol")
+                    .ok_or_else(|| Error::Decode("position symbol".into()))?
+                    .to_string(),
                 long: side_long(str_of(r, "side"), r)?,
                 amount: num(r, "amount").unwrap_or(0.0),
                 entry: num(r, "entry_price").unwrap_or(0.0),
@@ -243,7 +280,9 @@ pub(crate) fn positions_ws(data: &Value) -> Result<Vec<Pos>> {
         .iter()
         .map(|r| {
             Ok(Pos {
-                symbol: str_of(r, "s").ok_or_else(|| Error::Decode("position s".into()))?.to_string(),
+                symbol: str_of(r, "s")
+                    .ok_or_else(|| Error::Decode("position s".into()))?
+                    .to_string(),
                 long: side_long(str_of(r, "d"), r)?,
                 amount: num(r, "a").unwrap_or(0.0),
                 entry: num(r, "p").unwrap_or(0.0),
@@ -253,6 +292,68 @@ pub(crate) fn positions_ws(data: &Value) -> Result<Vec<Pos>> {
             })
         })
         .collect()
+}
+
+/// One open-order row; `k` = (id, client id, symbol, side, price, amount, filled, cancelled, created).
+fn open_order_row(r: &Value, k: [&str; 9]) -> Result<OpenOrder> {
+    let bad = || Error::Decode(format!("open order: {}", short(r)));
+    let filled = num(r, k[6]).unwrap_or(0.0);
+    Ok(OpenOrder {
+        venue: V,
+        symbol: str_of(r, k[2]).ok_or_else(bad)?.to_string(),
+        side: match str_of(r, k[3]) {
+            Some("bid") => OrderSide::Buy,
+            Some("ask") => OrderSide::Sell,
+            _ => return Err(bad()),
+        },
+        outcome: None,
+        // Stop/market rows carry no (or zero) limit price.
+        price: num(r, k[4]).filter(|p| *p > 0.0),
+        size: (num(r, k[5]).ok_or_else(bad)? - filled - num(r, k[7]).unwrap_or(0.0)).max(0.0),
+        status: if filled > 0.0 {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::Open
+        },
+        venue_order_id: r
+            .get(k[0])
+            .filter(|v| !v.is_null())
+            .map(id_string)
+            .ok_or_else(bad)?,
+        client_id: str_of(r, k[1]).map(str::to_string),
+        created_at: r.get(k[8]).and_then(Value::as_i64),
+    })
+}
+
+/// REST `/orders` rows.
+pub(crate) fn orders_rest(data: &Value) -> Result<Vec<OpenOrder>> {
+    let k = [
+        "order_id",
+        "client_order_id",
+        "symbol",
+        "side",
+        "price",
+        "initial_amount",
+        "filled_amount",
+        "cancelled_amount",
+        "created_at",
+    ];
+    arr(data)?.iter().map(|r| open_order_row(r, k)).collect()
+}
+
+/// WS `account_order_updates` rows (`{i,I,s,d,ip,a,f,os,ct}`) applied to the open set by order id:
+/// open/partially_filled upserts, any other status removes.
+pub(crate) fn apply_order_updates(orders: &mut Vec<OpenOrder>, data: &Value) -> Result<()> {
+    // No cancelled amount in updates ("" never matches): a cancel arrives as its own status.
+    let k = ["i", "I", "s", "d", "ip", "a", "f", "", "ct"];
+    for r in arr(data)? {
+        let o = open_order_row(r, k)?;
+        orders.retain(|x| x.venue_order_id != o.venue_order_id);
+        if matches!(str_of(r, "os"), Some("open" | "partially_filled")) {
+            orders.push(o);
+        }
+    }
+    Ok(())
 }
 
 /// `/account/settings` → per-symbol leverage. Markets left at default (max) are omitted
@@ -275,6 +376,7 @@ pub(crate) struct AccountState {
     pub marks: HashMap<String, f64>,
     /// Effective leverage per symbol (settings, else market max).
     pub leverage: HashMap<String, f64>,
+    pub orders: Vec<OpenOrder>,
 }
 
 impl AccountState {
@@ -291,7 +393,10 @@ impl AccountState {
                     p.margin
                 } else {
                     // Cross: initial margin at the symbol's leverage.
-                    self.leverage.get(&p.symbol).filter(|l| **l > 0.0).map_or(0.0, |l| p.amount * mark / l)
+                    self.leverage
+                        .get(&p.symbol)
+                        .filter(|l| **l > 0.0)
+                        .map_or(0.0, |l| p.amount * mark / l)
                 };
                 Position {
                     venue: V,
@@ -317,8 +422,7 @@ impl AccountState {
             equity_usd: self.info.equity,
             u_pnl: positions.iter().map(|p| p.u_pnl).sum(),
             positions,
-            // ponytail: open orders not mapped yet; Open orders widget is post-v1.
-            open_orders: vec![],
+            open_orders: self.orders.clone(),
             collateral_usd: Some(self.info.balance),
             available_usd: Some(self.info.available),
             margin_used_usd: Some(self.info.margin_used),
@@ -328,12 +432,19 @@ impl AccountState {
 
 /// Finds `client_id` in `/orders` (open) rows.
 pub(crate) fn open_order(data: &Value, client_id: &str) -> Option<OrderResult> {
-    let r = data.as_array()?.iter().find(|r| str_of(r, "client_order_id") == Some(client_id))?;
+    let r = data
+        .as_array()?
+        .iter()
+        .find(|r| str_of(r, "client_order_id") == Some(client_id))?;
     let filled = num(r, "filled_amount").unwrap_or(0.0);
     Some(OrderResult {
         client_id: client_id.to_string(),
         venue_order_id: r.get("order_id").map(id_string),
-        status: if filled > 0.0 { OrderStatus::PartiallyFilled } else { OrderStatus::Open },
+        status: if filled > 0.0 {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::Open
+        },
         filled_size: filled,
         avg_price: None,
         tx_signature: None,
@@ -343,7 +454,10 @@ pub(crate) fn open_order(data: &Value, client_id: &str) -> Option<OrderResult> {
 
 /// Finds `client_id` in `/orders/history` rows.
 pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult> {
-    let r = data.as_array()?.iter().find(|r| str_of(r, "client_order_id") == Some(client_id))?;
+    let r = data
+        .as_array()?
+        .iter()
+        .find(|r| str_of(r, "client_order_id") == Some(client_id))?;
     let filled = num(r, "filled_amount").unwrap_or(0.0);
     // Any fill wins over the terminal state: a partial fill then cancel is still a fill.
     let status = match str_of(r, "order_status") {
@@ -365,14 +479,59 @@ pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult
     })
 }
 
+/// REST `/trades/history` rows. `entry_price` is the fill price; `price` is the current mark.
+pub(crate) fn fills(data: &Value) -> Result<Vec<Fill>> {
+    arr(data)?
+        .iter()
+        .map(|r| {
+            let bad = || Error::Decode(format!("fill: {}", short(r)));
+            Ok(Fill {
+                id: r.get("history_id").map(id_string).ok_or_else(bad)?,
+                venue: V,
+                symbol: str_of(r, "symbol").ok_or_else(bad)?.to_string(),
+                side: match str_of(r, "side") {
+                    Some("open_long" | "close_short") => OrderSide::Buy,
+                    Some("open_short" | "close_long") => OrderSide::Sell,
+                    _ => return Err(bad()),
+                },
+                price: num(r, "entry_price").ok_or_else(bad)?,
+                size: num(r, "amount").ok_or_else(bad)?,
+                fee_usd: num(r, "fee").unwrap_or(0.0),
+                pnl_usd: num(r, "pnl"),
+                at: r
+                    .get("created_at")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(bad)?,
+            })
+        })
+        .collect()
+}
+
 fn id_string(v: &Value) -> String {
-    v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())
+    v.as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fills_rows() {
+        let d = json!([
+            {"history_id":19329801,"order_id":315293920,"symbol":"BTC","amount":"0.1","price":"90000","entry_price":"89500","fee":"4.47","pnl":"-12.5","event_type":"fulfill_taker","side":"close_long","created_at":1765000000000_i64,"cause":"normal"},
+            {"history_id":2,"symbol":"SOL","amount":"3","price":"140","entry_price":"139.5","fee":"0.2","pnl":"0","side":"open_short","created_at":1,"cause":"normal"}
+        ]);
+        let f = fills(&d).unwrap();
+        assert_eq!(f[0].id, "19329801");
+        assert_eq!(f[0].side, OrderSide::Sell);
+        assert_eq!(f[0].price, 89500.0);
+        assert_eq!(f[0].pnl_usd, Some(-12.5));
+        assert_eq!(f[1].side, OrderSide::Sell);
+        assert!(fills(&json!([{"history_id":3,"symbol":"X","side":"weird"}])).is_err());
+    }
 
     #[test]
     fn parses_markets_perps_only() {
@@ -425,7 +584,9 @@ mod tests {
 
     #[test]
     fn builds_account_snapshot() {
-        let info = info_rest(&json!({"balance":"1000","account_equity":"1050","available_to_spend":"900","total_margin_used":"150"}));
+        let info = info_rest(
+            &json!({"balance":"1000","account_equity":"1050","available_to_spend":"900","total_margin_used":"150"}),
+        );
         let rest = positions_rest(&json!([
             {"symbol":"BTC","side":"bid","amount":"0.5","entry_price":"100","margin":"0","isolated":false,"liquidation_price":"-1696364.1"},
             {"symbol":"SOL","side":"ask","amount":"10","entry_price":"60","margin":"40","isolated":true,"liquidation_price":"70"}
@@ -435,12 +596,16 @@ mod tests {
             {"s":"SOL","d":"ask","a":"10","p":"60","m":"40","i":true,"l":"70"}
         ])).unwrap();
         assert_eq!(rest, ws);
-        assert_eq!(info_ws(&json!({"b":"1000","ae":"1050","as":"900","mu":"150"})), info);
+        assert_eq!(
+            info_ws(&json!({"b":"1000","ae":"1050","as":"900","mu":"150"})),
+            info
+        );
         let st = AccountState {
             info,
             positions: rest,
             marks: HashMap::from([("BTC".into(), 110.0), ("SOL".into(), 58.0)]),
             leverage: HashMap::from([("BTC".into(), 5.0)]),
+            orders: vec![],
         };
         let a = st.snapshot();
         assert_eq!(a.equity_usd, 1050.0);
@@ -460,8 +625,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_open_orders() {
+        let rest = orders_rest(&json!([
+            {"order_id":315979358,"client_order_id":"c1","symbol":"SOL","side":"bid","price":"100.5","initial_amount":"2","filled_amount":"0.5","cancelled_amount":"0.25","stop_price":null,"order_type":"limit","reduce_only":false,"created_at":1748000000000i64,"updated_at":1748000000001i64},
+            {"order_id":7,"client_order_id":null,"symbol":"BTC","side":"ask","price":"0","initial_amount":"1","filled_amount":"0","cancelled_amount":"0","order_type":"stop_market","created_at":5}
+        ])).unwrap();
+        let mut ws = rest.clone();
+        apply_order_updates(&mut ws, &json!([
+            {"i":7,"I":null,"s":"BTC","d":"ask","p":"0","ip":"0","a":"1","f":"0","oe":"cancel","os":"cancelled","ct":5},
+            {"i":9,"I":"c2","s":"ETH","d":"ask","p":"0","ip":"3000","a":"2","f":"0.5","oe":"fulfill_limit","os":"partially_filled","ct":6}
+        ])).unwrap();
+        assert_eq!(ws.len(), 2);
+        assert_eq!(ws[0], rest[0]);
+        assert_eq!(
+            (ws[1].price, ws[1].size, ws[1].status),
+            (Some(3000.0), 1.5, OrderStatus::PartiallyFilled)
+        );
+        let o = &rest[0];
+        assert_eq!(
+            (o.side, o.price, o.size),
+            (OrderSide::Buy, Some(100.5), 1.25)
+        );
+        assert_eq!(o.status, OrderStatus::PartiallyFilled);
+        assert_eq!(o.venue_order_id, "315979358");
+        assert_eq!(o.client_id.as_deref(), Some("c1"));
+        assert_eq!(o.created_at, Some(1748000000000));
+        let o = &rest[1];
+        assert_eq!(
+            (o.side, o.price, o.status),
+            (OrderSide::Sell, None, OrderStatus::Open)
+        );
+        assert_eq!(o.client_id, None);
+        assert!(
+            orders_rest(&json!([{"order_id":1,"symbol":"X","side":"long","initial_amount":"1"}]))
+                .is_err()
+        );
+        let st = AccountState {
+            orders: rest,
+            ..Default::default()
+        };
+        assert_eq!(st.snapshot().open_orders.len(), 2);
+    }
+
+    #[test]
     fn reads_leverage_settings_object() {
-        let l = leverages(&json!({"can_rfq":false,"margin_settings":[{"symbol":"BTC","isolated":false,"leverage":10},{"symbol":"ETH","leverage":"3"}],"spot_settings":[]}));
+        let l = leverages(
+            &json!({"can_rfq":false,"margin_settings":[{"symbol":"BTC","isolated":false,"leverage":10},{"symbol":"ETH","leverage":"3"}],"spot_settings":[]}),
+        );
         assert_eq!(l["BTC"], 10.0);
         assert_eq!(l["ETH"], 3.0);
     }
@@ -478,13 +688,21 @@ mod tests {
             {"order_id":7,"client_order_id":"a","order_status":"filled","filled_amount":"0.5","average_filled_price":"101.5"}
         ]);
         let a = history_order(&hist, "a").unwrap();
-        assert_eq!((a.status, a.filled_size, a.avg_price), (OrderStatus::Filled, 0.5, Some(101.5)));
+        assert_eq!(
+            (a.status, a.filled_size, a.avg_price),
+            (OrderStatus::Filled, 0.5, Some(101.5))
+        );
         let b = history_order(&hist, "b").unwrap();
         assert_eq!(b.status, OrderStatus::Rejected);
         assert_eq!(b.avg_price, None);
         assert_eq!(b.message.as_deref(), Some("self_trade_prevented"));
         let st = |s: &str, f: &str| {
-            history_order(&json!([{"order_id":1,"client_order_id":"c","order_status":s,"filled_amount":f}]), "c").unwrap().status
+            history_order(
+                &json!([{"order_id":1,"client_order_id":"c","order_status":s,"filled_amount":f}]),
+                "c",
+            )
+            .unwrap()
+            .status
         };
         assert_eq!(st("cancelled", "0.3"), OrderStatus::PartiallyFilled);
         assert_eq!(st("open", "0.3"), OrderStatus::PartiallyFilled);

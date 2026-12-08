@@ -5,7 +5,6 @@ import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
@@ -15,7 +14,8 @@ import { formatCents, formatNumber, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { PHOENIX_RENT_NOTE, activatePhoenix, depositPacifica } from "@/lib/venueSetup";
+import { BETA_CODE, PACIFICA_DEPOSIT_BLOCKED, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
   DEFAULT_SLIPPAGE_BPS,
@@ -26,7 +26,9 @@ import {
   decimal,
   estLiq,
   findReducible,
+  insufficient,
   marginFor,
+  orderOutcome,
   stepDecimals,
 } from "@/lib/trading";
 import { source, toErrorDto } from "@/data/source";
@@ -71,7 +73,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const isPrediction = market.kind === "prediction";
   const link = useWidgetLink(id);
   const wallet = useAccount((s) => s.wallet);
-  const available = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd ?? 0);
+  const availableUsd = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd);
+  const available = availableUsd ?? 0;
   const positions = usePositions();
   useSubs([tickerSub(market), { type: "book", venue: market.venue, symbol: market.symbol, depth: 1 }]);
   const feed = useMarket((s) => s.feeds[market.venue]);
@@ -89,7 +92,6 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const [unit, setUnit] = useState<"base" | "usd">("base");
   const [leverage, setLeverage] = useState(5);
   const [reduceOnly, setReduceOnly] = useState(false);
-  const [tpsl, setTpsl] = useState(false);
   const [amountInput, setAmountInput] = useState("");
   const [reviewOpen, setReviewOpen] = useState(false);
   // One order at a time. "checking" = venue never confirmed (ErrorDto unknown): it may have
@@ -157,16 +159,17 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   function blockReason(): string | null {
     if (wallet.kind === "none") return "Connect a wallet to trade";
     if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
+    if (market.isolatedOnly) return "Isolated-margin market, not supported yet";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
     // ticket only buys predictions; perps may still reduce
-    if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return "Not available in your region";
+    if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return isPrediction ? "Buying not available in your region" : "Not available in your region";
     if (busyUntil > now) return `Busy, retrying in ${Math.ceil((busyUntil - now) / 1000)}s`;
     if (isLimit && limitPrice <= 0) return "Enter a limit price";
     if (quote.size <= 0) return isPrediction ? "Enter an amount" : "Enter a size";
     if (isPrediction && Number(amountInput) < PREDICT_MIN_USD) return `Minimum ${formatUsd(PREDICT_MIN_USD, 0)}`;
     if (reduceOnly && reducible < 0) return "No position to reduce";
     if (reduceOnly && quote.size > positions[reducible].size) return "Size exceeds position";
-    if (quote.cost > available) return isPrediction ? "Insufficient balance" : "Insufficient margin";
+    if (insufficient(quote.cost, availableUsd)) return isPrediction ? "Insufficient balance" : "Insufficient margin";
     return null;
   }
 
@@ -221,27 +224,22 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   }
 
   function report(result: OrderResult, f: Flight) {
+    // venue answered: whatever gated it this session no longer holds
+    if (useUi.getState().venueGates[f.venue]) useUi.getState().setVenueGate(f.venue, null);
     const price = result.avgPrice ?? quote.price;
     const at = isPrediction ? formatCents(price) : formatNumber(price, market.decimals);
-    const sticky = { duration: Infinity };
-    switch (result.status) {
-      case "filled":
-        return toast.success(`Filled ${f.describe} @ ${at}`);
-      case "partially_filled":
-        return toast.info(`Filled ${trim(result.filledSize)} / ${trim(f.requested)} · ${f.describe} @ ${at}. The rest is open.`);
-      case "pending":
-        return toast.info(`Pending: ${f.describe}. Waiting for the venue to match it; it can't be cancelled.`);
-      case "open":
-        return toast.info(`Resting ${f.describe}`);
-      default:
-        return toast.error(`Order ${result.status}: ${result.message ?? f.describe}`, sticky);
-    }
+    const o = orderOutcome(result, f.describe, f.requested, at);
+    toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
   }
 
   function onError(err: ErrorDto) {
     const venue = VENUE_LABEL[market.venue];
     switch (err.kind) {
       case "rejected":
+        if (err.code === BETA_CODE) {
+          useUi.getState().setVenueGate(market.venue, "beta_required");
+          return toast.info(`${venue} needs a beta access code for this wallet`);
+        }
         return toast.error(`Rejected by ${venue}: ${err.message}`, { duration: Infinity });
       case "geo_blocked":
         useUi.getState().setVenueGate(market.venue, "geo_blocked");
@@ -373,7 +371,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         <AmountField
           id={`${id}-amount`}
           label="Amount"
-          aside={canTrade ? `Available ${formatUsd(available)}` : undefined}
+          aside={canTrade && availableUsd !== undefined ? `Available ${formatUsd(available)}` : undefined}
           value={amountInput}
           placeholder="0.00"
           onChange={setAmountInput}
@@ -388,7 +386,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           <AmountField
             id={`${id}-size`}
             label="Size"
-            aside={canTrade ? `Available ${formatUsd(available)}` : undefined}
+            aside={canTrade && availableUsd !== undefined ? `Available ${formatUsd(available)}` : undefined}
             value={sizeInput}
             placeholder="0"
             onChange={setSizeInput}
@@ -430,17 +428,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 </SelectContent>
               </Select>
             </div>
-            <div className="flex items-center gap-3">
-              <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
-              <CheckField id={`${id}-tpsl`} label="TP/SL" checked={tpsl} onChange={setTpsl} />
-            </div>
+            <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
           </div>
-          {tpsl && (
-            <div className="grid grid-cols-2 gap-2">
-              <Input aria-label="Take profit price" placeholder="TP price" inputMode="decimal" className="h-8 font-mono" />
-              <Input aria-label="Stop loss price" placeholder="SL price" inputMode="decimal" className="h-8 font-mono" />
-            </div>
-          )}
         </>
       )}
 
@@ -461,8 +450,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         {flight?.phase === "checking" && (
           <CheckingStatus stale={now - flight.since > STILL_CHECKING_MS} refreshing={refreshing} onRefresh={refresh} />
         )}
-        {gate === "not_onboarded" && wallet.kind === "key" ? (
-          <VenueSetupCta venue={market.venue} />
+        {(gate === "not_onboarded" || gate === "beta_required") && wallet.kind === "key" ? (
+          <VenueSetupCta venue={market.venue} beta={gate === "beta_required"} />
         ) : wallet.kind === "none" ? (
           <Button
             variant="secondary"
@@ -547,8 +536,9 @@ function CheckingStatus({ stale, refreshing, onRefresh }: { stale: boolean; refr
 }
 
 /** Venue said not_onboarded: the one-time setup replaces the submit button. */
-function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
+function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean }) {
   const [running, setRunning] = useState(false);
+  const agent = useAccount((s) => s.wallet.pacificaAgent);
   const go = async (action: () => unknown) => {
     setRunning(true);
     await action();
@@ -565,20 +555,39 @@ function VenueSetupCta({ venue }: { venue: Market["venue"] }) {
       </div>
     );
   }
+  if (beta) {
+    return (
+      <div className="flex flex-col items-center gap-1.5">
+        <PacificaBetaCode />
+        <p className="text-center text-[11px] text-muted-foreground">{VENUE_LABEL[venue]} is invite-only. Enter your beta code.</p>
+      </div>
+    );
+  }
+  if (venue === "pacifica" && !agent) {
+    return (
+      <div className="flex flex-col gap-1.5">
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled={running} onClick={() => go(approvePacificaKey)}>
+          {running && <IconLoader2 className="animate-spin" aria-hidden />}
+          Approve trading key
+        </Button>
+        <p className="text-center text-[11px] text-muted-foreground">One-time. Lets Desk sign Pacifica orders without your main key.</p>
+      </div>
+    );
+  }
   if (venue === "pacifica") {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" onClick={depositPacifica}>
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled title={PACIFICA_DEPOSIT_BLOCKED}>
           Deposit to Pacifica
         </Button>
-        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral before your first trade.</p>
+        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first. {PACIFICA_DEPOSIT_BLOCKED}.</p>
       </div>
     );
   }
   return <p className="text-center text-[12px] text-muted-foreground">{VENUE_LABEL[venue]} account isn't set up yet.</p>;
 }
 
-/** Applies orderbook / event-card prefill sent on this ticket's link group (or to every ticket). */
+/** Applies orderbook / event-card prefill sent on this ticket's link group ("none" = unlinked tickets). */
 function useTicketIntent(p: {
   id: string;
   config: Config;
@@ -595,7 +604,8 @@ function useTicketIntent(p: {
   useEffect(() => {
     if (!intent || intent.nonce === seen.current) return;
     seen.current = intent.nonce;
-    if (intent.link !== link && intent.link !== "none") return;
+    // unlinked sender reaches only unlinked tickets; colour groups stay untouched
+    if (intent.link !== link) return;
     if (intent.market) {
       if (link === "none") useBoards.getState().updateWidget(id, { config: { ...config, market: intent.market } });
       else useBoards.getState().setLinkMarket(link, intent.market);

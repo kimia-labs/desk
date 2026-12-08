@@ -84,6 +84,18 @@ pub trait Signer: Send + Sync {
     /// Sign raw bytes: a JSON payload (Pacifica) or a serialized Solana tx message (Phoenix,
     /// Jupiter). May block on Touch ID; returns `Error::Signer` if the user cancels.
     async fn sign(&self, message: &[u8], purpose: SignPurpose) -> Result<Signature>;
+    /// Several messages under one authorization (one Touch ID for one user action).
+    async fn sign_many(
+        &self,
+        messages: &[Vec<u8>],
+        purpose: SignPurpose,
+    ) -> Result<Vec<Signature>> {
+        let mut out = Vec::with_capacity(messages.len());
+        for m in messages {
+            out.push(self.sign(m, purpose).await?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
