@@ -1,68 +1,109 @@
-import { useState } from "react";
-import { motion } from "motion/react";
-import { IconCheck, IconPencil, IconSearch } from "@tabler/icons-react";
+import {
+  IconEye,
+  IconEyeOff,
+  IconPlus,
+  IconPointer,
+  IconSettings,
+  IconVolume,
+  IconVolumeOff,
+  type Icon,
+} from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { useBoards } from "@/store/boards";
-import { useUi } from "@/store/ui";
+import { useSettings } from "@/store/settings";
+import { openSettings, useUi } from "@/store/ui";
+import { AccountMenu } from "@/shell/AccountMenu";
+import { BoardTabs } from "@/shell/BoardTabs";
+import { HotkeysPopover } from "@/shell/HotkeysPopover";
+import { NavBalance } from "@/shell/NavBalance";
+import { NavTip } from "@/shell/NavTip";
+import { PanicMenu } from "@/shell/PanicMenu";
+import { SessionChip } from "@/shell/SessionChip";
+import { FOCUS_RING } from "@/shell/navClasses";
+import kimiaMark from "@/assets/brand/kimia-mark.png";
 
-// ponytail: Globe/News are placeholders until defined; Boards is the only live section
-const SECTIONS = ["Boards", "Globe", "News"] as const;
+const ICON_BTN = "text-muted-foreground";
+const ICON_BTN_ON = "skeuo bg-panel text-foreground";
+/** HotkeysPopover renders its own trigger; match the ghost icon buttons around it. */
+const HOTKEYS_TRIGGER = cn(
+  "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-panel hover:text-foreground",
+  FOCUS_RING,
+);
 
-export function TopNav() {
-  const [section, setSection] = useState<(typeof SECTIONS)[number]>("Boards");
-  const editMode = useBoards((s) => s.editMode);
+const toggleDesigner = () => useUi.getState().set({ designerMode: !useUi.getState().designerMode });
+const toggleHideBalances = () => useSettings.getState().set({ hideBalances: !useSettings.getState().hideBalances });
+const toggleFillSound = () => useSettings.getState().set({ fillSound: !useSettings.getState().fillSound });
+const toggleWidgetPalette = () => useUi.getState().set({ widgetPaletteOpen: !useUi.getState().widgetPaletteOpen });
+
+export function TopNav({ onCloseBoard }: { onCloseBoard: (id: string) => void }) {
+  const isDesigner = useUi((s) => s.designerMode);
+  const isHidden = useSettings((s) => s.hideBalances);
+  const isSoundOn = useSettings((s) => s.fillSound);
+  const isPaletteOpen = useUi((s) => s.widgetPaletteOpen);
 
   return (
-    <div data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-6">
-      <button
-        type="button"
-        onClick={() => useUi.getState().set({ commandOpen: true })}
-        aria-label="Search markets, widgets and boards (⌘K)"
-        className="flex h-12 w-[300px] shrink-0 items-center gap-3 rounded-[18px] bg-background/60 px-4 text-[14px] text-muted-foreground transition-colors duration-150 hover:text-foreground"
-      >
-        <IconSearch className="h-[18px] w-[18px]" aria-hidden />
-        <span className="flex-1 text-left">Search markets, widgets…</span>
-        <kbd className="rounded-md bg-panel px-1.5 py-0.5 font-mono text-[11px] text-faint">⌘K</kbd>
-      </button>
+    <div data-tauri-drag-region className="flex h-14 shrink-0 items-center gap-3">
+      <img src={kimiaMark} alt="Desk" width={20} height={20} className="h-5 w-5 shrink-0" />
+      <BoardTabs onCloseBoard={onCloseBoard} />
 
-      <div className="h-7 w-px bg-line" />
-
-      <nav className="flex items-center gap-7">
-        {SECTIONS.map((s) => (
-          <button
-            key={s}
-            type="button"
-            aria-current={section === s ? "page" : undefined}
-            onClick={() => setSection(s)}
-            className={cn(
-              "relative py-1 text-[15px] transition-colors duration-150",
-              section === s ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-            )}
+      <div className="ml-auto flex shrink-0 items-center gap-1">
+        <NavBalance />
+        <SessionChip />
+        <PanicMenu />
+        <HotkeysPopover className={HOTKEYS_TRIGGER} />
+        <NavToggle
+          icon={IconPointer}
+          label="Designer mode: draw orders on the chart"
+          isOn={isDesigner}
+          onToggle={toggleDesigner}
+        />
+        <NavToggle
+          icon={isHidden ? IconEyeOff : IconEye}
+          label={isHidden ? "Show balances" : "Hide balances"}
+          isOn={isHidden}
+          onToggle={toggleHideBalances}
+        />
+        <NavToggle
+          icon={isSoundOn ? IconVolume : IconVolumeOff}
+          label={isSoundOn ? "Mute fill sound" : "Unmute fill sound"}
+          isOn={isSoundOn}
+          onToggle={toggleFillSound}
+        />
+        <NavTip label="Settings" keys="⌘,">
+          <Button variant="ghost" size="icon" aria-label="Settings" onClick={() => openSettings()} className={ICON_BTN}>
+            <IconSettings aria-hidden />
+          </Button>
+        </NavTip>
+        <NavTip label="Add widget">
+          <Button variant="ghost" size="icon" aria-label="Add widget"
+            aria-expanded={isPaletteOpen}
+            onClick={toggleWidgetPalette}
+            className={ICON_BTN}
           >
-            {s}
-            {section === s && (
-              <motion.span
-                layoutId="nav-underline"
-                className="absolute inset-x-0 -bottom-1 h-0.5 rounded-full bg-foreground"
-                transition={{ type: "spring", stiffness: 500, damping: 40 }}
-              />
-            )}
-          </button>
-        ))}
-      </nav>
-
-      <div className="ml-auto flex items-center gap-2">
-        <Button
-          variant={editMode ? "default" : "secondary"}
-          className={cn("h-10 rounded-chip px-4", !editMode && "bg-panel hover:bg-panel-2")}
-          aria-pressed={editMode}
-          onClick={() => useBoards.getState().setEditMode(!editMode)}
-        >
-          {editMode ? <IconCheck aria-hidden /> : <IconPencil aria-hidden />}
-          {editMode ? "Done" : "Edit"}
-        </Button>
+            <IconPlus aria-hidden />
+          </Button>
+        </NavTip>
+        <AccountMenu />
       </div>
     </div>
+  );
+}
+
+type ToggleProps = { icon: Icon; label: string; isOn: boolean; onToggle: () => void };
+
+function NavToggle({ icon: ToggleIcon, label, isOn, onToggle }: ToggleProps) {
+  return (
+    <NavTip label={label}>
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-label={label}
+        aria-pressed={isOn}
+        onClick={onToggle}
+        className={cn(ICON_BTN, isOn && ICON_BTN_ON)}
+      >
+        <ToggleIcon aria-hidden />
+      </Button>
+    </NavTip>
   );
 }

@@ -1,28 +1,28 @@
-import { source } from "@/data/source";
-import { useSettings } from "@/store/settings";
+import { isDesktopSource, source } from "@/data/source";
+import { useSession } from "@/store/session";
 import { useUi } from "@/store/ui";
 
 /**
- * Mock Touch ID gate (Wallet & Signing.md, Option A). Resolves true when approved.
- * Trades honour the Security mode (every trade, or an unlock window of N minutes);
- * `always` (withdrawals, approvals, claims, key export) asks every time.
- * The TouchIdDialog overlay renders the request and fakes the sensor delay.
+ * Gate before signing. Resolves true when the action may go ahead.
+ * - Trades in session mode: one Touch ID unlocks the session, later trades pass straight through.
+ * - Trades in every-trade mode, and `always` actions (withdraw, approve, export): Touch ID each time.
+ * The desktop signer shows the real Touch ID itself for per-action prompts, so only the browser
+ * mock shows TouchIdDialog for those.
  */
 export function authorize(reason: string, { always = false } = {}): Promise<boolean> {
-  // Rust signer runs the real Touch ID prompt itself; a mock one here would ask twice
-  if (source?.kind === "rust") return Promise.resolve(true);
-  const { touchId } = useSettings.getState();
-  const ui = useUi.getState();
-  const windowed = !always && touchId !== "every";
-  if (windowed && Date.now() < ui.unlockedUntil) return Promise.resolve(true);
+  const isSessionTrade = !always && useSession.getState().mode.mode === "session";
+  if (isSessionTrade) return useSession.getState().ensureUnlocked();
+  if (isDesktopSource(source)) return Promise.resolve(true);
+  return mockTouchId(reason);
+}
 
+function mockTouchId(reason: string): Promise<boolean> {
   return new Promise((resolve) => {
-    ui.set({
+    useUi.getState().set({
       touchIdRequest: {
         reason,
         resolve: (ok) => {
-          const patch = ok && windowed ? { unlockedUntil: Date.now() + Number(touchId) * 60_000 } : {};
-          useUi.getState().set({ touchIdRequest: null, ...patch });
+          useUi.getState().set({ touchIdRequest: null });
           resolve(ok);
         },
       },

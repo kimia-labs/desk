@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Book, Candle, Error, Fill, Market, OrderRequest, OrderResult, PredictionEvent, Pubkey, Result,
-    Signer, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Error, Fill, FundingRate, Market, OrderRequest, OrderResult, PredictionEvent,
+    Pubkey, Result, Signer, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
 };
 
 /// What the app wants streamed. The full desired set is sent on a `watch` channel;
@@ -57,6 +57,13 @@ pub enum Event {
     },
 }
 
+fn unsupported(what: &str) -> Error {
+    Error::Rejected {
+        code: "unsupported".into(),
+        message: format!("{what} not supported on this venue"),
+    }
+}
+
 /// One implementation per venue crate. All methods are safe to call concurrently.
 #[async_trait]
 pub trait Venue: Send + Sync {
@@ -86,6 +93,20 @@ pub trait Venue: Send + Sync {
         Err(Error::Other("fills not supported on this venue".into()))
     }
 
+    /// Settled funding rates in `[from, to]` (unix ms), oldest first. Venues without a
+    /// history source keep this default (`Rejected`, code `unsupported`).
+    async fn funding_history(
+        &self,
+        _symbol: &str,
+        _from: i64,
+        _to: i64,
+    ) -> Result<Vec<FundingRate>> {
+        Err(Error::Rejected {
+            code: "unsupported".into(),
+            message: "funding history not available on this venue".into(),
+        })
+    }
+
     /// Long-running: connects, follows `subs`, reconnects with backoff, pushes `Event`s.
     /// Returns when `tx` is closed or `subs` sender is dropped. Errors only if unrecoverable.
     async fn run(
@@ -97,6 +118,19 @@ pub trait Venue: Send + Sync {
     /// Rounds to tick/lot, builds, signs via `signer`, sends, and confirms.
     /// On ambiguous failure returns `Error::Unknown`; caller then calls `order_status`.
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult>;
+    /// Several orders for one click (scale orders), one result per request in order. Venues
+    /// override to sign once; the default places them one by one.
+    async fn place_orders(
+        &self,
+        reqs: &[OrderRequest],
+        signer: &dyn Signer,
+    ) -> Vec<Result<OrderResult>> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.place_order(req, signer).await);
+        }
+        out
+    }
     /// Venues without cancel (Jupiter Predict) return `Error::Rejected`.
     async fn cancel_order(
         &self,
@@ -104,6 +138,22 @@ pub trait Venue: Send + Sync {
         venue_order_id: &str,
         signer: &dyn Signer,
     ) -> Result<()>;
+    /// Set (or replace) TP and/or SL on an open perp position; `position_side` is Long/Short.
+    /// A `None` leg is left as is. To remove a leg, cancel its trigger row from `open_orders`.
+    async fn set_position_tpsl(
+        &self,
+        _symbol: &str,
+        _position_side: crate::Side,
+        _take_profit: Option<&crate::TpSl>,
+        _stop_loss: Option<&crate::TpSl>,
+        _signer: &dyn Signer,
+    ) -> Result<()> {
+        Err(unsupported("TP/SL"))
+    }
+    /// Cancel every open order, on one symbol or (None) all. Returns how many were cancelled.
+    async fn cancel_all(&self, _symbol: Option<&str>, _signer: &dyn Signer) -> Result<u32> {
+        Err(unsupported("cancel all"))
+    }
     /// Reconcile by client id after `Error::Unknown`.
     /// `Ok(None)` ONLY when it is proven the order can never execute (its signed expiry /
     /// blockhash has passed AND the venue shows no trace). While it still could land, or when

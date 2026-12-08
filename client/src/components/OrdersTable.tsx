@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { VenueLogo } from "@/components/market";
 import { formatCents, formatNumber } from "@/lib/format";
+import { TPSL_LABEL, tpslLegOf } from "@/lib/tradeActions";
 import { cn } from "@/lib/utils";
 import type { OpenOrder } from "@/model";
 import { source, toErrorDto } from "@/data/source";
@@ -42,6 +43,8 @@ export function OrdersTable({ orders, className }: { orders: OpenOrder[]; classN
         {orders.map((o) => {
           const market = marketById(`${o.venue}:${o.symbol}`);
           const isPrediction = market?.kind === "prediction";
+          const decimals = market?.decimals ?? 2;
+          const leg = tpslLegOf(o);
           const side = o.outcome ? `${o.side} ${o.outcome}` : o.side === "buy" ? "Long" : "Short";
           return (
             <tr key={o.venueOrderId} className="hover:bg-panel-2/50">
@@ -52,7 +55,8 @@ export function OrdersTable({ orders, className }: { orders: OpenOrder[]; classN
               </td>
               <td className={cn(td, "capitalize")}>{side}</td>
               <td className={cn(td, num)}>
-                {o.price === undefined ? "Market" : isPrediction ? formatCents(o.price) : formatNumber(o.price, market?.decimals ?? 2)}
+                {leg && o.triggerPrice !== undefined ? `${TPSL_LABEL[leg]} @ ${formatNumber(o.triggerPrice, decimals)} · ` : null}
+                {o.price === undefined ? "Market" : isPrediction ? formatCents(o.price) : formatNumber(o.price, decimals)}
               </td>
               <td className={cn(td, num)}>{sizeText(o.size)}</td>
               <td className={td}>{STATUS_LABEL[o.status]}</td>

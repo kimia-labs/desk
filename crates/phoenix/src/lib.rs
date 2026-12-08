@@ -15,7 +15,7 @@ pub mod tx;
 pub mod units;
 pub mod ws;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +23,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use desk_model::{
-    Book, Candle, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderSide, Pubkey,
-    Result, SignPurpose, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
+    Book, Candle, Error, Event, Fill, Market, OrderKind, OrderRequest, OrderResult, OrderSide,
+    Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Venue, VenueAccount,
+    VenueId,
 };
+use phoenix_rise::ix::prelude::Direction;
 use serde_json::json;
 use solana_instruction::Instruction;
+use solana_pubkey::Pubkey as SPubkey;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::rest::{ApiBook, ApiCandle, ApiMarket, ExchangeKeys, Http, TraderStateResponse};
@@ -77,6 +80,14 @@ const MAX_FUNDS_LAMPORTS: u64 = 10_000_000;
 
 /// How many recent trader-PDA txs `order_status` scans for an id missing from the journal.
 const RECONCILE_SCAN: usize = 50;
+
+/// Most a first TP/SL may take in SOL beyond fees: conditional-orders account rent (~0.008).
+const MAX_CONDITIONAL_ACCOUNT_LAMPORTS: u64 = 20_000_000;
+
+/// ponytail: cancel_all ixs per tx not measured against CU/account limits; 4 is conservative.
+const MAX_CANCEL_ALL_PER_TX: usize = 4;
+
+const FILLS_PAGE: u32 = 100;
 
 pub struct Phoenix {
     pub cfg: Config,
@@ -231,8 +242,115 @@ impl Phoenix {
     /// Read-only pre-trade check: build the order for `authority` and simulate it unsigned.
     /// Returns compute units, or the mapped program error. Never signs or sends.
     pub async fn simulate_order(&self, req: &OrderRequest, authority: &Pubkey) -> Result<u64> {
-        let plan = self.build_order(req, authority).await?;
-        self.simulate(&[plan.ix], authority).await.map(|(cu, _)| cu)
+        self.simulate_orders(std::slice::from_ref(req), authority)
+            .await
+    }
+
+    /// `simulate_order` for orders packed into one tx, as `place_orders` sends them.
+    pub async fn simulate_orders(&self, reqs: &[OrderRequest], authority: &Pubkey) -> Result<u64> {
+        let mut ixs = Vec::new();
+        for req in reqs {
+            ixs.extend(self.build_order(req, authority).await?.ixs());
+        }
+        self.simulate(&ixs, authority).await.map(|(cu, _)| cu)
+    }
+
+    async fn conditional_orders(&self, authority: &SPubkey) -> Result<Option<Vec<u8>>> {
+        self.rpc
+            .account_data(&tx::conditional_orders_address(authority)?)
+            .await
+    }
+
+    /// Prepends the one-time conditional-orders account (rent) and bounds what the tx may
+    /// take from the wallet before any Touch ID.
+    async fn with_new_conditional_account(
+        &self,
+        mut ixs: Vec<Instruction>,
+        authority: SPubkey,
+    ) -> Result<Vec<Instruction>> {
+        ixs.insert(0, tx::create_conditional_orders_ix(authority)?);
+        let probe = tx::with_budget(tx::MAX_CU, 0, &ixs);
+        let m = tx::compile(&authority, &probe, solana_hash::Hash::default())?;
+        self.check_cost(
+            &m,
+            &authority,
+            MAX_CONDITIONAL_ACCOUNT_LAMPORTS,
+            "tpsl_unsafe",
+        )
+        .await?;
+        Ok(ixs)
+    }
+
+    async fn ensure_conditional_account(
+        &self,
+        ixs: Vec<Instruction>,
+        authority: SPubkey,
+    ) -> Result<Vec<Instruction>> {
+        match self.conditional_orders(&authority).await? {
+            Some(_) => Ok(ixs),
+            None => self.with_new_conditional_account(ixs, authority).await,
+        }
+    }
+
+    async fn submit_trade(&self, ixs: &[Instruction], signer: &dyn Signer) -> Result<()> {
+        self.submit(ixs, signer, SignPurpose::Trade, async |_: &str, _: u64| {
+            Ok(())
+        })
+        .await
+        .map(drop)
+    }
+
+    /// Cancel instructions for one TP/SL leg ("cond:gt" / "cond:lt") on `symbol`.
+    async fn tpsl_cancel_ixs(
+        &self,
+        m: &ApiMarket,
+        authority: SPubkey,
+        direction: Direction,
+    ) -> Result<Vec<Instruction>> {
+        let none = || reject("not_found", format!("no TP/SL on {}", m.symbol));
+        let data = self
+            .conditional_orders(&authority)
+            .await?
+            .ok_or_else(none)?;
+        let ixs = self
+            .leg_cancel_ixs(m, authority, &data, &[direction])
+            .await?;
+        if ixs.is_empty() {
+            return Err(none());
+        }
+        Ok(ixs)
+    }
+
+    /// Cancel ixs for every active leg on `m` in `directions`. Phoenix builds them from the
+    /// direction (as its SDK examples do), so we never encode the on-chain leg flags ourselves.
+    async fn leg_cancel_ixs(
+        &self,
+        m: &ApiMarket,
+        authority: SPubkey,
+        conditional_orders: &[u8],
+        directions: &[Direction],
+    ) -> Result<Vec<Instruction>> {
+        let mut ixs = Vec::new();
+        for leg in tx::active_legs(conditional_orders, tx::asset_id(m)?, directions)? {
+            let built: Vec<tx::ApiIx> = self
+                .http
+                .post(
+                    "/v1/ix/cancel-conditional-order",
+                    &json!({
+                        "authority": authority.to_string(),
+                        "traderPdaIndex": 0,
+                        "symbol": m.symbol,
+                        "conditionalOrderIndex": leg.index,
+                        "executionDirection": tx::execution_direction(leg.direction),
+                    }),
+                    None,
+                )
+                .await?;
+            for ix in &built {
+                ixs.push(tx::api_ix(ix)?);
+            }
+        }
+        Ok(ixs)
     }
 
     /// Market orders need a reference price (best opposite level); taking orders get a
@@ -253,6 +371,7 @@ impl Phoenix {
                 )
             }
             OrderKind::Limit { tif, .. } => (None, tif == desk_model::TimeInForce::Ioc),
+            OrderKind::Stop { .. } => (None, false),
         };
         let last_valid_slot = match taking {
             true => Some(self.rpc.slot().await? + self.cfg.order_slot_window),
@@ -266,6 +385,92 @@ impl Phoenix {
             ref_ticks,
             last_valid_slot,
         )
+    }
+
+    /// Claims the id atomically (a concurrent duplicate is rejected before anything is built),
+    /// then builds. A failed build frees the id for a retry.
+    async fn claim_and_build(
+        &self,
+        req: &OrderRequest,
+        authority: &Pubkey,
+    ) -> Result<tx::OrderPlan> {
+        self.journal.claim(&req.client_id, &req.symbol).await?;
+        let plan = self.build_order(req, authority).await;
+        if plan.is_err() {
+            self.journal.release_unsigned(&req.client_id).await;
+        }
+        plan
+    }
+
+    /// Every built order in one tx. The journal maps each client id to the tx before it's sent.
+    async fn send_packed(
+        &self,
+        built: &[(&OrderRequest, &tx::OrderPlan)],
+        signer: &dyn Signer,
+    ) -> Result<String> {
+        let mut ixs: Vec<Instruction> = built.iter().flat_map(|(_, p)| p.ixs()).collect();
+        if built
+            .iter()
+            .any(|(r, _)| r.take_profit.is_some() || r.stop_loss.is_some())
+        {
+            ixs = self
+                .ensure_conditional_account(ixs, tx::spk(&signer.pubkey()))
+                .await?;
+        }
+        let (sig, _) = self
+            .submit(
+                &ixs,
+                signer,
+                SignPurpose::Trade,
+                async |sig: &str, last_valid: u64| {
+                    for (r, p) in built {
+                        self.journal
+                            .record(&r.client_id, sig, last_valid, p.lots)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(sig)
+    }
+
+    /// One result per request, in order. A build failure is that order's alone; a tx failure
+    /// (they land or fail together) is every built order's.
+    async fn place_packed(
+        &self,
+        reqs: &[OrderRequest],
+        signer: &dyn Signer,
+    ) -> Vec<Result<OrderResult>> {
+        let authority = signer.pubkey();
+        let mut plans = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            plans.push(self.claim_and_build(req, &authority).await);
+        }
+        let built: Vec<(&OrderRequest, &tx::OrderPlan)> = reqs
+            .iter()
+            .zip(&plans)
+            .filter_map(|(r, p)| Some((r, p.as_ref().ok()?)))
+            .collect();
+        let sent = match built.is_empty() {
+            true => Err(Error::Other("no order could be built".into())),
+            false => self.send_packed(&built, signer).await,
+        };
+        let mut out = Vec::with_capacity(reqs.len());
+        for (req, plan) in reqs.iter().zip(&plans) {
+            out.push(match (plan, &sent) {
+                (Err(e), _) => Err(e.clone()),
+                (Ok(_), Err(e)) => {
+                    self.journal.release_unsigned(&req.client_id).await;
+                    Err(e.clone())
+                }
+                (Ok(p), Ok(sig)) => {
+                    self.result_from_chain(sig, &req.symbol, Some(p.lots), &req.client_id)
+                        .await
+                }
+            });
+        }
+        out
     }
 
     /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned.
@@ -541,6 +746,30 @@ fn rejected(client_id: &str, sig: &str, msg: &str) -> OrderResult {
     }
 }
 
+/// Places `reqs` in packs of `MAX_ORDERS_PER_TX`. Once the user declines Touch ID no later pack
+/// is offered: they all fail with that error, so approving a later prompt can't leave a partial
+/// batch.
+async fn in_packs<'a, F, Fut>(reqs: &'a [OrderRequest], mut place: F) -> Vec<Result<OrderResult>>
+where
+    F: FnMut(&'a [OrderRequest]) -> Fut,
+    Fut: std::future::Future<Output = Vec<Result<OrderResult>>>,
+{
+    let mut out = Vec::with_capacity(reqs.len());
+    for chunk in reqs.chunks(tx::MAX_ORDERS_PER_TX) {
+        let results = place(chunk).await;
+        let declined = results.iter().find_map(|r| match r {
+            Err(e @ Error::Signer(_)) => Some(e.clone()),
+            _ => None,
+        });
+        out.extend(results);
+        if let Some(e) = declined {
+            out.extend((out.len()..reqs.len()).map(|_| Err(e.clone())));
+            break;
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl Venue for Phoenix {
     fn id(&self) -> VenueId {
@@ -593,9 +822,14 @@ impl Venue for Phoenix {
                 to * 1000
             ))
             .await?;
+        let units = self.cached_units(symbol);
         let mut v: Vec<Candle> = c
             .iter()
             .map(|c| c.to_model(1000))
+            .map(|c| match &units {
+                Some(u) => rest::snap_candle(c, u),
+                None => c,
+            })
             .filter(|c| c.time >= from && c.time <= to)
             .collect();
         v.sort_by_key(|c| c.time);
@@ -615,31 +849,18 @@ impl Venue for Phoenix {
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
-        // Claim the id atomically; a concurrent duplicate is rejected before anything is built.
-        self.journal.claim(&req.client_id, &req.symbol).await?;
-        let r = async {
-            let plan = self.build_order(req, &signer.pubkey()).await?;
-            let lots = plan.lots;
-            let (sig, _) = self
-                .submit(
-                    &[plan.ix],
-                    signer,
-                    SignPurpose::Trade,
-                    async |sig: &str, last_valid: u64| {
-                        self.journal
-                            .record(&req.client_id, sig, last_valid, lots)
-                            .await
-                    },
-                )
-                .await?;
-            self.result_from_chain(&sig, &req.symbol, Some(lots), &req.client_id)
-                .await
-        }
-        .await;
-        if r.is_err() {
-            self.journal.release_unsigned(&req.client_id).await;
-        }
-        r
+        self.place_packed(std::slice::from_ref(req), signer)
+            .await
+            .remove(0)
+    }
+
+    /// Up to `MAX_ORDERS_PER_TX` orders per tx: one Touch ID and one landing per chunk.
+    async fn place_orders(
+        &self,
+        reqs: &[OrderRequest],
+        signer: &dyn Signer,
+    ) -> Vec<Result<OrderResult>> {
+        in_packs(reqs, |chunk| self.place_packed(chunk, signer)).await
     }
 
     async fn cancel_order(
@@ -649,15 +870,89 @@ impl Venue for Phoenix {
         signer: &dyn Signer,
     ) -> Result<()> {
         let (m, keys) = self.market(symbol).await?;
-        let ix = tx::cancel_ix(&m, &keys, tx::spk(&signer.pubkey()), venue_order_id)?;
-        self.submit(
-            &[ix],
-            signer,
-            SignPurpose::Trade,
-            async |_: &str, _: u64| Ok(()),
-        )
-        .await
-        .map(|_| ())
+        let authority = tx::spk(&signer.pubkey());
+        let ixs = match tx::parse_conditional_order_id(venue_order_id)? {
+            Some(direction) => self.tpsl_cancel_ixs(&m, authority, direction).await?,
+            None => vec![tx::cancel_ix(&m, &keys, authority, venue_order_id)?],
+        };
+        self.submit_trade(&ixs, signer).await
+    }
+
+    /// Cancels the existing leg in each given direction, then places the new pair: one tx.
+    async fn set_position_tpsl(
+        &self,
+        symbol: &str,
+        position_side: Side,
+        take_profit: Option<&TpSl>,
+        stop_loss: Option<&TpSl>,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        let long = match position_side {
+            Side::Long => true,
+            Side::Short => false,
+            other => {
+                return Err(reject(
+                    "local_side",
+                    format!("{other:?} is not a perp side"),
+                ));
+            }
+        };
+        let (m, keys) = self.market(symbol).await?;
+        let authority = tx::spk(&signer.pubkey());
+        let pair = tx::trigger_pair(take_profit, stop_loss, long, &m.units())?
+            .ok_or_else(|| reject("local_tpsl", "no TP or SL given"))?;
+        let place = tx::position_tpsl_ix(&m, &keys, authority, pair)?;
+        let ixs = match self.conditional_orders(&authority).await? {
+            Some(data) => {
+                let replaced = [
+                    pair.greater.map(|_| Direction::GreaterThan),
+                    pair.less.map(|_| Direction::LessThan),
+                ];
+                let directions: Vec<Direction> = replaced.into_iter().flatten().collect();
+                let mut ixs = self
+                    .leg_cancel_ixs(&m, authority, &data, &directions)
+                    .await?;
+                ixs.push(place);
+                ixs
+            }
+            None => {
+                self.with_new_conditional_account(vec![place], authority)
+                    .await?
+            }
+        };
+        self.submit_trade(&ixs, signer).await
+    }
+
+    /// One `cancel_all` per market with resting orders; TP/SL legs are left alone.
+    async fn cancel_all(&self, symbol: Option<&str>, signer: &dyn Signer) -> Result<u32> {
+        let acct = self.fetch_account(&signer.pubkey()).await?;
+        let mut per_market: BTreeMap<String, u32> = BTreeMap::new();
+        for o in &acct.open_orders {
+            if o.order_type.is_trigger() || symbol.is_some_and(|s| s != o.symbol) {
+                continue;
+            }
+            *per_market.entry(o.symbol.clone()).or_default() += 1;
+        }
+        let authority = tx::spk(&signer.pubkey());
+        let mut ixs = Vec::with_capacity(per_market.len());
+        for sym in per_market.keys() {
+            let (m, keys) = self.market(sym).await?;
+            ixs.push(tx::cancel_all_ix(&m, &keys, authority)?);
+        }
+        for chunk in ixs.chunks(MAX_CANCEL_ALL_PER_TX) {
+            self.submit_trade(chunk, signer).await?;
+        }
+        Ok(per_market.values().sum())
+    }
+
+    async fn fills(&self, owner: &Pubkey) -> Result<Vec<Fill>> {
+        let page: rest::TradeHistoryPage = self
+            .http
+            .get(&format!(
+                "/v1/users/{owner}/trades_v2?traderPdaIndex=0&limit={FILLS_PAGE}"
+            ))
+            .await?;
+        Ok(rest::trades_to_fills(&page))
     }
 
     /// Journal (persisted before send) -> signature status; ids missing from the journal are
@@ -702,6 +997,8 @@ mod tests {
             size: Size::Base(Decimal::ONE),
             reduce_only: false,
             leverage: None,
+            take_profit: None,
+            stop_loss: None,
         }
     }
 
@@ -728,6 +1025,7 @@ mod tests {
             symbol: "SOL".into(),
             timestamp: 1,
             mark_price: 75.0,
+            oracle_price: 0.0,
             prev_day_mark_price: 70.0,
             day_volume_usd: 0.0,
             open_interest: 0.0,
@@ -876,5 +1174,51 @@ mod tests {
         // A place that fails before signing frees its id for a retry.
         assert!(p.place_order(&req("fresh"), &s).await.is_err());
         assert!(p.journal.get("fresh").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn declined_touch_id_stops_the_remaining_packs() {
+        let reqs: Vec<OrderRequest> = (0..6).map(|i| req(&format!("r{i}"))).collect();
+        let mut packs = 0;
+        let out = in_packs(&reqs, |chunk| {
+            packs += 1;
+            let n = packs;
+            async move {
+                chunk
+                    .iter()
+                    .map(|_| match n {
+                        2 => Err(Error::Signer("cancelled".into())),
+                        _ => Err(Error::Other("sent".into())),
+                    })
+                    .collect()
+            }
+        })
+        .await;
+        assert_eq!(packs, 2, "pack 3 never prompts");
+        assert_eq!(out.len(), 6);
+        let declined = out
+            .iter()
+            .filter(|r| matches!(r, Err(Error::Signer(_))))
+            .count();
+        assert_eq!(declined, 6 - tx::MAX_ORDERS_PER_TX);
+    }
+
+    #[tokio::test]
+    async fn batch_results_follow_request_order_and_keep_foreign_claims() {
+        let p = offline();
+        let s = FakeSigner::new();
+        p.journal.claim("busy", "SOL").await.unwrap();
+        let out = p.place_orders(&[req("a"), req("busy"), req("b")], &s).await;
+        assert_eq!(out.len(), 3);
+        assert!(
+            matches!(&out[1], Err(Error::Rejected { code, .. }) if code == "duplicate_client_id"),
+            "{:?}",
+            out[1]
+        );
+        assert!(out[0].is_err() && out[2].is_err(), "offline: nothing built");
+        // The other place_order's claim survives; ours is released for a retry.
+        assert!(p.journal.get("busy").await.is_some());
+        assert!(p.journal.get("a").await.is_none());
+        assert!(p.journal.get("b").await.is_none());
     }
 }

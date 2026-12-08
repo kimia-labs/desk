@@ -65,6 +65,31 @@ pub struct Position {
     /// Predictions: on-chain position account (Jupiter Predict position PDA), used for claim / sell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_pubkey: Option<String>,
+    /// Perps: active take-profit / stop-loss trigger prices on this position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum OpenOrderType {
+    #[default]
+    Limit,
+    Market,
+    StopMarket,
+    StopLimit,
+    TakeProfitMarket,
+    TakeProfitLimit,
+}
+
+impl OpenOrderType {
+    /// Trigger (stop / take-profit) orders; venues cancel these through a separate path.
+    pub fn is_trigger(self) -> bool {
+        !matches!(self, Self::Limit | Self::Market)
+    }
 }
 
 /// A resting (perps) or pending (Jupiter Predict) order.
@@ -84,6 +109,11 @@ pub struct OpenOrder {
     /// Remaining size (base units / shares).
     pub size: f64,
     pub status: crate::OrderStatus,
+    #[serde(default)]
+    pub order_type: OpenOrderType,
+    /// Trigger orders: the price that fires them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_price: Option<f64>,
     pub venue_order_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
@@ -189,8 +219,12 @@ impl VenueId {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Ticker {
     pub market_id: String,
-    /// Perps: USD. Predictions: Yes price 0–1.
+    /// Perps: USD, live top-of-book mid once the venue streams one (else mark).
+    /// Predictions: Yes price 0–1.
     pub last: f64,
+    /// Perps mark price (funding, uPnL, liquidation). None for predictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<f64>,
     /// Fraction: 0.0076 = +0.76%.
     pub change24h: f64,
     /// None until known. Pacifica/Phoenix: from cached 1h candles; Jupiter: never.
@@ -209,6 +243,12 @@ pub struct Ticker {
     pub funding_long: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub funding_short: Option<f64>,
+    /// Oracle / index price, perps only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_price: Option<f64>,
+    /// Unix ms of the next funding settlement. None when the venue has no published schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_funding_at: Option<i64>,
     /// Unix ms.
     pub updated_at: i64,
 }
@@ -245,6 +285,17 @@ pub struct Candle {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+}
+
+/// One settled funding rate (Funding chart tab).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct FundingRate {
+    /// Unix ms of settlement.
+    pub time: i64,
+    /// Hourly, as a fraction. Positive = longs pay shorts.
+    pub rate: f64,
 }
 
 /// One public print (tape row).
@@ -311,6 +362,8 @@ mod tests {
                 equity_usd: 5.0,
                 claimable: Some(true),
                 position_pubkey: Some("Pos1".into()),
+                take_profit: None,
+                stop_loss: None,
             }],
             open_orders: vec![],
             collateral_usd: None,

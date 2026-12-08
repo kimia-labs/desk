@@ -1,21 +1,28 @@
 //! App core: venues, wallet, unified desk, stream routing. Tauri-free so it is tested with fakes.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use desk_engine::{Accounts, merge_books};
+use desk_engine::algo::{AlgoSpec, AlgoState, Exec, MarketRules, Runner};
+use desk_engine::{Accounts, merge_books, run_venue};
 use desk_model::{
-    Book, Candle, Decimal, Desk, Error, Event, Fill, Market, OrderRequest, OrderResult,
-    PredictionEvent, Pubkey, Result, Signer, Subscription, Ticker, Venue, VenueAccount, VenueId,
-    VenueStatus,
+    Book, Candle, Decimal, Desk, Error, Event, Fill, FundingRate, Market, OrderRequest,
+    OrderResult, PredictionEvent, Pubkey, Result, Side, Signer, Subscription, Ticker, TpSl, Venue,
+    VenueAccount, VenueId, VenueStatus,
 };
-use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT};
-use tokio::sync::{mpsc, watch};
+use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT, TouchIdMode};
+use desk_wire::{BATCH_EVERY, Batch};
+use tokio::sync::{Notify, mpsc, watch};
 
-use crate::dto::{BookUpdate, BookVenue, SecurityMode, StreamEvent, Sub, WalletKind, WalletStatus};
+use crate::dto::{
+    BookUpdate, BookVenue, EquityPoint, SecurityMode, SessionStatus, StreamEvent, Sub, WalletKind,
+    WalletStatus,
+};
+use crate::equity::EquityLog;
 
 /// Where stream events go (the UI's Channel).
 pub type Sink = Box<dyn Fn(StreamEvent) + Send + Sync>;
@@ -46,6 +53,10 @@ struct Wallet {
     pubkey: Option<Pubkey>,
     can_sign: bool,
     agent: Option<Pubkey>,
+    /// Disconnected but still stored in the Keychain: `wallet_create` reconnects it.
+    saved: Option<Pubkey>,
+    /// The saved wallet holds a key (false = watch-only).
+    saved_can_sign: bool,
 }
 
 struct MergedBook {
@@ -56,10 +67,33 @@ struct MergedBook {
 
 pub const DEFAULT_DEPTH: usize = 50;
 const SECURITY_FILE: &str = "security.json";
-const BACKOFF_MIN: Duration = Duration::from_secs(1);
-const BACKOFF_MAX: Duration = Duration::from_secs(30);
-/// A run that lasted this long counts as healthy: backoff starts over.
-const BACKOFF_RESET: Duration = Duration::from_secs(30);
+/// Running and paused algos; restored as paused on launch.
+const ALGOS_FILE: &str = "algos.json";
+const WALLET_DISCONNECTED_FILE: &str = "wallet-disconnected";
+const WALLET_REREAD_AFTER: Duration = Duration::from_secs(300);
+/// Tauri evals Channel JSON under 8 KiB directly; bigger goes via a fetch that can be lost.
+pub const BATCH_MAX_BYTES: usize = 7 * 1024;
+
+/// A sink that queues events and a pump that sends them as JSON-array chunks every
+/// `BATCH_EVERY`. The pump ends once the sink is dropped (a new stream replaced it).
+pub fn batched_sink(
+    send: impl Fn(String) + Send + Sync + 'static,
+) -> (Sink, impl Future<Output = ()> + Send + 'static) {
+    let batch = Arc::new(Mutex::new(Batch::default()));
+    let weak = Arc::downgrade(&batch);
+    let pump = async move {
+        let mut tick = tokio::time::interval(BATCH_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(batch) = weak.upgrade() else { return };
+            let chunks = lock(&batch).drain_json(BATCH_MAX_BYTES);
+            chunks.into_iter().for_each(&send);
+        }
+    };
+    let sink: Sink = Box::new(move |ev| lock(&batch).push(ev));
+    (sink, pump)
+}
 
 pub struct App {
     venues: Vec<Arc<dyn Venue>>,
@@ -67,12 +101,20 @@ pub struct App {
     keys: Keystore,
     data_dir: PathBuf,
     wallet: RwLock<Wallet>,
+    /// When a Keychain wallet read last failed (see `wallet_status_fresh`).
+    wallet_read_failed: Mutex<Option<Instant>>,
     accounts: Mutex<Accounts>,
+    equity: EquityLog,
     sink: RwLock<Option<Sink>>,
     subs: Mutex<Vec<Sub>>,
     routes: HashMap<VenueId, watch::Sender<Vec<Subscription>>>,
+    /// Signals a venue's run loop to reconnect now (UI Retry).
+    restarts: HashMap<VenueId, Arc<Notify>>,
     /// Per merged symbol: latest book per venue.
     merged: Mutex<HashMap<String, MergedBook>>,
+    algos: Runner,
+    /// Algo state changes; taken by `start`.
+    algo_changes: Mutex<Option<mpsc::UnboundedReceiver<AlgoState>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -86,11 +128,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         .map_err(|e| Error::Other(format!("task: {e}")))?
 }
 
-fn read_wallet(keys: &Keystore) -> Result<Wallet> {
-    let pubkey = keys.pubkey(MAIN)?;
+fn read_wallet(keys: &Keystore, dir: &Path) -> Result<Wallet> {
+    let pubkey = cached_pubkey(keys, dir, MAIN)?;
     let can_sign = pubkey.is_some() && keys.can_sign(MAIN)?;
+    if disconnected(dir) {
+        return Ok(Wallet {
+            saved: pubkey,
+            saved_can_sign: can_sign,
+            ..Wallet::default()
+        });
+    }
     let agent = if can_sign {
-        keys.pubkey(PACIFICA_AGENT)?
+        cached_pubkey(keys, dir, PACIFICA_AGENT)?
     } else {
         None
     };
@@ -98,7 +147,80 @@ fn read_wallet(keys: &Keystore) -> Result<Wallet> {
         pubkey,
         can_sign,
         agent,
+        saved: None,
+        saved_can_sign: false,
     })
+}
+
+/// Marker: the user disconnected the wallet. The key stays in the Keychain.
+fn disconnected_marker(dir: &Path) -> PathBuf {
+    dir.join(WALLET_DISCONNECTED_FILE)
+}
+
+fn disconnected(dir: &Path) -> bool {
+    disconnected_marker(dir).exists()
+}
+
+fn set_disconnected(dir: &Path, on: bool) -> Result<()> {
+    let path = disconnected_marker(dir);
+    let res = if on {
+        std::fs::write(&path, b"")
+    } else {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        }
+    };
+    res.map_err(|e| Error::Other(format!("wallet connection state: {e}")))
+}
+
+fn pubkey_cache(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("pubkey-{name}.txt"))
+}
+
+/// A stored key's public key. The Keychain is only asked whether the item exists (never
+/// prompts); the key itself comes from a cache file, so reading it doesn't make macOS ask for
+/// the login password on every launch of a rebuilt app. Public data, safe in a plain file.
+fn cached_pubkey(keys: &Keystore, dir: &Path, name: &str) -> Result<Option<Pubkey>> {
+    if !keys.has_pubkey(name)? {
+        return Ok(None);
+    }
+    let path = pubkey_cache(dir, name);
+    if let Ok(s) = std::fs::read_to_string(&path)
+        && let Ok(pk) = Pubkey::from_base58(s.trim())
+    {
+        return Ok(Some(pk));
+    }
+    let pk = keys.pubkey(name)?;
+    if let Some(pk) = pk
+        && let Err(e) = std::fs::write(&path, pk.to_string())
+    {
+        tracing::warn!(error = %e, name, "pubkey cache not written");
+    }
+    Ok(pk)
+}
+
+/// Drop cached public keys after a key is created, imported or deleted.
+fn forget_pubkeys(dir: &Path) {
+    for name in [MAIN, PACIFICA_AGENT] {
+        let _ = std::fs::remove_file(pubkey_cache(dir, name));
+    }
+}
+
+fn load_algos(dir: &Path) -> Vec<AlgoState> {
+    let Ok(raw) = std::fs::read(dir.join(ALGOS_FILE)) else {
+        return vec![];
+    };
+    serde_json::from_slice(&raw).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "algos.json unreadable; saved algos dropped");
+        vec![]
+    })
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn no_key_status(w: &Wallet) -> VenueStatus {
@@ -118,26 +240,38 @@ impl App {
         data_dir: PathBuf,
     ) -> Arc<Self> {
         if let Ok(raw) = std::fs::read(data_dir.join(SECURITY_FILE)) {
-            match serde_json::from_slice::<SecurityMode>(&raw).map(|m| keys.set_mode(m.into())) {
+            match serde_json::from_slice::<TouchIdMode>(&raw).map(|m| keys.set_mode(m)) {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!(error = %e, "saved security mode rejected"),
                 Err(e) => tracing::warn!(error = %e, "security.json unreadable"),
             }
         }
-        let wallet = read_wallet(&keys).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "wallet read failed");
-            Wallet::default()
-        });
+        let (wallet, wallet_read_failed) = match read_wallet(&keys, &data_dir) {
+            Ok(w) => (w, None),
+            Err(e) => {
+                tracing::warn!(error = %e, "wallet read failed");
+                (Wallet::default(), Some(Instant::now()))
+            }
+        };
         setup.pacifica_main(wallet.agent.and(wallet.pubkey));
         let ids: Vec<VenueId> = venues.iter().map(|v| v.id()).collect();
+        let (algos, algo_changes) = Runner::new();
+        algos.restore(load_algos(&data_dir));
+        let equity = EquityLog::new(&data_dir);
+        equity.compact(unix_ms());
         let app = Arc::new(Self {
+            equity,
+            algos,
+            algo_changes: Mutex::new(Some(algo_changes)),
             accounts: Mutex::new(Accounts::new(&ids, no_key_status(&wallet))),
             routes: ids.iter().map(|&v| (v, watch::channel(vec![]).0)).collect(),
+            restarts: ids.iter().map(|&v| (v, Arc::default())).collect(),
             venues,
             setup,
             keys,
             data_dir,
             wallet: RwLock::new(wallet),
+            wallet_read_failed: Mutex::new(wallet_read_failed),
             sink: RwLock::new(None),
             subs: Mutex::new(vec![]),
             merged: Mutex::new(HashMap::new()),
@@ -154,6 +288,7 @@ impl App {
                 v.clone(),
                 self.routes[&v.id()].subscribe(),
                 tx.clone(),
+                self.restarts[&v.id()].clone(),
             ));
         }
         let app = self.clone();
@@ -162,11 +297,67 @@ impl App {
                 app.on_event(ev);
             }
         });
+        if let Some(mut changes) = lock(&self.algo_changes).take() {
+            let app = self.clone();
+            tokio::spawn(async move {
+                while let Some(s) = changes.recv().await {
+                    app.on_algo(s);
+                }
+            });
+        }
     }
 
-    /// Wipe unlocked keys (sleep, screen lock, quit).
+    /// Persist, follow the books running algos need, and tell the UI.
+    fn on_algo(&self, s: AlgoState) {
+        self.save_algos();
+        self.route();
+        self.emit(StreamEvent::Algo(s));
+    }
+
+    // ponytail: rewrites the whole file per change (a chase re-quote at most ~1/s); fine for a
+    // handful of algos.
+    fn save_algos(&self) {
+        let live: Vec<AlgoState> = self
+            .algos
+            .list()
+            .into_iter()
+            .filter(|a| a.status.is_live())
+            .collect();
+        let res = serde_json::to_vec(&live)
+            .map_err(|e| e.to_string())
+            .and_then(|j| {
+                std::fs::write(self.data_dir.join(ALGOS_FILE), j).map_err(|e| e.to_string())
+            });
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "algos not saved");
+        }
+    }
+
+    /// Wipe unlocked keys (sleep, screen lock, quit, the UI's Lock button).
     pub fn lock(&self) {
         self.keys.lock();
+    }
+
+    /// One Touch ID loads every trade key (no-op if unlocked, every-trade mode or watch-only).
+    pub async fn session_unlock(&self) -> Result<()> {
+        let keys = self.keys.clone();
+        tokio::task::spawn_blocking(move || keys.unlock())
+            .await
+            .map_err(|e| Error::Other(format!("unlock task: {e}")))?
+    }
+
+    pub fn session_status(&self) -> SessionStatus {
+        self.keys.status().into()
+    }
+
+    /// UI input: restarts the idle auto-lock timer. Never prompts.
+    pub fn session_activity(&self) {
+        self.keys.touch();
+    }
+
+    /// `f` runs whenever trade keys leave memory (idle, sleep, lock, mode change).
+    pub fn on_session_locked(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.keys.on_lock(f);
     }
 
     fn wallet(&self) -> Wallet {
@@ -185,6 +376,15 @@ impl App {
     pub fn stream_open(&self, sink: Sink) {
         sink(StreamEvent::Desk(self.desk()));
         *self.sink.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Drop the venue's connection and reconnect now, skipping any backoff wait.
+    pub fn venue_restart(&self, venue: VenueId) -> Result<()> {
+        self.restarts
+            .get(&venue)
+            .ok_or_else(|| Error::Other(format!("venue {} not configured", venue.as_str())))?
+            .notify_one();
+        Ok(())
     }
 
     /// Full desired subscription set.
@@ -300,6 +500,9 @@ impl App {
                 Sub::Trades { venue, symbol } => add(venue, Subscription::Trades { symbol }),
             }
         }
+        for (venue, symbol) in self.algos.active_markets() {
+            add(venue, Subscription::Book { symbol });
+        }
         for (v, tx) in &self.routes {
             let new = want.remove(v).unwrap_or_default();
             tx.send_if_modified(|cur| {
@@ -335,6 +538,10 @@ impl App {
         let mut extra = vec![];
         match &ev {
             Event::Account(a) => {
+                self.algos.feeds().account(a);
+                if let Some(owner) = self.wallet().pubkey {
+                    self.equity.record(&owner, a, unix_ms());
+                }
                 let mut acc = lock(&self.accounts);
                 if acc.set_account(a.clone()) {
                     extra.push(StreamEvent::Desk(acc.desk()));
@@ -346,6 +553,7 @@ impl App {
                     extra.push(StreamEvent::Desk(acc.desk()));
                 }
                 if *status == VenueStatus::Disconnected {
+                    self.algos.feeds().clear_venue(*venue);
                     for (sym, m) in lock(&self.merged).iter_mut() {
                         if m.books.remove(venue).is_some() {
                             extra.push(self.merged_update(sym, m));
@@ -354,12 +562,14 @@ impl App {
                 }
             }
             Event::Book { market_id, book } => {
-                if let Some((v, sym)) = self.venue_of(market_id)
-                    && let Some(m) = lock(&self.merged).get_mut(&sym)
-                    && m.include.as_ref().is_none_or(|l| l.contains(&v))
-                {
-                    m.books.insert(v, book.clone());
-                    extra.push(self.merged_update(&sym, m));
+                if let Some((v, sym)) = self.venue_of(market_id) {
+                    self.algos.feeds().book(v, &sym, book);
+                    if let Some(m) = lock(&self.merged).get_mut(&sym)
+                        && m.include.as_ref().is_none_or(|l| l.contains(&v))
+                    {
+                        m.books.insert(v, book.clone());
+                        extra.push(self.merged_update(&sym, m));
+                    }
                 }
             }
             _ => {}
@@ -410,6 +620,16 @@ impl App {
         self.venue(venue)?.candles(symbol, interval, from, to).await
     }
 
+    pub async fn funding_history(
+        &self,
+        venue: VenueId,
+        symbol: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<Vec<FundingRate>> {
+        self.venue(venue)?.funding_history(symbol, from, to).await
+    }
+
     /// Fresh read; also feeds the desk.
     pub async fn account(&self, venue: VenueId) -> Result<VenueAccount> {
         let a = self.venue(venue)?.account(&self.owner()?).await?;
@@ -428,6 +648,15 @@ impl App {
 
     pub fn desk(&self) -> Desk {
         lock(&self.accounts).desk()
+    }
+
+    /// Portfolio chart: the connected wallet's equity over `[from, to]` (unix ms), only for
+    /// time the app was open. Empty with no wallet.
+    pub fn equity_history(&self, from: i64, to: i64) -> Vec<EquityPoint> {
+        self.wallet()
+            .pubkey
+            .map(|o| self.equity.history(&o, from, to))
+            .unwrap_or_default()
     }
 
     // ---------- trading ----------
@@ -461,6 +690,68 @@ impl App {
         v.place_order(req, &s).await
     }
 
+    /// Several orders for one click (scale): one signer, one result per request in order.
+    pub async fn place_orders(
+        &self,
+        venue: VenueId,
+        reqs: &[OrderRequest],
+    ) -> Result<Vec<Result<OrderResult>>> {
+        let v = self.venue(venue)?;
+        let s = self.signer(self.trade_key(venue)).await?;
+        Ok(v.place_orders(reqs, &s).await)
+    }
+
+    // ---------- algos ----------
+
+    /// Market rules plus a signer owned by the algo's task, dropped when it ends or pauses.
+    /// The signer follows the Touch ID mode like any trade (see `Keystore`): it unlocks nothing
+    /// beyond what one manual order would.
+    async fn algo_exec(&self, venue: VenueId, symbol: &str) -> Result<Exec> {
+        let v = self.venue(venue)?.clone();
+        let market = v
+            .markets()
+            .await?
+            .into_iter()
+            .find(|m| m.symbol == symbol)
+            .ok_or_else(|| Error::Other(format!("{} has no market {symbol}", venue.as_str())))?;
+        let rules = MarketRules::from_market(&market)?;
+        let owner = self.owner()?;
+        let signer: Arc<dyn Signer> = Arc::new(self.signer(self.trade_key(venue)).await?);
+        Ok(Exec {
+            venue: v,
+            signer,
+            owner,
+            rules,
+        })
+    }
+
+    pub async fn algo_start(&self, spec: AlgoSpec) -> Result<AlgoState> {
+        let exec = self.algo_exec(spec.venue, &spec.symbol).await?;
+        self.algos.start(spec, exec)
+    }
+
+    pub async fn algo_resume(&self, id: &str) -> Result<AlgoState> {
+        let spec = self
+            .algos
+            .get(id)
+            .ok_or_else(|| Error::Other(format!("no algo {id}")))?
+            .spec;
+        let exec = self.algo_exec(spec.venue, &spec.symbol).await?;
+        self.algos.resume(id, exec)
+    }
+
+    pub fn algo_pause(&self, id: &str) -> Result<()> {
+        self.algos.pause(id)
+    }
+
+    pub fn algo_cancel(&self, id: &str) -> Result<()> {
+        self.algos.cancel(id)
+    }
+
+    pub fn algo_list(&self) -> Vec<AlgoState> {
+        self.algos.list()
+    }
+
     pub async fn cancel_order(
         &self,
         venue: VenueId,
@@ -470,6 +761,26 @@ impl App {
         let v = self.venue(venue)?;
         let s = self.signer(self.trade_key(venue)).await?;
         v.cancel_order(symbol, venue_order_id, &s).await
+    }
+
+    pub async fn set_position_tpsl(
+        &self,
+        venue: VenueId,
+        symbol: &str,
+        side: Side,
+        take_profit: Option<&TpSl>,
+        stop_loss: Option<&TpSl>,
+    ) -> Result<()> {
+        let v = self.venue(venue)?;
+        let s = self.signer(self.trade_key(venue)).await?;
+        v.set_position_tpsl(symbol, side, take_profit, stop_loss, &s)
+            .await
+    }
+
+    pub async fn cancel_all(&self, venue: VenueId, symbol: Option<&str>) -> Result<u32> {
+        let v = self.venue(venue)?;
+        let s = self.signer(self.trade_key(venue)).await?;
+        v.cancel_all(symbol, &s).await
     }
 
     pub async fn order_status(
@@ -494,15 +805,26 @@ impl App {
             },
             pubkey: w.pubkey.map(|p| p.to_string()),
             pacifica_agent: w.agent.map(|p| p.to_string()),
+            saved: w.saved.map(|p| p.to_string()),
+            saved_kind: w.saved.map(|_| {
+                if w.saved_can_sign {
+                    WalletKind::Key
+                } else {
+                    WalletKind::WatchOnly
+                }
+            }),
         }
     }
 
+    /// Any key change connects whatever is stored afterwards.
     async fn keys_do(
         &self,
         f: impl FnOnce(&Keystore) -> Result<()> + Send + 'static,
     ) -> Result<WalletStatus> {
+        set_disconnected(&self.data_dir, false)?;
         let keys = self.keys.clone();
         let res = blocking(move || f(&keys)).await;
+        forget_pubkeys(&self.data_dir);
         let status = self.reload_wallet().await?;
         res.map(|()| status)
     }
@@ -510,7 +832,8 @@ impl App {
     /// Re-read the keychain; on owner change reset the desk and re-route account streams.
     async fn reload_wallet(&self) -> Result<WalletStatus> {
         let keys = self.keys.clone();
-        let w = blocking(move || read_wallet(&keys)).await?;
+        let dir = self.data_dir.clone();
+        let w = blocking(move || read_wallet(&keys, &dir)).await?;
         let old = std::mem::replace(
             &mut *self.wallet.write().unwrap_or_else(|e| e.into_inner()),
             w,
@@ -528,7 +851,41 @@ impl App {
         Ok(self.wallet_status())
     }
 
+    /// Status for the UI. With no wallet cached, re-reads the Keychain first: a failed read at
+    /// startup must not hide a stored wallet for the whole session.
+    /// A failed read may have been a declined macOS password prompt: don't re-prompt on every
+    /// UI retry, only after `WALLET_REREAD_AFTER`.
+    pub async fn wallet_status_fresh(&self) -> Result<WalletStatus> {
+        if self.wallet().pubkey.is_some() {
+            return Ok(self.wallet_status());
+        }
+        if lock(&self.wallet_read_failed).is_some_and(|t| t.elapsed() < WALLET_REREAD_AFTER) {
+            return Err(Error::Signer(
+                "Keychain read failed recently; retrying later".into(),
+            ));
+        }
+        let r = self.reload_wallet().await;
+        *lock(&self.wallet_read_failed) = r.as_ref().err().map(|_| Instant::now());
+        r
+    }
+
+    /// Stop using the wallet (accounts, trading) but keep its key in the Keychain.
+    /// `wallet_create` reconnects it.
+    pub async fn wallet_disconnect(&self) -> Result<WalletStatus> {
+        set_disconnected(&self.data_dir, true)?;
+        self.reload_wallet().await
+    }
+
+    /// New keypair, unless one is already stored: then that wallet is reconnected, never replaced.
     pub async fn wallet_create(&self) -> Result<WalletStatus> {
+        if disconnected(&self.data_dir) {
+            set_disconnected(&self.data_dir, false)?;
+            self.reload_wallet().await?;
+        }
+        let status = self.wallet_status_fresh().await?;
+        if status.kind != WalletKind::None {
+            return Ok(status);
+        }
         self.keys_do(|k| k.create(MAIN).map(drop)).await
     }
 
@@ -607,6 +964,9 @@ impl App {
             }
             return Err(e);
         }
+        if created {
+            forget_pubkeys(&self.data_dir);
+        }
         self.reload_wallet().await
     }
 
@@ -626,39 +986,5 @@ impl App {
     pub async fn jupiter_claim(&self, position_pubkey: &str) -> Result<Option<String>> {
         let s = self.signer(MAIN).await?;
         self.setup.jupiter_claim(position_pubkey, &s).await
-    }
-}
-
-/// Runs a venue's stream until it ends cleanly; restarts with backoff when it errors.
-pub(crate) async fn run_venue(
-    v: Arc<dyn Venue>,
-    subs: watch::Receiver<Vec<Subscription>>,
-    tx: mpsc::Sender<Event>,
-) {
-    let venue = v.id();
-    let mut backoff = BACKOFF_MIN;
-    loop {
-        let started = Instant::now();
-        match v.run(subs.clone(), tx.clone()).await {
-            Ok(()) => return,
-            Err(e) => {
-                tracing::warn!(venue = venue.as_str(), error = %e, retry_in = ?backoff, "venue stream failed");
-                if tx
-                    .send(Event::Status {
-                        venue,
-                        status: VenueStatus::Disconnected,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        }
-        if started.elapsed() >= BACKOFF_RESET {
-            backoff = BACKOFF_MIN;
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(BACKOFF_MAX);
     }
 }

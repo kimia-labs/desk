@@ -18,7 +18,8 @@ tauri-plugin-opener = "2"
 tauri-plugin-store = "2"
 # Backend crates by path (main/crates). Not workspace members: this workspace stays standalone.
 desk-model = { path = "../../crates/model", features = ["ts"] }
-desk-engine = { path = "../../crates/engine" }
+desk-engine = { path = "../../crates/engine", features = ["ts"] }
+desk-wire = { path = "../../crates/wire", features = ["ts"] }
 desk-signer = { path = "../../crates/signer" }
 desk-pacifica = { path = "../../crates/pacifica" }
 desk-phoenix = { path = "../../crates/phoenix" }

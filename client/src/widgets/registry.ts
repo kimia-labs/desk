@@ -18,30 +18,52 @@ import screener from "@/widgets/screener";
 import fills from "@/widgets/fills";
 import trades from "@/widgets/trades";
 import liquidations from "@/widgets/liquidations";
+import algos from "@/widgets/algos";
+import dom from "@/widgets/dom";
+import market from "@/widgets/market";
+import aggr from "@/widgets/aggr";
+import tickers from "@/widgets/tickers";
+import margin from "@/widgets/margin";
+import activity from "@/widgets/activity";
+import complexOrders from "@/widgets/complex-orders";
+import cli from "@/widgets/cli";
 
-/** type → module. Built in v1. */
-export const REGISTRY: Partial<Record<WidgetType, AnyWidgetModule>> = Object.fromEntries(
-  [marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, news, eventCard, openOrders, eventExplorer, calendar, funding, oi, screener, fills, trades, liquidations].map((m) => [m.type, m]),
-);
+const MODULES: AnyWidgetModule[] = [
+  ...[marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, algos, news, eventCard, openOrders, eventExplorer, calendar],
+  ...[funding, oi, screener, fills, trades, liquidations, dom, market, aggr, tickers, margin, activity, complexOrders, cli],
+];
 
-/** All 18 agreed types (vault Widgets.md); unbuilt ones show "Coming soon" in the palette. */
+/** type → module. Types without one show "Coming soon" in the palette. */
+export const REGISTRY: Partial<Record<WidgetType, AnyWidgetModule>> = Object.fromEntries(MODULES.map((m) => [m.type, m]));
+
+/** All agreed types (vault Widgets.md); unbuilt ones show "Coming soon" in the palette. */
 export const CATALOG: { type: WidgetType; title: string; group: WidgetGroup; blurb: string }[] = [
+  { type: "order-ticket", title: "Order ticket", group: "Place trades", blurb: "Long, short, Yes, No" },
+  { type: "complex-orders", title: "Complex orders", group: "Place trades", blurb: "Bracket entry, OCO exit (TP/SL)" },
+  { type: "dom", title: "DOM", group: "Place trades", blurb: "Price ladder, click to place" },
+  { type: "algos", title: "Algos", group: "Place trades", blurb: "TWAP, Chase, Swarm: pause, resume, cancel" },
   { type: "chart", title: "Chart", group: "Market data", blurb: "Candles, volume, indicators" },
   { type: "orderbook", title: "Orderbook", group: "Market data", blurb: "Per venue or merged ladder" },
   { type: "trades", title: "Trades tape", group: "Market data", blurb: "Recent fills" },
+  { type: "market", title: "Market", group: "Market data", blurb: "Price, mark, index, OI, funding" },
   { type: "market-header", title: "Market header", group: "Market data", blurb: "Price, 24h change, funding" },
+  { type: "aggr", title: "Aggr", group: "Market data", blurb: "Buy vs sell volume over time" },
+  { type: "tickers", title: "Tickers", group: "Market data", blurb: "Scrolling price bar" },
   { type: "funding", title: "Funding compare", group: "Market data", blurb: "Funding APR across venues" },
   { type: "oi", title: "OI / Long-short", group: "Market data", blurb: "Open interest and skew" },
   { type: "liquidations", title: "Liquidations feed", group: "Market data", blurb: "Live liquidations" },
   { type: "watchlist", title: "Watchlist", group: "Market data", blurb: "Click a row to drive a link group" },
   { type: "screener", title: "Screener", group: "Market data", blurb: "All markets, sort and filter" },
-  { type: "event-card", title: "Event card", group: "Prediction", blurb: "Outcomes, odds, quick buy" },
-  { type: "event-explorer", title: "Event explorer", group: "Prediction", blurb: "Search prediction events" },
-  { type: "balances", title: "Balances", group: "Account", blurb: "Per venue and unified total" },
-  { type: "positions", title: "Positions", group: "Account", blurb: "All venues, one table" },
-  { type: "open-orders", title: "Open orders", group: "Account", blurb: "Cancel resting orders" },
-  { type: "fills", title: "Fills / PnL", group: "Account", blurb: "History and realized PnL" },
-  { type: "order-ticket", title: "Order ticket", group: "Trading", blurb: "Long, short, Yes, No" },
-  { type: "news", title: "News feed", group: "News", blurb: "Filtered by linked coin" },
-  { type: "calendar", title: "Calendar", group: "News", blurb: "Unlocks, macro, resolutions" },
+  { type: "event-card", title: "Event card", group: "Market data", blurb: "Outcomes, odds, quick buy" },
+  { type: "event-explorer", title: "Event explorer", group: "Market data", blurb: "Search prediction events" },
+  { type: "news", title: "News feed", group: "Market data", blurb: "Filtered by linked coin" },
+  { type: "calendar", title: "Calendar", group: "Market data", blurb: "Unlocks, macro, resolutions" },
+  { type: "positions", title: "Positions", group: "Your activity", blurb: "All venues, one table" },
+  { type: "open-orders", title: "Open orders", group: "Your activity", blurb: "Cancel resting orders" },
+  { type: "fills", title: "Fills / PnL", group: "Your activity", blurb: "History and realized PnL" },
+  { type: "balances", title: "Balances", group: "Your activity", blurb: "Per venue and unified total" },
+  { type: "margin", title: "Margin", group: "Your activity", blurb: "Usage and health per venue" },
+  { type: "activity", title: "Activity", group: "Your activity", blurb: "Trades and order events" },
+  { type: "cli", title: "CLI", group: "Tools", blurb: "Type orders: buy, scale, twap, alias" },
+  { type: "trollbox", title: "Trollbox", group: "Tools", blurb: "Chat" },
 ];

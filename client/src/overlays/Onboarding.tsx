@@ -4,8 +4,9 @@ import { IconFingerprint } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { createBlankBoard, createDefaultBoard } from "@/board/defaultBoard";
-import { source } from "@/data/source";
+import { isDesktopSource, source } from "@/data/source";
 import { authorize } from "@/lib/touchId";
+import { useAccount } from "@/store/account";
 import { useBoards } from "@/store/boards";
 import { useSettings } from "@/store/settings";
 import { WalletSetup } from "@/overlays/WalletSetup";
@@ -16,8 +17,9 @@ const STEPS = ["Wallet", "Touch ID", "Board"] as const;
 export function Onboarding() {
   const onboarded = useSettings((s) => s.onboarded);
   const [step, setStep] = useState(0);
+  const saved = useAccount((s) => Boolean(s.wallet.saved));
   // Rust signer always gates the key with Touch ID; nothing to enable, just say so
-  const rust = source?.kind === "rust";
+  const rust = isDesktopSource(source);
   const finish = () => useSettings.getState().set({ onboarded: true });
 
   const pickBoard = (kind: "default" | "blank") => {
@@ -43,7 +45,9 @@ export function Onboarding() {
             {step === 2 && "Pick your board"}
           </DialogTitle>
           <DialogDescription>
-            {step === 0 && "Create or import a wallet, or watch a public key."}
+            {step === 0 && (saved
+              ? "Reconnect your saved wallet, import one, or watch a public key."
+              : "Create or import a wallet, or watch a public key.")}
             {step === 1 && (rust
               ? "Touch ID is on: macOS asks for it whenever Desk signs. You choose how often in Settings."
               : "Touch ID unlocks your key to sign trades. You choose how often in Settings.")}

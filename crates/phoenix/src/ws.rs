@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use desk_model::{
-    Error, Event, Market, OrderSide, Pubkey, Result, Subscription, Ticker, Trade, VenueId,
+    Decimal, Error, Event, Market, OrderSide, Pubkey, Result, Subscription, Ticker, Trade, VenueId,
     VenueStatus,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -23,7 +23,8 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::Phoenix;
-use crate::rest::{ApiCandle, book_to_model};
+use crate::rest::{ApiCandle, background, book_to_model, snap, snap_candle, snap_price, snap_size};
+use crate::units::Units;
 
 const PING_EVERY: Duration = Duration::from_secs(15);
 const STALE_AFTER: Duration = Duration::from_secs(20);
@@ -139,6 +140,8 @@ pub struct StatsRow {
     pub symbol: String,
     pub timestamp: i64,
     pub mark_price: f64,
+    #[serde(default)]
+    pub oracle_price: f64,
     pub prev_day_mark_price: f64,
     pub day_volume_usd: f64,
     /// Base units (dayVolumeBase/dayVolumeUsd ratio says so), not USD.
@@ -156,6 +159,7 @@ impl StatsRow {
         Ticker {
             market_id: Market::make_id(VenueId::Phoenix, &self.symbol),
             last: self.mark_price,
+            mark: Some(self.mark_price),
             change24h: if self.prev_day_mark_price > 0.0 {
                 self.mark_price / self.prev_day_mark_price - 1.0
             } else {
@@ -169,6 +173,8 @@ impl StatsRow {
                 .then_some(self.open_interest * self.mark_price),
             funding_long: Some(f),
             funding_short: Some(-f),
+            index_price: (self.oracle_price > 0.0).then_some(self.oracle_price),
+            next_funding_at: None,
             updated_at: self.timestamp * 1000,
         }
     }
@@ -189,6 +195,48 @@ pub struct TradeRow {
     pub side: String,
     pub base_amount: f64,
     pub quote_amount: f64,
+}
+
+/// Stats tickers with `last` driven by the live book mid (stats are ~1 Hz mark only).
+#[derive(Default)]
+struct LiveTickers {
+    stats: HashMap<String, Ticker>,
+    mids: HashMap<String, f64>,
+}
+
+impl LiveTickers {
+    fn on_stats(&mut self, symbol: &str, mut t: Ticker) -> Ticker {
+        self.stats.insert(symbol.to_string(), t.clone());
+        if let Some(mid) = self.mids.get(symbol) {
+            t.last = *mid;
+        }
+        t
+    }
+
+    /// A ticker only when the mid moved and the symbol's stats are known.
+    fn on_mid(&mut self, symbol: &str, mid: f64, now_ms: i64) -> Option<Ticker> {
+        if self.mids.insert(symbol.to_string(), mid) == Some(mid) {
+            return None;
+        }
+        let mut t = self.stats.get(symbol)?.clone();
+        t.last = mid;
+        t.updated_at = now_ms;
+        Some(t)
+    }
+}
+
+/// Top-of-book mid on the half-tick grid.
+fn book_mid(b: &desk_model::Book, u: &Units) -> Option<f64> {
+    let mid = (b.bids.first()?.price + b.asks.first()?.price) / 2.0;
+    Some(snap(mid, u.tick_usd() / Decimal::TWO))
+}
+
+fn snap_trade(t: Trade, u: &Units) -> Trade {
+    Trade {
+        price: snap_price(t.price, u),
+        size: snap_size(t.size, u),
+        ..t
+    }
 }
 
 impl TradeRow {
@@ -338,6 +386,7 @@ async fn session(
     let mut active: HashMap<String, Value> = HashMap::new();
     let mut want = desired(&subs.borrow_and_update());
     let mut last_book: HashMap<String, (u64, u32)> = HashMap::new();
+    let mut live = LiveTickers::default();
     let mut last_msg = Instant::now();
     let mut healthy = false;
     let mut stale = false;
@@ -388,6 +437,7 @@ async fn session(
                 want = desired(&subs.borrow_and_update());
                 dirty.extend(want.owners.iter().copied());
                 last_book.retain(|k, _| want.wire.contains_key(&json!({"channel": "l2Book", "coin": k}).to_string()));
+                live.mids.retain(|k, _| last_book.contains_key(k));
             }
             _ = ping.tick() => send!(Message::Ping(Vec::new().into())),
             _ = tick.tick() => {
@@ -401,7 +451,7 @@ async fn session(
                     dirty.extend(want.owners.iter().copied());
                 }
                 if hilo_fetch.is_none() && let Some(sym) = px.hilo.stale(&want.tickers) {
-                    hilo_fetch = Some(Box::pin(px.refresh_hilo(sym)));
+                    hilo_fetch = Some(Box::pin(background(px.refresh_hilo(sym))));
                 }
                 if fetching.is_none() && !dirty.is_empty() && last_account.elapsed() >= ACCOUNT_MIN_GAP {
                     last_account = Instant::now();
@@ -447,12 +497,12 @@ async fn session(
                     Message::Close(_) => return Exit::Reconnect,
                     _ => continue,
                 };
-                for e in handle(px, &text, &want, &mut last_book, &mut dirty, &mut need_meta) {
+                for e in handle(px, &text, &want, &mut last_book, &mut live, &mut dirty, &mut need_meta) {
                     emit!(e);
                 }
                 if std::mem::take(&mut need_meta) && meta_fetch.is_none() && last_meta.is_none_or(|t| t.elapsed() >= META_MIN_GAP) {
                     last_meta = Some(Instant::now());
-                    meta_fetch = Some(Box::pin(px.refresh_meta()));
+                    meta_fetch = Some(Box::pin(background(px.refresh_meta())));
                 }
             }
         }
@@ -464,6 +514,7 @@ fn handle(
     text: &str,
     want: &Desired,
     last_book: &mut HashMap<String, (u64, u32)>,
+    live: &mut LiveTickers,
     dirty: &mut HashSet<Pubkey>,
     need_meta: &mut bool,
 ) -> Vec<Event> {
@@ -486,33 +537,60 @@ fn handle(
             if !accept_book(last_book, &coin, slot, slot_index) {
                 return vec![];
             }
-            let book = book_to_model(&bids, &asks, &u, now_ms());
-            vec![Event::Book {
+            let now = now_ms();
+            let book = book_to_model(&bids, &asks, &u, now);
+            let ticker = want
+                .tickers
+                .contains(&coin)
+                .then(|| book_mid(&book, &u))
+                .flatten()
+                .and_then(|mid| live.on_mid(&coin, mid, now))
+                .map(|mut t| {
+                    px.hilo.fill(&coin, &mut t);
+                    Event::Ticker(t)
+                });
+            let mut out = vec![Event::Book {
                 market_id: Market::make_id(VenueId::Phoenix, &coin),
                 book,
-            }]
+            }];
+            out.extend(ticker);
+            out
         }
         WsMsg::Candle {
             symbol,
             timeframe,
             candle,
-        } => vec![Event::Candle {
-            market_id: Market::make_id(VenueId::Phoenix, &symbol),
-            interval: timeframe,
-            candle: candle.to_model(1),
-        }],
+        } => {
+            let mut candle = candle.to_model(1);
+            if let Some(u) = px.cached_units(&symbol) {
+                candle = snap_candle(candle, &u);
+            }
+            vec![Event::Candle {
+                market_id: Market::make_id(VenueId::Phoenix, &symbol),
+                interval: timeframe,
+                candle,
+            }]
+        }
         WsMsg::Stats { stats } => stats
             .iter()
             .filter(|s| want.tickers.contains(&s.symbol))
             .map(|s| {
-                let mut t = s.to_ticker();
+                let mut t = live.on_stats(&s.symbol, s.to_ticker());
                 px.hilo.fill(&s.symbol, &mut t);
                 Event::Ticker(t)
             })
             .collect(),
         WsMsg::Trades { symbol, trades } => {
             let key = json!({"channel": "trades", "marketSymbol": symbol}).to_string();
-            let trades: Vec<_> = trades.iter().filter_map(TradeRow::to_model).collect();
+            let units = px.cached_units(&symbol);
+            let trades: Vec<_> = trades
+                .iter()
+                .filter_map(TradeRow::to_model)
+                .map(|t| match &units {
+                    Some(u) => snap_trade(t, u),
+                    None => t,
+                })
+                .collect();
             if !want.wire.contains_key(&key) || trades.is_empty() {
                 return vec![];
             }
@@ -817,6 +895,39 @@ mod tests {
     }
 
     #[test]
+    fn book_mid_drives_last_and_mark_stays() {
+        let u = Units {
+            tick_size: 100,
+            base_lots_decimals: 2,
+        };
+        let book = book_to_model(&[(61.06, 1.0)], &[(61.07, 1.0)], &u, 0);
+        let mid = book_mid(&book, &u).unwrap();
+        assert_eq!(mid, 61.065);
+
+        let mut live = LiveTickers::default();
+        assert!(live.on_mid("SOL", mid, 5).is_none(), "no stats yet");
+        let stats = r#"{"symbol":"SOL","timestamp":1,"markPrice":60.0,"prevDayMarkPrice":50.0,"dayVolumeUsd":1.0,"currentFundingRate":0.001,"eightHourFundingRate":0.008}"#;
+        let row: StatsRow = serde_json::from_str(stats).unwrap();
+        let t = live.on_stats("SOL", row.to_ticker());
+        assert_eq!((t.last, t.mark), (61.065, Some(60.0)));
+        assert!(live.on_mid("SOL", mid, 6).is_none(), "unchanged mid");
+        let t = live.on_mid("SOL", 61.07, 7).unwrap();
+        assert_eq!((t.last, t.mark, t.updated_at), (61.07, Some(60.0), 7));
+        let trade = snap_trade(
+            TradeRow {
+                timestamp: "1".into(),
+                side: "bid".into(),
+                base_amount: 0.3,
+                quote_amount: 18.333,
+            }
+            .to_model()
+            .unwrap(),
+            &u,
+        );
+        assert_eq!((trade.price, trade.size), (61.11, 0.3));
+    }
+
+    #[test]
     fn book_guard_drops_old_and_equal() {
         let mut m = HashMap::new();
         assert!(accept_book(&mut m, "SOL", 10, 5));
@@ -885,5 +996,6 @@ mod tests {
         assert!((t.change24h - (0.6831 / 0.7036 - 1.0)).abs() < 1e-12);
         assert_eq!(t.updated_at, 1796653048000);
         assert!((t.open_interest_usd.unwrap() - 68230.7 * 0.6831).abs() < 1e-6);
+        assert_eq!(t.index_price, Some(0.6839));
     }
 }

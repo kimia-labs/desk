@@ -1,9 +1,10 @@
+import { useSampledTickers } from "@/store/useSampledTickers";
 import { VenueLogo } from "@/components/market";
 import { formatCompactUsd, formatNumber } from "@/lib/format";
 import { VENUE_LABEL, type MarketRef } from "@/model";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { tickerSub, useSubs } from "@/data/connect";
-import { resolveMarkets, useMarket } from "@/store/market";
+import { resolveMarkets } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 
 type Config = { market?: MarketRef };
@@ -11,7 +12,7 @@ type Config = { market?: MarketRef };
 function View({ market }: { config: Config; market: MarketRef }) {
   const markets = resolveMarkets({ symbol: market.symbol, venue: "merged" });
   useSubs(markets.map(tickerSub));
-  const tickers = useMarket((s) => s.tickers);
+  const tickers = useSampledTickers();
   if (!markets.length) return <WidgetEmpty message="No perp markets for this coin." />;
 
   const rows = markets.map((m) => ({ m, oi: tickers[m.id]?.openInterestUsd }));

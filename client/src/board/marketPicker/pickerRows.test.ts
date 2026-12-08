@@ -1,0 +1,79 @@
+import { expect, test } from "bun:test";
+import type { Market, Ticker, Venue } from "@/model";
+import { changeAbs, pickerRows } from "./pickerRows";
+
+const market = (venue: Venue, symbol: string, kind: Market["kind"] = "perp"): Market =>
+  ({ id: `${venue}:${symbol}`, venue, symbol, name: `${symbol}-PERP`, kind }) as Market;
+const ticker = (marketId: string, volume24h: number, change24h = 0, fundingLong?: number): Ticker =>
+  ({ marketId, last: 100, change24h, volume24h, fundingLong }) as Ticker;
+
+const MARKETS = [
+  market("pacifica", "BTC"),
+  market("pacifica", "ETH"),
+  market("pacifica", "SOL"),
+  market("phoenix", "SOL"),
+  market("phoenix", "BTC"),
+  market("jupiter_predict", "SOLX", "prediction"),
+];
+const TICKERS: Record<string, Ticker> = {
+  "pacifica:BTC": ticker("pacifica:BTC", 50, 0.01),
+  "phoenix:BTC": ticker("phoenix:BTC", 10, -0.05),
+  "pacifica:ETH": ticker("pacifica:ETH", 30, 0.02, 0.0001),
+  "pacifica:SOL": ticker("pacifica:SOL", 40, 0.03),
+  "phoenix:SOL": ticker("phoenix:SOL", 45, 0.04),
+};
+const BASE = { markets: MARKETS, tickers: TICKERS, venue: "all", category: "all", query: "", favorites: [], sort: null } as const;
+const keys = (input: Partial<Parameters<typeof pickerRows>[0]>) => pickerRows({ ...BASE, ...input }).map((r) => r.key);
+
+test("default: coins by total volume desc, venues adjacent in venue order", () => {
+  expect(keys({})).toEqual(["pacifica:SOL", "phoenix:SOL", "pacifica:BTC", "phoenix:BTC", "pacifica:ETH", "jupiter_predict:SOLX"]);
+});
+
+test("search: filter then searchMarkets rank, grouped by coin", () => {
+  expect(keys({ query: "sol" })).toEqual(["pacifica:SOL", "phoenix:SOL", "jupiter_predict:SOLX"]);
+  expect(keys({ query: "sol", venue: "phoenix" })).toEqual(["phoenix:SOL"]);
+});
+
+test("sort by market keeps a coin's venues adjacent", () => {
+  expect(keys({ sort: { key: "market", desc: true } })).toEqual([
+    "jupiter_predict:SOLX",
+    "pacifica:SOL",
+    "phoenix:SOL",
+    "pacifica:ETH",
+    "pacifica:BTC",
+    "phoenix:BTC",
+  ]);
+});
+
+test("numeric sort is per row, missing values last both ways", () => {
+  expect(keys({ sort: { key: "change", desc: true } })).toEqual([
+    "phoenix:SOL",
+    "pacifica:SOL",
+    "pacifica:ETH",
+    "pacifica:BTC",
+    "phoenix:BTC",
+    "jupiter_predict:SOLX",
+  ]);
+  expect(keys({ sort: { key: "change", desc: false } }).at(-1)).toBe("jupiter_predict:SOLX");
+});
+
+test("categories and favorites", () => {
+  expect(keys({ category: "predictions" })).toEqual(["jupiter_predict:SOLX"]);
+  expect(keys({ category: "perps" })).not.toContain("jupiter_predict:SOLX");
+  expect(keys({ category: "favorites", favorites: ["pacifica:ETH", "merged:BTC"], allowsMerged: true })).toEqual(["merged:BTC", "pacifica:ETH"]);
+});
+
+test("merged row per perp coin, only with All venues and allowsMerged; sums volume", () => {
+  const rows = pickerRows({ ...BASE, allowsMerged: true });
+  const merged = rows.filter((r) => r.ref.venue === "merged");
+  expect(merged.map((r) => r.key)).toEqual(["merged:SOL", "merged:BTC", "merged:ETH"]);
+  expect(merged[1].metrics.volume).toBe(60);
+  expect(keys({ allowsMerged: true, venue: "pacifica" }).some((k) => k.startsWith("merged"))).toBe(false);
+  expect(keys({}).some((k) => k.startsWith("merged"))).toBe(false);
+});
+
+test("8h funding from hourly; abs change from last and fraction", () => {
+  const eth = pickerRows({ ...BASE }).find((r) => r.key === "pacifica:ETH");
+  expect(eth?.metrics.funding).toBeCloseTo(0.0008);
+  expect(changeAbs(110, 0.1)).toBeCloseTo(10);
+});

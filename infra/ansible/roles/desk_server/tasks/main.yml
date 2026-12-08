@@ -1,0 +1,87 @@
+- name: Require image_tag
+  ansible.builtin.assert:
+    that: image_tag is defined and image_tag | length > 0
+    fail_msg: "pass -e image_tag=<tag>"
+
+- name: Set image ref
+  ansible.builtin.set_fact:
+    desk_image: "{{ desk_ecr_repo_url }}:{{ image_tag }}"
+
+- name: Install Docker + ECR credential helper
+  ansible.builtin.dnf:
+    name: [docker, amazon-ecr-credential-helper]
+    state: present
+
+# ECR login via the instance role, no expiring `docker login` token.
+- name: Use ECR credential helper for root's docker
+  ansible.builtin.copy:
+    dest: /root/.docker/config.json
+    content: '{"credHelpers": {"{{ desk_ecr_repo_url.split("/")[0] }}": "ecr-login"}}'
+    mode: "0600"
+
+- name: Start Docker
+  ansible.builtin.systemd_service:
+    name: docker
+    state: started
+    enabled: true
+
+# Fetched on the host with the instance role (aws CLI ships with AL2023).
+- name: Read secrets
+  ansible.builtin.command: >-
+    aws secretsmanager get-secret-value --region {{ desk_region }}
+    --secret-id {{ item }} --query SecretString --output text
+  loop: ["{{ desk_app_secret_arn }}", "{{ desk_db_secret_arn }}"]
+  register: desk_secrets
+  changed_when: false
+  no_log: true
+
+- name: Parse secrets
+  ansible.builtin.set_fact:
+    desk_app: "{{ desk_secrets.results[0].stdout | from_json }}"
+    desk_db: "{{ desk_secrets.results[1].stdout | from_json }}"
+  no_log: true
+
+- name: Config dir
+  ansible.builtin.file:
+    path: /etc/desk-server
+    state: directory
+    mode: "0700"
+
+- name: Write env file
+  ansible.builtin.template:
+    src: env.j2
+    dest: /etc/desk-server/env
+    mode: "0600"
+  no_log: true
+  notify: Restart desk-server
+
+- name: Pull image
+  ansible.builtin.command: docker pull {{ desk_image }}
+  register: desk_pull
+  changed_when: "'Downloaded newer image' in desk_pull.stdout"
+
+- name: Write systemd unit
+  ansible.builtin.template:
+    src: desk-server.service.j2
+    dest: /etc/systemd/system/desk-server.service
+    mode: "0644"
+  notify: Restart desk-server
+
+- name: Enable + start
+  ansible.builtin.systemd_service:
+    name: desk-server
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Apply restarts now
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for /health = 200
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+    status_code: 200
+  register: desk_health
+  until: desk_health.status == 200
+  retries: 30
+  delay: 5

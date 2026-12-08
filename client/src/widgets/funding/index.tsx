@@ -1,23 +1,24 @@
+import { useSampledTickers } from "@/store/useSampledTickers";
 import { VenueLogo } from "@/components/market";
 import { formatPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type MarketRef } from "@/model";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { tickerSub, useSubs } from "@/data/connect";
-import { resolveMarkets, useMarket } from "@/store/market";
+import { resolveMarkets } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 
 type Config = { market?: MarketRef };
 
 const HOURS_PER_YEAR = 24 * 365;
 const th = "px-3 py-1.5 font-normal text-muted-foreground";
-const num = "px-3 py-1.5 text-right font-mono tabular-nums";
+const num = "w-[12ch] px-3 text-right font-mono tabular-nums";
 
 function View({ market }: { config: Config; market: MarketRef }) {
   // any venue picked → compare coin across every perp venue
   const markets = resolveMarkets({ symbol: market.symbol, venue: "merged" });
   useSubs(markets.map(tickerSub));
-  const tickers = useMarket((s) => s.tickers);
+  const tickers = useSampledTickers();
   if (!markets.length) return <WidgetEmpty message="No perp markets for this coin." />;
 
   const rows = markets.map((m) => ({ m, rate: tickers[m.id]?.fundingLong }));
@@ -36,8 +37,8 @@ function View({ market }: { config: Config; market: MarketRef }) {
         </thead>
         <tbody>
           {rows.map(({ m, rate }) => (
-            <tr key={m.id}>
-              <td className="px-3 py-1.5">
+            <tr key={m.id} className="h-[var(--row-h)]">
+              <td className="px-3">
                 <span className="inline-flex items-center gap-1.5">
                   <VenueLogo venue={m.venue} /> {VENUE_LABEL[m.venue]}
                 </span>

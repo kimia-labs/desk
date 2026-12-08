@@ -56,6 +56,31 @@ export function marketById(id: string): Market | undefined {
   return useMarket.getState().markets.find((m) => m.id === id);
 }
 
+/**
+ * Markets for a picker: with no query, the first `limit` (venue order = venue's own ranking);
+ * with a query, the best `limit` matches: exact symbol, symbol prefix, name prefix, then any
+ * substring. Keeps venue order within a rank.
+ */
+export function searchMarkets(markets: Market[], query: string, limit: number): Market[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return markets.slice(0, limit);
+  const rank = (m: Market) => {
+    const symbol = m.symbol.toLowerCase();
+    const name = m.name.toLowerCase();
+    if (symbol === q) return 0;
+    if (symbol.startsWith(q)) return 1;
+    if (name.startsWith(q)) return 2;
+    if (symbol.includes(q) || name.includes(q)) return 3;
+    return -1;
+  };
+  return markets
+    .map((m, i) => ({ m, i, r: rank(m) }))
+    .filter((x) => x.r >= 0)
+    .sort((a, b) => a.r - b.r || a.i - b.i)
+    .slice(0, limit)
+    .map((x) => x.m);
+}
+
 /** "SOL-PERP", "SOL · Merged", or the prediction question. */
 export function marketLabel(ref: MarketRef): string {
   if (ref.venue === "merged") return `${ref.symbol} · Merged`;

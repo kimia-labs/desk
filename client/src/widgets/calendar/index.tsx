@@ -82,7 +82,7 @@ const calendar: WidgetModule<Record<string, never>> = {
   minSize: { w: 3, h: 6 },
   Settings: () => <p className="text-[12px] text-muted-foreground">Earnings, market hours and prediction resolutions, next {DAYS} days.</p>,
   View,
-  group: "News",
+  group: "Market data",
   usesMarket: false,
 };
 

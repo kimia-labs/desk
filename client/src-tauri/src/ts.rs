@@ -5,7 +5,11 @@
 
 use std::path::PathBuf;
 
+use desk_engine::algo::{
+    AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
+};
 use desk_model::*;
+use desk_wire::{CandleUpdate, ErrorKind, Merged, StatusUpdate, TradesUpdate};
 use ts_rs::{Config, TS};
 
 use crate::dto::*;
@@ -31,6 +35,7 @@ fn generate() -> String {
         MarketKind,
         Side,
         Position,
+        OpenOrderType,
         OpenOrder,
         Fill,
         VenueAccount,
@@ -40,6 +45,7 @@ fn generate() -> String {
         Level,
         Book,
         Candle,
+        FundingRate,
         Trade,
         PredictionOutcome,
         PredictionEvent,
@@ -50,15 +56,31 @@ fn generate() -> String {
         TimeInForce,
         OrderKind,
         Size,
+        TpSl,
         OrderRequest,
         OrderStatus,
         OrderResult,
+        // desk-engine algos
+        Schedule,
+        TwapSlice,
+        Fallback,
+        Shape,
+        Curve,
+        AlgoKind,
+        AlgoSpec,
+        AlgoStatus,
+        Resting,
+        AlgoState,
         // app
+        OrderOutcome,
         ErrorKind,
         ErrorDto,
         WalletKind,
         WalletStatus,
+        VenueEquity,
+        EquityPoint,
         SecurityMode,
+        SessionStatus,
         Merged,
         BookVenue,
         Sub,

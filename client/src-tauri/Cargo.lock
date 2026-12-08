@@ -1163,6 +1163,7 @@ dependencies = [
  "desk-pacifica",
  "desk-phoenix",
  "desk-signer",
+ "desk-wire",
  "objc2-app-kit",
  "objc2-foundation",
  "serde",
@@ -1182,6 +1183,11 @@ name = "desk-engine"
 version = "0.1.0"
 dependencies = [
  "desk-model",
+ "rust_decimal",
+ "serde",
+ "tokio",
+ "tracing",
+ "ts-rs",
 ]
 
 [[package]]
@@ -1297,6 +1303,18 @@ dependencies = [
  "tokio",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "desk-wire"
+version = "0.1.0"
+dependencies = [
+ "desk-engine",
+ "desk-model",
+ "serde",
+ "serde_json",
+ "tracing",
+ "ts-rs",
 ]
 
 [[package]]

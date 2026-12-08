@@ -189,6 +189,8 @@ fn buy(usd: &str) -> OrderRequest {
         size: Size::Usd(usd.parse().unwrap()),
         reduce_only: false,
         leverage: None,
+        take_profit: None,
+        stop_loss: None,
     }
 }
 
@@ -457,6 +459,14 @@ async fn local_validation() {
     r.kind = OrderKind::Limit {
         price: Decimal::new(5, 1),
         tif: TimeInForce::Gtc,
+    };
+    assert_eq!(
+        code(v.place_order(&r, &s).await.unwrap_err()),
+        "market_only"
+    );
+    r.kind = OrderKind::Stop {
+        trigger_price: Decimal::new(5, 1),
+        limit_price: None,
     };
     assert_eq!(
         code(v.place_order(&r, &s).await.unwrap_err()),

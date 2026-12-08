@@ -1,0 +1,27 @@
+[package]
+name = "desk-server"
+description = "Central Desk backend: one shared upstream feed per venue, fanned out to clients over WebSocket; cached REST; candle history in Postgres."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+desk-model.workspace = true
+desk-engine = { path = "../crates/engine" }
+desk-wire = { path = "../crates/wire" }
+desk-pacifica = { path = "../crates/pacifica" }
+desk-phoenix = { path = "../crates/phoenix" }
+desk-jup-predict = { path = "../crates/jup-predict" }
+axum = { version = "0.8", features = ["ws"] }
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+async-trait.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = "0.26"

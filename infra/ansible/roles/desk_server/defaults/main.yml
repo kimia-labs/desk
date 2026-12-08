@@ -1,0 +1,4 @@
+# Non-secret app settings (server/src/config.rs). Override with -e.
+desk_cors_origins: tauri://localhost,http://tauri.localhost
+desk_max_sessions: 5000
+desk_max_sessions_per_ip: 20

@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { StreamEvent } from "@/model";
 import { toErrorDto, type DataSource } from "./source";
 
@@ -21,26 +22,46 @@ export const tauriSource: DataSource = {
   events: () => call("events"),
   book: (venue, symbol) => call("book", { venue, symbol }),
   candles: (venue, symbol, interval, from, to) => call("candles", { venue, symbol, interval, from, to }),
+  fundingHistory: (venue, symbol, from, to) => call("funding_history", { venue, symbol, from, to }),
   news: () => call("news"),
   calendar: (from, to) => call("calendar", { from, to }),
 
   account: (venue) => call("account", { venue }),
   desk: () => call("desk"),
+  equityHistory: (from, to) => call("equity_history", { from, to }),
   fills: (venue) => call("fills", { venue }),
 
   placeOrder: (venue, req) => call("place_order", { venue, req }),
   cancelOrder: (venue, symbol, venueOrderId) => call("cancel_order", { venue, symbol, venueOrderId }),
+  setPositionTpsl: (venue, symbol, side, takeProfit, stopLoss) =>
+    call("set_position_tpsl", { venue, symbol, side, takeProfit: takeProfit ?? null, stopLoss: stopLoss ?? null }),
+  cancelAll: (venue, symbol) => call("cancel_all", { venue, symbol: symbol ?? null }),
   orderStatus: (venue, clientId) => call("order_status", { venue, clientId }),
+  placeOrders: (venue, reqs) => call("place_orders", { venue, reqs }),
+  algoStart: (spec) => call("algo_start", { spec }),
+  algoPause: (id) => call("algo_pause", { id }),
+  algoResume: (id) => call("algo_resume", { id }),
+  algoCancel: (id) => call("algo_cancel", { id }),
+  algoList: () => call("algo_list"),
 
   walletStatus: () => call("wallet_status"),
   walletCreate: () => call("wallet_create"),
   walletImport: (secret) => call("wallet_import", { secret }),
   walletWatch: (pubkey) => call("wallet_watch", { pubkey }),
   walletExport: () => call("wallet_export"),
+  walletDisconnect: () => call("wallet_disconnect"),
   walletDelete: () => call("wallet_delete"),
 
   securityGet: () => call("security_get"),
   securitySet: (mode) => call("security_set", { mode }),
+  unlockSession: () => call("session_unlock"),
+  lockSession: () => call("session_lock"),
+  sessionStatus: () => call("session_status"),
+  sessionActivity: () => call("session_activity"),
+  onSessionLocked(cb) {
+    const off = listen("session-locked", () => cb());
+    return () => void off.then((f) => f());
+  },
 
   phoenixRegister: () => call("phoenix_register"),
   phoenixFunds: (direction, asset, amount) => call(`phoenix_${direction}`, { asset, amount }),
@@ -50,9 +71,10 @@ export const tauriSource: DataSource = {
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
 
   openStream(onEvent) {
-    const channel = new Channel<StreamEvent>();
+    // Rust batches: one message = the events of one ~50ms tick, in order
+    const channel = new Channel<StreamEvent[]>();
     let open = true;
-    channel.onmessage = (e) => open && onEvent(e);
+    channel.onmessage = (batch) => open && batch.forEach(onEvent);
     void call("stream_open", { channel }).catch((e) => console.error("stream_open failed", e));
     // Rust drops the old channel when a new one opens; closing just stops listening
     return () => {
@@ -62,4 +84,5 @@ export const tauriSource: DataSource = {
   setSubs(subs) {
     void call("stream_set", { subs }).catch((e) => console.error("stream_set failed", e));
   },
+  reconnect: (venue) => call("venue_restart", { venue }),
 };

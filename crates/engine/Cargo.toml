@@ -1,8 +1,22 @@
 [package]
 name = "desk-engine"
-description = "Cross-venue views for Desk: unified account (Desk) and merged orderbook."
+description = "Cross-venue views for Desk (unified account, merged orderbook) and the algo order runner."
 edition.workspace = true
 version.workspace = true
 
 [dependencies]
 desk-model.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+tracing = "0.1"
+ts-rs = { version = "12", optional = true }
+
+[features]
+# TypeScript bindings for the app's generated client/src/gen types. Attributes only.
+ts = ["dep:ts-rs"]
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "test-util"] }

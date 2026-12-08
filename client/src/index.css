@@ -17,14 +17,17 @@
   --foreground: var(--color-neutral-100);
   --card: var(--color-neutral-800);
   --card-foreground: var(--color-neutral-100);
-  --popover: var(--color-neutral-700);
+  /* one neutral surface for every overlay (dialogs, menus, popovers, palette): ui-brief-4 */
+  --popover: var(--color-neutral-800);
   --popover-foreground: var(--color-neutral-100);
   --primary: #4c9be8;
   --primary-foreground: var(--color-neutral-950);
   --secondary: var(--color-neutral-700);
   --secondary-foreground: var(--color-neutral-100);
   --muted: var(--color-neutral-700);
-  --muted-foreground: var(--color-neutral-400);
+  /* B12: >=4.5:1 on panel (800) + panel-2/popover (700). neutral-400 alone = 4.0:1 on 700.
+     50/50 mix 400/300 (L .789) = 7.8:1 on 800, 5.4:1 on 700. */
+  --muted-foreground: color-mix(in oklch, var(--color-neutral-400), var(--color-neutral-300));
   --accent: var(--color-neutral-700);
   --accent-foreground: var(--color-neutral-100);
   --destructive: #e5534b;
@@ -52,7 +55,8 @@
   --color-panel: var(--color-neutral-800); /* widgets, chips */
   --color-panel-2: var(--color-neutral-700); /* raised: active chip, hover, popover */
   --color-line: oklch(1 0 0 / 10%);
-  --color-faint: var(--color-neutral-600);
+  /* text only (B12): 75/25 mix 400/300 (L .749) = 6.8:1 on panel, 4.6:1 on panel-2. Was 600 = 1.9 / 1.3. */
+  --color-faint: color-mix(in oklch, var(--color-neutral-400) 75%, var(--color-neutral-300));
   --color-up: #4c9be8;
   --color-down-candle: var(--color-neutral-700);
   --color-pos: #5cc08f;
@@ -71,6 +75,22 @@
   --radius-tooltip: 12px;
 
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Density (Settings → Appearance): set on <html data-density> by App.tsx */
+:root {
+  --row-h: 28px;
+  --widget-header-h: 36px;
+}
+:root[data-density="compact"] {
+  --row-h: 22px;
+  --widget-header-h: 28px;
+}
+
+/* Colorblind palette: blue/orange instead of green/red (<html data-palette="cb">) */
+:root[data-palette="cb"] {
+  --color-pos: #4c9be8;
+  --color-neg: #e8873a;
 }
 
 @theme inline {
@@ -172,7 +192,8 @@
     0 10px 24px -14px oklch(0 0 0 / 70%);
 }
 
-/* Edit-mode resize: whole edges are grab areas, SE corner shows a grip.
+/* Resize (always on): whole edges are grab areas, SE corner shows a grip. An edge shared with a
+   neighbour acts as a splitter (board/splitter.ts). Edges tint on hover so they read as handles.
    `.react-grid-layout` prefix out-specifies RGL's rotated 20px handles. */
 .react-grid-layout .react-grid-item > .react-resizable-handle {
   z-index: 10;
@@ -183,6 +204,13 @@
 }
 .react-grid-layout .react-grid-item > .react-resizable-handle::after {
   content: none;
+}
+.react-grid-layout .react-grid-item > .react-resizable-handle:is(.react-resizable-handle-n, .react-resizable-handle-s, .react-resizable-handle-e, .react-resizable-handle-w) {
+  border-radius: 4px;
+  transition: background-color 150ms;
+}
+.react-grid-layout .react-grid-item > .react-resizable-handle:is(.react-resizable-handle-n, .react-resizable-handle-s, .react-resizable-handle-e, .react-resizable-handle-w):hover {
+  background-color: color-mix(in oklch, var(--color-up) 35%, transparent);
 }
 .react-grid-layout .react-grid-item > .react-resizable-handle.react-resizable-handle-n,
 .react-grid-layout .react-grid-item > .react-resizable-handle.react-resizable-handle-s {
@@ -214,9 +242,9 @@
 }
 
 /* Drop target while dragging/resizing. */
-/* Calmer drag: neighbours glide aside (RGL default is 200ms ease); held widget lifts. */
+/* Calmer drag: neighbours glide aside (RGL transitions transform only); held widget lifts. B18: <=200ms. */
 .react-grid-layout .react-grid-item.cssTransforms {
-  transition-duration: 320ms;
+  transition-duration: 180ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 .react-grid-layout .react-grid-item.react-draggable-dragging {

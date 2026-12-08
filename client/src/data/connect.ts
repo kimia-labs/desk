@@ -11,13 +11,77 @@ const NEWS_POLL_MS = 30_000;
 const SUBS_DEBOUNCE_MS = 100;
 /** feed.updatedAt only needs ~1s resolution (staleness is 10s); avoids a re-render per tick */
 const FEED_TOUCH_MS = 1000;
+/** startup snapshot: give up on a hung attempt after this, then retry with backoff */
+const LOAD_TIMEOUT_MS = 20_000;
+const LOAD_RETRY_MIN_MS = 2_000;
+const LOAD_RETRY_MAX_MS = 30_000;
+/** No stream message for this long while widgets hold subs → the Channel is stuck: reopen it */
+const STREAM_SILENT_MS = 15_000;
+const WATCHDOG_EVERY_MS = 5_000;
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const venueOf = (marketId: string) => marketId.split(":")[0] as Venue;
 
 // ---- event routing (batched: one store write per flush, not per event) ----
 
-let queue: StreamEvent[] = [];
+/** Events of one key replace each other in the queue; unkeyed ones (status) all stay. */
+function coalesceKey(e: StreamEvent): string | undefined {
+  switch (e.type) {
+    case "ticker":
+      return `ticker|${e.data.marketId}`;
+    case "book":
+      return `book|${e.data.marketId}`;
+    case "trades":
+      return `trades|${e.data.marketId}`;
+    case "account":
+      return `account|${e.data.venue}`;
+    case "desk":
+      return "desk";
+    default:
+      return undefined;
+  }
+}
+
+function coalesce(older: StreamEvent, newer: StreamEvent): StreamEvent {
+  if (older.type !== "trades" || newer.type !== "trades") return newer;
+  return { ...newer, data: { ...newer.data, trades: [...older.data.trades, ...newer.data.trades].slice(-TRADES_KEPT) } };
+}
+
+/**
+ * Pending stream events, bounded however late the flush runs (hidden windows throttle timers):
+ * ticker/book/account/desk are latest-wins, trades merge per market. A replaced key moves to
+ * the end (Map re-insertion order), so events still apply in causal order.
+ */
+export function createEventQueue() {
+  let pending = new Map<string, StreamEvent>();
+  let seq = 0;
+  return {
+    push(e: StreamEvent) {
+      const key = coalesceKey(e) ?? `#${seq++}`;
+      const older = pending.get(key);
+      pending.delete(key);
+      pending.set(key, older ? coalesce(older, e) : e);
+    },
+    drain(): StreamEvent[] {
+      const events = [...pending.values()];
+      pending = new Map();
+      return events;
+    },
+    get size() {
+      return pending.size;
+    },
+  };
+}
+
+/** Watchdog: the stream went quiet although widgets are waiting on data. */
+export const streamStalled = (now: number, lastMessageAt: number, expectingData: boolean) =>
+  expectingData && now - lastMessageAt > STREAM_SILENT_MS;
+
+const queue = createEventQueue();
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
+/** Desk that arrived before the wallet was known; applied once load() sets the wallet. */
+let heldDesk: Desk | null = null;
 
 function enqueue(e: StreamEvent) {
   // candles go straight to the chart; they never touch the store
@@ -26,10 +90,22 @@ function enqueue(e: StreamEvent) {
   flushTimer ??= setTimeout(flush, FLUSH_MS);
 }
 
+function applyDesk(desk: Desk | null) {
+  const { wallet, walletLoaded, desk: current } = useAccount.getState();
+  if (!walletLoaded) {
+    heldDesk = desk;
+    return;
+  }
+  heldDesk = null;
+  // a desk arriving after the wallet was removed is stale
+  if (desk !== current && wallet.kind !== "none") useAccount.setState({ desk });
+}
+
+const releaseHeldDesk = () => heldDesk && applyDesk(heldDesk);
+
 function flush() {
   flushTimer = undefined;
-  const events = queue;
-  queue = [];
+  const events = queue.drain();
   const now = Date.now();
   const m = useMarket.getState();
   const tickers = { ...m.tickers };
@@ -37,7 +113,7 @@ function flush() {
   const trades = { ...m.trades };
   const liquidations = { ...m.liquidations };
   let feeds = m.feeds;
-  let desk = useAccount.getState().desk;
+  let desk = heldDesk ?? useAccount.getState().desk;
 
   const touch = (venue: Venue, patch: Partial<Feed>) => {
     const f = feeds[venue];
@@ -45,16 +121,18 @@ function flush() {
     feeds = { ...feeds, [venue]: { ...f, ...patch } };
   };
 
-  /** data arrived from `venue`: live, and fresh for the staleness check */
-  const heard = (venue: Venue) => {
+  /** data arrived from `venue`: live, and fresh for the staleness check. Market data proves a
+   *  reconnect (`revive`); venues don't always send status "ok" after one. */
+  const heard = (venue: Venue, revive = false) => {
     const f = feeds[venue];
-    if (f && f.status !== "error" && (f.status === "loading" || now - f.updatedAt > FEED_TOUCH_MS)) touch(venue, { status: "live", updatedAt: now });
+    if (!f || (f.status === "error" && !revive)) return;
+    if (f.status !== "live" || now - f.updatedAt > FEED_TOUCH_MS) touch(venue, { status: "live", updatedAt: now });
   };
 
   for (const e of events) {
     if (e.type === "ticker") {
       tickers[e.data.marketId] = e.data;
-      heard(venueOf(e.data.marketId));
+      heard(venueOf(e.data.marketId), true);
     } else if (e.type === "book") {
       books[e.data.marketId] = e.data.book;
     } else if (e.type === "trades") {
@@ -63,7 +141,7 @@ function flush() {
       trades[marketId] = [...newest, ...(trades[marketId] ?? [])].slice(0, TRADES_KEPT);
       const liqs = newest.filter((t) => t.liquidation);
       if (liqs.length) liquidations[marketId] = [...liqs, ...(liquidations[marketId] ?? [])].slice(0, TRADES_KEPT);
-      heard(venueOf(marketId));
+      heard(venueOf(marketId), true);
     } else if (e.type === "status") {
       if (e.data.status === "disconnected") touch(e.data.venue, { status: "error" });
       else if (e.data.status === "ok") touch(e.data.venue, { status: "live", updatedAt: now });
@@ -81,8 +159,7 @@ function flush() {
   }
 
   useMarket.setState({ tickers, books, trades, liquidations, feeds });
-  // a desk arriving after the wallet was removed is stale
-  if (desk !== useAccount.getState().desk && useAccount.getState().wallet.kind !== "none") useAccount.setState({ desk });
+  applyDesk(desk);
 }
 
 function withAccount(desk: Desk | null, account: VenueAccount): Desk {
@@ -144,10 +221,9 @@ export function useSubs(subs: Sub[]) {
 
 export const tickerSub = (m: Market): Sub => ({ type: "ticker", venue: m.venue, symbol: m.symbol });
 
-/** Widget "Retry" on a broken feed: mock reconnects; Rust gets the subs again. */
+/** Widget "Retry" on a broken feed: the source drops the venue's connection and reconnects. */
 export function retryVenue(venue: Venue) {
-  if (source.dev) source.dev.setVenue(venue, "live");
-  else pushSubs();
+  source.reconnect(venue).catch((e) => console.error("reconnect failed", e));
 }
 
 // ---- lifecycle ----
@@ -155,33 +231,64 @@ export function retryVenue(venue: Venue) {
 /** Boots the source; returns stop. App runs it in an effect (hot reload / StrictMode safe). */
 let generation = 0;
 
-export async function startData(kind: DataSourceKind): Promise<() => void> {
+export async function startData(kind: DataSourceKind, serverUrl?: string): Promise<() => void> {
   const gen = ++generation;
-  const src = await initSource(kind);
+  const src = await initSource(kind, serverUrl);
   // a newer start overtook this one (StrictMode / hot reload); opening now would replace its stream
   if (gen !== generation) return () => {};
-  const close = src.openStream(enqueue);
+  let lastMessageAt = Date.now();
+  const onEvent = (e: StreamEvent) => {
+    lastMessageAt = Date.now();
+    enqueue(e);
+  };
+  let close = src.openStream(onEvent);
   pushSubs();
+  // One lost Channel message stalls every later one (delivery is in order): reopen.
+  const watchdog = setInterval(() => {
+    if (!streamStalled(Date.now(), lastMessageAt, subCounts.size > 0)) return;
+    console.warn("stream silent; reopening");
+    close();
+    close = src.openStream(onEvent);
+    pushSubs();
+    lastMessageAt = Date.now();
+  }, WATCHDOG_EVERY_MS);
 
-  const load = async () => {
+  /** Snapshot load. Returns false when a venue failed, so the caller retries. */
+  const load = async (): Promise<boolean> => {
     const [markets, events, tickerSets, wallet] = await Promise.all([
       Promise.all(VENUES.map((v) => src.markets(v).catch(() => []))).then((r) => r.flat()),
       src.events().catch(() => []),
       // null = venue unreachable → feed error; a snapshot = venue live even if nothing streams for it yet
       Promise.all(VENUES.map((v) => src.tickers(v).catch(() => null))),
-      src.walletStatus().catch(() => ({ kind: "none" }) as const),
+      // null = status unknown: never treat as "no wallet", or the UI offers to create a new one
+      src.walletStatus().catch(() => null),
     ]);
-    setWallet(wallet);
+    if (stopped) return true;
+    if (wallet) {
+      setWallet(wallet);
+      releaseHeldDesk();
+    }
     const now = Date.now();
     useMarket.setState((s) => ({
-      markets,
-      events,
+      markets: markets.length ? markets : s.markets,
+      events: events.length ? events : s.events,
       tickers: { ...Object.fromEntries(tickerSets.flatMap((t) => t ?? []).map((t) => [t.marketId, t])), ...s.tickers },
       feeds: Object.fromEntries(
-        VENUES.map((v, i) => [v, s.feeds[v].status !== "loading" ? s.feeds[v] : { status: tickerSets[i] ? "live" : "error", updatedAt: now }]),
+        VENUES.map((v, i) => [v, s.feeds[v].status === "live" ? s.feeds[v] : { status: tickerSets[i] ? "live" : "error", updatedAt: now }]),
       ) as typeof s.feeds,
       ready: true,
     }));
+    return markets.length > 0 && tickerSets.every(Boolean) && wallet !== null;
+  };
+
+  // Retry until every venue answered: a dev reload can drop in-flight IPC replies (the promises
+  // then never settle, hence the timeout), and the app may start offline.
+  let stopped = false;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  const loadUntilComplete = async (delay = LOAD_RETRY_MIN_MS) => {
+    const complete = await Promise.race([load(), sleep(LOAD_TIMEOUT_MS).then(() => false)]);
+    if (complete || stopped) return;
+    retryTimer = setTimeout(() => void loadUntilComplete(Math.min(delay * 2, LOAD_RETRY_MAX_MS)), delay);
   };
   const loadNews = () =>
     src
@@ -189,14 +296,18 @@ export async function startData(kind: DataSourceKind): Promise<() => void> {
       .then((news) => useMarket.setState({ news }))
       .catch(() => {});
 
-  void load();
+  void loadUntilComplete();
   void loadNews();
   const newsTimer = setInterval(loadNews, NEWS_POLL_MS);
   return () => {
+    stopped = true;
+    clearTimeout(retryTimer);
+    clearInterval(watchdog);
     close();
     clearInterval(newsTimer);
     clearTimeout(flushTimer);
     flushTimer = undefined;
-    queue = [];
+    queue.drain();
+    heldDesk = null;
   };
 }

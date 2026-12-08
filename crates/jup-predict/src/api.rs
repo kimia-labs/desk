@@ -130,6 +130,7 @@ pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
     Some(Ticker {
         market_id: Market::make_id(V, &id),
         last,
+        mark: None,
         change24h: 0.0,
         high24h: None,
         low24h: None,
@@ -137,6 +138,8 @@ pub(crate) fn parse_ticker(m: &Value, now_ms: i64) -> Option<Ticker> {
         open_interest_usd: None,
         funding_long: None,
         funding_short: None,
+        index_price: None,
+        next_funding_at: None,
         updated_at: now_ms,
     })
 }
@@ -315,6 +318,8 @@ fn parse_position(p: &Value) -> Option<PredictPosition> {
             equity_usd: value,
             claimable: Some(claimable),
             position_pubkey: Some(pubkey.clone()),
+            take_profit: None,
+            stop_loss: None,
         },
         pubkey,
         contracts_micro,

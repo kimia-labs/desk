@@ -2,32 +2,44 @@
 
 use std::sync::Arc;
 
+use desk_engine::algo::{AlgoSpec, AlgoState};
 use desk_model::{
-    Book, CalendarEvent, Candle, Decimal, Desk, Fill, Market, NewsItem, OrderRequest, OrderResult,
-    PredictionEvent, Ticker, VenueAccount, VenueId,
+    Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, Market, NewsItem, OrderRequest,
+    OrderResult, PredictionEvent, Side, Ticker, TpSl, VenueAccount, VenueId,
 };
 use desk_news::News;
 use tauri::State;
-use tauri::ipc::Channel;
+use tauri::ipc::{Channel, InvokeResponseBody};
 
-use crate::app::App;
-use crate::dto::{ErrorDto, SecurityMode, StreamEvent, Sub, WalletStatus};
+use crate::app::{App, batched_sink};
+use crate::dto::{
+    EquityPoint, ErrorDto, OrderOutcome, SecurityMode, SessionStatus, Sub, WalletStatus,
+};
 
 type S<'a> = State<'a, Arc<App>>;
 type R<T> = Result<T, ErrorDto>;
 
+/// Messages are JSON arrays of `StreamEvent`, batched every `app::BATCH_EVERY`.
 #[tauri::command]
-pub fn stream_open(app: S<'_>, channel: Channel<StreamEvent>) {
-    app.stream_open(Box::new(move |e| {
-        if let Err(err) = channel.send(e) {
+pub fn stream_open(app: S<'_>, channel: Channel<InvokeResponseBody>) {
+    let (sink, pump) = batched_sink(move |json| {
+        if let Err(err) = channel.send(InvokeResponseBody::Json(json)) {
             tracing::debug!(error = %err, "stream send failed");
         }
-    }));
+    });
+    app.stream_open(sink);
+    tauri::async_runtime::spawn(pump);
 }
 
 #[tauri::command]
 pub fn stream_set(app: S<'_>, subs: Vec<Sub>) {
     app.stream_set(subs);
+}
+
+/// UI Retry on a broken feed: reconnect the venue now.
+#[tauri::command]
+pub fn venue_restart(app: S<'_>, venue: VenueId) -> R<()> {
+    Ok(app.venue_restart(venue)?)
 }
 
 #[tauri::command]
@@ -60,6 +72,18 @@ pub async fn candles(
     to: i64,
 ) -> R<Vec<Candle>> {
     Ok(app.candles(venue, &symbol, &interval, from, to).await?)
+}
+
+/// `from` / `to` unix ms.
+#[tauri::command]
+pub async fn funding_history(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    from: i64,
+    to: i64,
+) -> R<Vec<FundingRate>> {
+    Ok(app.funding_history(venue, &symbol, from, to).await?)
 }
 
 #[tauri::command]
@@ -97,9 +121,53 @@ pub fn desk(app: S<'_>) -> Desk {
     app.desk()
 }
 
+/// Unix ms range. Only covers time the app was open.
+#[tauri::command]
+pub fn equity_history(app: S<'_>, from: i64, to: i64) -> Vec<EquityPoint> {
+    app.equity_history(from, to)
+}
+
 #[tauri::command]
 pub async fn place_order(app: S<'_>, venue: VenueId, req: OrderRequest) -> R<OrderResult> {
     Ok(app.place_order(venue, &req).await?)
+}
+
+/// Scale orders: one result per request, in order. Reconcile `unknown` errors by client id.
+#[tauri::command]
+pub async fn place_orders(
+    app: S<'_>,
+    venue: VenueId,
+    reqs: Vec<OrderRequest>,
+) -> R<Vec<OrderOutcome>> {
+    let results = app.place_orders(venue, &reqs).await?;
+    Ok(results.into_iter().map(OrderOutcome::from).collect())
+}
+
+/// Progress streams as `algo` events.
+#[tauri::command]
+pub async fn algo_start(app: S<'_>, spec: AlgoSpec) -> R<AlgoState> {
+    Ok(app.algo_start(spec).await?)
+}
+
+#[tauri::command]
+pub fn algo_pause(app: S<'_>, id: String) -> R<()> {
+    Ok(app.algo_pause(&id)?)
+}
+
+/// Paused or restored algos only; signs like a new start.
+#[tauri::command]
+pub async fn algo_resume(app: S<'_>, id: String) -> R<AlgoState> {
+    Ok(app.algo_resume(&id).await?)
+}
+
+#[tauri::command]
+pub fn algo_cancel(app: S<'_>, id: String) -> R<()> {
+    Ok(app.algo_cancel(&id)?)
+}
+
+#[tauri::command]
+pub fn algo_list(app: S<'_>) -> Vec<AlgoState> {
+    app.algo_list()
 }
 
 #[tauri::command]
@@ -113,13 +181,38 @@ pub async fn cancel_order(
 }
 
 #[tauri::command]
+pub async fn set_position_tpsl(
+    app: S<'_>,
+    venue: VenueId,
+    symbol: String,
+    side: Side,
+    take_profit: Option<TpSl>,
+    stop_loss: Option<TpSl>,
+) -> R<()> {
+    Ok(app
+        .set_position_tpsl(
+            venue,
+            &symbol,
+            side,
+            take_profit.as_ref(),
+            stop_loss.as_ref(),
+        )
+        .await?)
+}
+
+#[tauri::command]
+pub async fn cancel_all(app: S<'_>, venue: VenueId, symbol: Option<String>) -> R<u32> {
+    Ok(app.cancel_all(venue, symbol.as_deref()).await?)
+}
+
+#[tauri::command]
 pub async fn order_status(app: S<'_>, venue: VenueId, client_id: String) -> R<Option<OrderResult>> {
     Ok(app.order_status(venue, &client_id).await?)
 }
 
 #[tauri::command]
-pub fn wallet_status(app: S<'_>) -> WalletStatus {
-    app.wallet_status()
+pub async fn wallet_status(app: S<'_>) -> R<WalletStatus> {
+    Ok(app.wallet_status_fresh().await?)
 }
 
 #[tauri::command]
@@ -142,6 +235,13 @@ pub async fn wallet_export(app: S<'_>) -> R<String> {
     Ok(app.wallet_export().await?)
 }
 
+/// Keeps the key in the Keychain; `wallet_create` reconnects it.
+#[tauri::command]
+pub async fn wallet_disconnect(app: S<'_>) -> R<WalletStatus> {
+    Ok(app.wallet_disconnect().await?)
+}
+
+/// Deletes the key for good. The UI must confirm (and offer Export) first.
 #[tauri::command]
 pub async fn wallet_delete(app: S<'_>) -> R<WalletStatus> {
     Ok(app.wallet_delete().await?)
@@ -155,6 +255,27 @@ pub fn security_get(app: S<'_>) -> SecurityMode {
 #[tauri::command]
 pub fn security_set(app: S<'_>, mode: SecurityMode) -> R<SecurityMode> {
     Ok(app.security_set(mode)?)
+}
+
+/// Shows Touch ID once; loads every trade key into memory.
+#[tauri::command]
+pub async fn session_unlock(app: S<'_>) -> R<()> {
+    Ok(app.session_unlock().await?)
+}
+
+#[tauri::command]
+pub fn session_lock(app: S<'_>) {
+    app.lock();
+}
+
+#[tauri::command]
+pub fn session_status(app: S<'_>) -> SessionStatus {
+    app.session_status()
+}
+
+#[tauri::command]
+pub fn session_activity(app: S<'_>) {
+    app.session_activity();
 }
 
 #[tauri::command]

@@ -1,3 +1,4 @@
+import { useSampledTickers } from "@/store/useSampledTickers";
 import { useState } from "react";
 import { IconArrowDown, IconArrowUp } from "@tabler/icons-react";
 import { Input } from "@/components/ui/input";
@@ -24,13 +25,13 @@ const COLS: { key: SortKey; label: string }[] = [
   { key: "openInterestUsd", label: "OI" },
   { key: "fundingLong", label: "Funding APR" },
 ];
-const num = "px-2 py-1 text-right font-mono tabular-nums";
+const num = "w-[12ch] px-2 text-right font-mono tabular-nums";
 
 function View({ id, config }: { id: string; config: Config }) {
   const link = useWidgetLink(id);
   const [query, setQuery] = useState("");
   const all = useMarket((s) => s.markets);
-  const tickers = useMarket((s) => s.tickers);
+  const tickers = useSampledTickers();
   const markets = all.filter((m) => m.kind === "perp" && (config.venue === "all" || m.venue === config.venue));
   useSubs(markets.map(tickerSub));
 
@@ -81,8 +82,8 @@ function View({ id, config }: { id: string; config: Config }) {
               </thead>
               <tbody>
                 {rows.map(({ market: m, ticker: t }) => (
-                  <tr key={m.id} className="hover:bg-panel-2">
-                    <td className="px-2 py-1">
+                  <tr key={m.id} className="h-[var(--row-h)] hover:bg-panel-2">
+                    <td className="px-2">
                       <button
                         type="button"
                         disabled={link === "none"}
