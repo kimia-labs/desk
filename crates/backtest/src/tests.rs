@@ -13,7 +13,7 @@ use desk_model::{
 };
 use tokio::sync::{mpsc, watch};
 
-use crate::store::{KEEP_RUNS, new_run_id};
+use crate::store::{KEEP_DATA_RUNS, KEEP_RUNS, new_run_id};
 use crate::*;
 
 const H: i64 = 3600;
@@ -269,7 +269,21 @@ async fn run_writes_data_streams_progress_and_keeps_only_results() {
     assert!(matches!(events.last(), Some(BacktestEvent::Done { summary }) if **summary == s));
 
     let run_dir = h.bt.store.run_dir(&s.id);
-    assert!(!run_dir.join("data").exists(), "market data deleted");
+    assert!(
+        run_dir.join("data").exists(),
+        "newest run keeps its market data"
+    );
+    let tables = h.bt.store.tables(&s.id).unwrap();
+    let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"pacifica:BTC candles"), "{names:?}");
+    assert!(names.contains(&"pacifica:ETH funding"), "{names:?}");
+    let candles = tables
+        .iter()
+        .find(|t| t.name == "pacifica:BTC candles")
+        .unwrap();
+    let text = h.bt.store.table_text(&s.id, &candles.file).unwrap();
+    assert!(text.csv.starts_with("time,open,high,low,close,volume\n") && !text.truncated);
+    assert_eq!(text.csv.lines().count() as u64, candles.rows + 1);
     assert_eq!(h.bt.store.result(&s.id).unwrap().trades.len(), 1);
     assert_eq!(h.bt.store.runs(), [s]);
 }
@@ -435,6 +449,69 @@ fn store_guards_names_and_keeps_newest_runs() {
     assert_eq!(kept.len(), KEEP_RUNS);
     assert_eq!(kept[0], *ids.last().unwrap(), "newest first");
     assert!(!kept.contains(&ids[2]), "oldest dropped");
+}
+
+#[test]
+fn tables_list_names_guard_paths_and_old_runs_lose_data() {
+    let dir = sandbox_dir();
+    let store = Store::new(&dir);
+    let s = spec(&["BTC"]);
+    let ids: Vec<String> = (0..KEEP_DATA_RUNS + 2)
+        .map(|i| new_run_id(5_000 + i as i64))
+        .collect();
+    for id in &ids {
+        let run = store.run_dir(id);
+        for (f, body) in [
+            ("data/pacifica-BTC.csv", "time,close\n1,2\n3,4\n"),
+            ("data/pacifica-BTC.funding.csv", "time,rate\n"),
+            ("output/trades.csv", "side\nlong\n"),
+            ("tables/my_sig.csv", "a\n1\n"),
+        ] {
+            std::fs::create_dir_all(run.join(f).parent().unwrap()).unwrap();
+            std::fs::write(run.join(f), body).unwrap();
+        }
+        store.finish(id, &s, Exit::Cancelled);
+    }
+    let newest = ids.last().unwrap();
+    let t = store.tables(newest).unwrap();
+    let got: Vec<(&str, BtTableGroup, u64)> = t
+        .iter()
+        .map(|t| (t.name.as_str(), t.group, t.rows))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Trades", BtTableGroup::Run, 1),
+            ("my_sig", BtTableGroup::Strategy, 1),
+            ("pacifica:BTC candles", BtTableGroup::Input, 2),
+            ("pacifica:BTC funding", BtTableGroup::Input, 0),
+        ]
+    );
+    let oldest = store.tables(&ids[0]).unwrap();
+    assert!(
+        oldest.iter().all(|t| t.group != BtTableGroup::Input),
+        "old run's market data pruned"
+    );
+    assert!(
+        oldest.iter().any(|t| t.name == "Trades"),
+        "but its results stay"
+    );
+
+    for bad in [
+        "../summary.json",
+        "output/../../x.csv",
+        "spec.json",
+        "data/.x.csv",
+        "strategy.py",
+        "other/a.csv",
+    ] {
+        assert!(store.table_path(newest, bad).is_err(), "{bad:?}");
+    }
+    assert!(store.table_path("../x", "output/trades.csv").is_err());
+    assert!(
+        store.table_path(&ids[0], "data/pacifica-BTC.csv").is_err(),
+        "pruned file"
+    );
 }
 
 fn alive(pid: i32) -> bool {

@@ -17,7 +17,19 @@ def main(argv: list[str]) -> int:
     except Exception as e:  # noqa: BLE001 - every failure must reach the desk as error.json
         _write(run_dir / "error.json", describe(e, run_dir / "strategy.py"))
         return 1
+    finally:
+        _save_tables(run_dir)
     return 0
+
+
+def _save_tables(run_dir: Path) -> None:
+    """The strategy's tables, even from a failed run. A bad table must not hide the real outcome."""
+    try:
+        from . import kimia
+
+        kimia.write_tables(run_dir)
+    except Exception as e:  # noqa: BLE001
+        print(f"tables not saved: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 def describe(e: BaseException, strategy: Path) -> dict:

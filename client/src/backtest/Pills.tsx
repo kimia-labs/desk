@@ -1,7 +1,7 @@
 import { ToggleGroup } from "radix-ui";
 import { cn } from "@/lib/utils";
 
-/** Rounded segmented toggle (reference: Flow / Table, Ask / Plan). One value always on. */
+/** Rounded segmented toggle (reference: Flow / Table). One value always on. */
 export function Pills<T extends string>({
   label,
   value,
@@ -23,7 +23,7 @@ export function Pills<T extends string>({
       aria-label={label}
       value={value}
       onValueChange={(v) => v && onChange(v as T)}
-      className={cn("inline-flex shrink-0 items-center rounded-full bg-background/70 p-0.5 ring-1 ring-line", className)}
+      className={cn("inline-flex shrink-0 items-center rounded-full bg-panel p-0.5 ring-1 ring-line", className)}
     >
       {options.map((o) => (
         <ToggleGroup.Item

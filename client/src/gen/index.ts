@@ -463,6 +463,16 @@ export type BacktestResult = { stats: BtStats, trades: Array<BtTrade>, equity: A
 
 export type BtError = { message: string, line?: number, trace: string, };
 
+export type BtTableGroup = "run" | "strategy" | "input";
+
+export type BtTable = { file: string, name: string, group: BtTableGroup, 
+/**
+ * Data rows (lines after the header).
+ */
+rows: number, bytes: number, };
+
+export type BtTableText = { csv: string, truncated: boolean, };
+
 export type OrderOutcome = { result?: OrderResult, error?: ErrorDto, };
 
 export type ErrorKind = "network" | "timeout" | "http" | "rate_limited" | "rejected" | "geo_blocked" | "not_onboarded" | "auth" | "signer" | "decode" | "unknown" | "other";

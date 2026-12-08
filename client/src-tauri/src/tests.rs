@@ -430,10 +430,7 @@ fn error_dto_maps_every_variant() {
         message: "m".into(),
     }))
     .unwrap();
-    assert_eq!(
-        v,
-        json!({"kind": "rejected", "message": "m", "code": "42"})
-    );
+    assert_eq!(v, json!({"kind": "rejected", "message": "m", "code": "42"}));
     let v = serde_json::to_value(ErrorDto::from(Error::RateLimited {
         retry_after_ms: 1500,
     }))

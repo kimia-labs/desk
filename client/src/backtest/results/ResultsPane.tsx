@@ -4,15 +4,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { WidgetError } from "@/board/WidgetStates";
 import { openExternal } from "@/lib/persist";
 import { cn } from "@/lib/utils";
-import { run, showRun, useBacktest } from "../useBacktest";
-import { Composer } from "./Composer";
+import { run, showRun, useBacktest, type Tab } from "../useBacktest";
+import { DataTab } from "./DataTab";
 import { EquityCard } from "./EquityCard";
 import { Header } from "./Header";
 import { StatusRows } from "./StatusRows";
 import { TradesCard } from "./TradesCard";
 import { TradesTab } from "./TradesTab";
 
-/** Right column: the reference design (header, status rows, cards, composer) + PyneSys credit. */
+/** Right column: the reference design (header, status rows, cards) + PyneSys credit. */
 export function ResultsPane() {
   const tab = useBacktest((s) => s.tab);
   return (
@@ -22,7 +22,6 @@ export function ResultsPane() {
         <StatusRows />
         <Body tab={tab} />
       </div>
-      <Composer />
       <footer className="shrink-0 pb-2 text-center text-[11px] text-faint">
         Powered by{" "}
         <button type="button" onClick={() => void openExternal("https://pynesys.io")} className="underline-offset-2 outline-none hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring">
@@ -33,7 +32,7 @@ export function ResultsPane() {
   );
 }
 
-function Body({ tab }: { tab: "overview" | "trades" }) {
+function Body({ tab }: { tab: Tab }) {
   const shown = useBacktest((s) => s.shown);
   const compare = useBacktest((s) => s.compare);
   const live = useBacktest((s) => !!s.live);
@@ -49,8 +48,10 @@ function Body({ tab }: { tab: "overview" | "trades" }) {
           <EquityCard result={shown.result} compare={compare?.result} />
           <TradesCard result={shown.result} />
         </>
-      ) : (
+      ) : tab === "trades" ? (
         <TradesTab spec={shown.summary.spec} result={shown.result} />
+      ) : (
+        <DataTab runId={shown.summary.id} />
       )}
     </div>
   );
@@ -59,7 +60,7 @@ function Body({ tab }: { tab: "overview" | "trades" }) {
 function Empty() {
   const name = useBacktest((s) => s.name);
   return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-panel bg-background/80 p-8 text-center ring-1 ring-line">
+    <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-panel bg-panel p-8 text-center ring-1 ring-line">
       <p className="text-[14px] font-medium">No runs yet</p>
       <p className="max-w-xs text-[12px] text-muted-foreground">
         Run {name ? <b className="font-medium text-foreground">{name}</b> : "a strategy"} to see its equity, drawdowns and every trade here.

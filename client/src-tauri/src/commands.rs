@@ -13,7 +13,7 @@ use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use zeroize::Zeroizing;
 
-use desk_backtest::{BacktestEvent, BacktestResult, RunSpec, RunSummary};
+use desk_backtest::{BacktestEvent, BacktestResult, BtTable, BtTableText, RunSpec, RunSummary};
 
 use crate::app::{App, batched_sink};
 use crate::backtests::{self, Backtests};
@@ -424,6 +424,34 @@ pub fn backtest_runs(bts: B<'_>) -> Vec<RunSummary> {
 #[tauri::command]
 pub fn backtest_result(bts: B<'_>, id: String) -> R<BacktestResult> {
     bts.store().result(&id).map_err(store_err)
+}
+
+/// The run's CSV tables (engine output, strategy tables, market data).
+#[tauri::command]
+pub fn backtest_tables(bts: B<'_>, id: String) -> R<Vec<BtTable>> {
+    bts.store().tables(&id).map_err(store_err)
+}
+
+/// One table's CSV text (capped; `truncated` says the spreadsheet has the rest).
+#[tauri::command]
+pub fn backtest_table(bts: B<'_>, id: String, file: String) -> R<BtTableText> {
+    bts.store().table_text(&id, &file).map_err(store_err)
+}
+
+/// Opens a table in the default app for .csv (Numbers, Excel, …).
+#[tauri::command]
+pub fn backtest_table_open(bts: B<'_>, id: String, file: String) -> R<()> {
+    let path = bts.store().table_path(&id, &file).map_err(store_err)?;
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .map_err(|e| store_err(format!("couldn't open {file}: {e}")))
+}
+
+/// Shows the run's folder (every table as CSV) in Finder.
+#[tauri::command]
+pub fn backtest_reveal(bts: B<'_>, id: String) -> R<()> {
+    let dir = bts.store().checked_run_dir(&id).map_err(store_err)?;
+    tauri_plugin_opener::reveal_item_in_dir(&dir)
+        .map_err(|e| store_err(format!("couldn't show the run folder: {e}")))
 }
 
 #[tauri::command]

@@ -167,7 +167,7 @@ function FailedRows({ summary }: { summary: Shown["summary"] }) {
       </Row>
       {error?.trace && (
         <li>
-          <details className="ml-11 rounded-control bg-background/70 ring-1 ring-line">
+          <details className="ml-11 rounded-control bg-panel ring-1 ring-line">
             <summary className="cursor-pointer px-3 py-1.5 text-[12px] text-faint outline-none focus-visible:ring-2 focus-visible:ring-ring">Traceback</summary>
             <pre className="max-h-64 overflow-auto px-3 pb-3 font-mono text-[11px] whitespace-pre-wrap text-muted-foreground select-text">{error.trace}</pre>
           </details>

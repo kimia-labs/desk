@@ -30,6 +30,8 @@ import type {
   AlgoState,
   BacktestEvent,
   BacktestResult,
+  BtTable,
+  BtTableText,
   EquityPoint,
   FundingRate,
   OrderOutcome,
@@ -177,6 +179,14 @@ export interface DataSource {
   backtestRuns(): Promise<RunSummary[]>;
   /** Trades, equity and stats of a `done` run. */
   backtestResult(id: string): Promise<BacktestResult>;
+  /** The run's CSV tables: engine output (every trade, per-bar equity), the strategy's `kimia.table`s, the market data (newest 5 runs only). */
+  backtestTables(id: string): Promise<BtTable[]>;
+  /** One table's CSV text, capped at ~2 MB (`truncated`: open it in a spreadsheet for all rows). */
+  backtestTable(id: string, file: string): Promise<BtTableText>;
+  /** Opens the table in the default .csv app (Numbers, Excel). */
+  backtestTableOpen(id: string, file: string): Promise<void>;
+  /** Shows the run's folder (all its CSVs) in Finder. */
+  backtestReveal(id: string): Promise<void>;
   /** Strategy file names (no `.py`), sorted. Names: letters, digits, - and _. */
   strategies(): Promise<string[]>;
   strategyRead(name: string): Promise<string>;

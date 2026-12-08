@@ -1,15 +1,29 @@
 //! Strategy files and past runs, under the app's data dir:
 //! - `strategies/<name>.py`
-//! - `backtests/<run id>/` with `summary.json`, `result.json`, `spec.json`, `strategy.py`.
-//!   Market data (`data/`) is deleted when the run ends; only the newest runs are kept.
+//! - `backtests/<run id>/` with `summary.json`, `result.json`, `spec.json`, `strategy.py`, and
+//!   the CSV tables: `output/` (every trade, per-bar equity), `tables/` (the strategy's own) and
+//!   `data/` (the market data it read; kept for the newest runs only). Only the newest runs are kept.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::run::read_json;
-use crate::{BacktestResult, BtError, Exit, RunSpec, RunStatus, RunSummary, data::DATA_DIR};
+use crate::{
+    BacktestResult, BtError, BtTable, BtTableGroup, BtTableText, Exit, RunSpec, RunStatus,
+    RunSummary, data::DATA_DIR,
+};
 
 pub const KEEP_RUNS: usize = 50;
+/// Runs whose market data stays for the Data tab (it can be tens of MB per run).
+pub const KEEP_DATA_RUNS: usize = 5;
+/// Most CSV text sent to the Data tab per table; the whole file opens in a spreadsheet.
+pub const TABLE_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const TABLE_DIRS: [(&str, BtTableGroup); 3] = [
+    ("output", BtTableGroup::Run),
+    ("tables", BtTableGroup::Strategy),
+    (DATA_DIR, BtTableGroup::Input),
+];
 const MAX_NAME_LEN: usize = 64;
 const MAX_STRATEGY_BYTES: usize = 1024 * 1024;
 const SUMMARY: &str = "summary.json";
@@ -69,11 +83,10 @@ impl Store {
         self.runs.join(id)
     }
 
-    /// Records the outcome, drops the market data and old runs.
+    /// Records the outcome, drops old runs (and the market data of all but the newest few).
     pub fn finish(&self, id: &str, spec: &RunSpec, exit: Exit) -> RunSummary {
         let summary = summarize(id, spec, exit);
         let dir = self.run_dir(id);
-        let _ = std::fs::remove_dir_all(dir.join(DATA_DIR));
         let saved = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(dir.join(SUMMARY), serde_json::to_vec(&summary)?));
         if let Err(e) = saved {
@@ -106,6 +119,99 @@ impl Store {
         for dir in &ids[..extra] {
             let _ = std::fs::remove_dir_all(dir);
         }
+        let no_data = ids.len().saturating_sub(KEEP_DATA_RUNS).max(extra);
+        for dir in &ids[extra..no_data] {
+            let _ = std::fs::remove_dir_all(dir.join(DATA_DIR));
+        }
+    }
+
+    /// The run's CSV tables: engine output, then the strategy's, then the market data.
+    pub fn tables(&self, id: &str) -> Result<Vec<BtTable>, String> {
+        let dir = self.checked_run_dir(id)?;
+        let mut out = Vec::new();
+        for (sub, group) in TABLE_DIRS {
+            let mut files: Vec<PathBuf> = list_dir(&dir.join(sub))
+                .filter(|p| p.extension().is_some_and(|e| e == "csv"))
+                .collect();
+            files.sort();
+            for path in files {
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let rows = bytes
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    .saturating_sub(1);
+                out.push(BtTable {
+                    file: format!("{sub}/{file_name}"),
+                    name: table_name(group, file_name),
+                    group,
+                    rows: rows as u64,
+                    bytes: bytes.len() as u64,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// A table's CSV, up to [`TABLE_PREVIEW_BYTES`] (cut after the last whole line).
+    pub fn table_text(&self, id: &str, file: &str) -> Result<BtTableText, String> {
+        let path = self.table_path(id, file)?;
+        let mut buf = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|f| f.take(TABLE_PREVIEW_BYTES as u64 + 1).read_to_end(&mut buf))
+            .map_err(|e| format!("{file}: {e}"))?;
+        let truncated = buf.len() > TABLE_PREVIEW_BYTES;
+        if truncated {
+            let end = buf[..TABLE_PREVIEW_BYTES]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            buf.truncate(end);
+        }
+        Ok(BtTableText {
+            csv: String::from_utf8_lossy(&buf).into_owned(),
+            truncated,
+        })
+    }
+
+    /// A table file of the run; `file` must be one [`Store::tables`] lists (no other paths).
+    pub fn table_path(&self, id: &str, file: &str) -> Result<PathBuf, String> {
+        let dir = self.checked_run_dir(id)?;
+        let ok = file.split_once('/').is_some_and(|(sub, name)| {
+            TABLE_DIRS.iter().any(|(d, _)| *d == sub)
+                && name.ends_with(".csv")
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !name.starts_with('.')
+        });
+        if !ok {
+            return Err(format!("not a table of this run: {file}"));
+        }
+        let path = dir.join(file);
+        if !path.is_file() {
+            return Err(format!(
+                "{file} is gone (older runs keep only their results)"
+            ));
+        }
+        Ok(path)
+    }
+
+    /// The run's folder (for "Show in Finder").
+    pub fn checked_run_dir(&self, id: &str) -> Result<PathBuf, String> {
+        if !is_run_id(id) {
+            return Err("bad run id".into());
+        }
+        let dir = self.run_dir(id);
+        if !dir.is_dir() {
+            return Err("this run is gone".into());
+        }
+        Ok(dir)
     }
 
     /// The strategy's file (it may not exist yet). Rejects names that would escape the folder.
@@ -152,6 +258,23 @@ fn summarize(id: &str, spec: &RunSpec, exit: Exit) -> RunSummary {
         status,
         stats,
         error,
+    }
+}
+
+/// "Trades", "Equity", the strategy's own name, or "pacifica:BTC candles" / "… funding".
+fn table_name(group: BtTableGroup, file_name: &str) -> String {
+    let stem = file_name.trim_end_matches(".csv");
+    match group {
+        BtTableGroup::Run => {
+            let mut c = stem.chars();
+            c.next()
+                .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        }
+        BtTableGroup::Strategy => stem.to_owned(),
+        BtTableGroup::Input => match stem.strip_suffix(".funding") {
+            Some(m) => format!("{} funding", m.replacen('-', ":", 1)),
+            None => format!("{} candles", stem.replacen('-', ":", 1)),
+        },
     }
 }
 

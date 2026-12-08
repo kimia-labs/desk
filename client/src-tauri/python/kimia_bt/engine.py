@@ -1,8 +1,11 @@
 """The bar loop: runs the strategy through PyneCore, charges funding each bar, and collects trades,
 the equity curve and stats into `result.json`'s shape (`BacktestResult` in crates/backtest)."""
 
+import csv
 import json
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
 from . import kimia, pyne, stats
 from .funding import FundingClock, payment
@@ -38,6 +41,7 @@ def run(r: Run, out=sys.stdout) -> dict:
 
     pos = pyne.position()
     trades += [_trade(t, market.id, ledger.take(t, []), closed=False) for t in pos.open_trades]
+    _write_outputs(r.dir, trades, equity)
     return {
         "stats": stats.compute(r.spec.capital, equity, trades, step, in_market),
         "trades": [t.to_json() for t in trades],
@@ -70,6 +74,31 @@ def _trade(t, market_id: str, funding: float, closed: bool) -> stats.Trade:
         funding=funding,
         liquidated=t.exit_comment == pyne.LIQUIDATION,
     )
+
+
+OUTPUT_DIR = "output"
+TRADE_COLUMNS = ["market", "side", "size", "entry_time", "entry_price", "exit_time", "exit_price",
+                 "pnl", "fees", "funding", "liquidated"]
+
+
+def _write_outputs(run_dir: Path, trades: list[stats.Trade], equity: list[tuple[int, float]]) -> None:
+    """Every trade and the per-bar equity (result.json's curve is thinned) as CSV, times in UTC."""
+    out = run_dir / OUTPUT_DIR
+    out.mkdir(exist_ok=True)
+    with open(out / "trades.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(TRADE_COLUMNS)
+        for t in trades:
+            w.writerow([t.market, t.side, t.size, _utc(t.entry_time), t.entry_price,
+                        _utc(t.exit_time), t.exit_price, t.pnl, t.fees, t.funding, t.liquidated])
+    with open(out / "equity.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["time", "equity"])
+        w.writerows((_utc(t), e) for t, e in equity)
+
+
+def _utc(unix_s: int | None) -> str:
+    return "" if unix_s is None else datetime.fromtimestamp(unix_s, UTC).strftime("%Y-%m-%d %H:%M")
 
 
 def _thin(points: list, limit: int = MAX_EQUITY_POINTS) -> list:

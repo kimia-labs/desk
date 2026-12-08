@@ -6,8 +6,8 @@
 use std::path::PathBuf;
 
 use desk_backtest::{
-    BacktestEvent, BacktestResult, BtError, BtPoint, BtStats, BtTrade, RunSpec, RunStatus,
-    RunSummary,
+    BacktestEvent, BacktestResult, BtError, BtPoint, BtStats, BtTable, BtTableGroup, BtTableText,
+    BtTrade, RunSpec, RunStatus, RunSummary,
 };
 use desk_engine::algo::{
     AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
@@ -87,6 +87,9 @@ fn generate() -> String {
         BtPoint,
         BacktestResult,
         BtError,
+        BtTableGroup,
+        BtTable,
+        BtTableText,
         // app
         OrderOutcome,
         ErrorKind,

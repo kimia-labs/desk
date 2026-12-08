@@ -117,7 +117,7 @@ function Pill({ x, y, w, tone = "plain", children }: { x: number; y: number; w: 
   const top = Math.min(Math.max(y, 12), H - 12);
   return (
     <span
-      className={cn("absolute -translate-x-1/2 -translate-y-1/2 rounded-full bg-background px-2 py-0.5 font-mono text-[12px] whitespace-nowrap ring-1", TONE[tone])}
+      className={cn("absolute -translate-x-1/2 -translate-y-1/2 rounded-full bg-panel-2 px-2 py-0.5 font-mono text-[12px] whitespace-nowrap ring-1", TONE[tone])}
       style={{ left, top }}
     >
       {children}

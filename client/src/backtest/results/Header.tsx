@@ -11,6 +11,7 @@ import { compareWith, setTab, showRun, useBacktest, type Tab } from "../useBackt
 const TABS = [
   { value: "overview", label: "Overview" },
   { value: "trades", label: "Trades" },
+  { value: "data", label: "Data" },
 ] as const;
 
 /** History button · strategy + subtitle · Overview / Trades. */

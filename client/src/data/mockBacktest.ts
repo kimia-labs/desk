@@ -11,6 +11,10 @@ type BacktestApi = Pick<
   | "backtestCancel"
   | "backtestRuns"
   | "backtestResult"
+  | "backtestTables"
+  | "backtestTable"
+  | "backtestTableOpen"
+  | "backtestReveal"
   | "strategies"
   | "strategyRead"
   | "strategyWrite"
@@ -121,6 +125,27 @@ function finish(summary: RunSummary, onEvent: (e: BacktestEvent) => void) {
   onEvent({ type: "done", summary });
 }
 
+const TABLE_NAMES: Record<string, string> = {
+  "output/trades.csv": "Trades",
+  "output/equity.csv": "Equity",
+  "tables/signals.csv": "signals",
+  "data/pacifica-BTC.csv": "pacifica:BTC candles",
+};
+
+/** The CSVs a real run folder would hold, built from the mock result. */
+function mockTables(id: string): Map<string, string> {
+  const r = results.get(id) ?? reject("no result for this run");
+  const utc = (s?: number) => (s === undefined ? "" : new Date(s * 1000).toISOString().slice(0, 16).replace("T", " "));
+  const csv = (rows: (string | number | boolean)[][]) => rows.map((row) => row.join(",")).join("\n") + "\n";
+  const trades = r.trades.map((t) => [t.market, t.side, t.size, utc(t.entryTime), t.entryPrice, utc(t.exitTime), t.exitPrice ?? "", t.pnl, t.fees, t.funding, t.liquidated]);
+  return new Map([
+    ["output/trades.csv", csv([["market", "side", "size", "entry_time", "entry_price", "exit_time", "exit_price", "pnl", "fees", "funding", "liquidated"], ...trades])],
+    ["output/equity.csv", csv([["time", "equity"], ...r.equity.map((p) => [utc(p.time), p.equity])])],
+    ["tables/signals.csv", csv([["time", "fast", "slow", "note"], ...r.equity.slice(0, 50).map((p, i) => [utc(p.time), 100 + i, 99 + i, i % 7 ? "" : '"cross, up"'])])],
+    ["data/pacifica-BTC.csv", csv([["time", "open", "high", "low", "close", "volume"], ...r.equity.map((p) => [p.time, 100, 101, 99, 100.5, 12])])],
+  ]);
+}
+
 export const mockBacktests: BacktestApi = {
   async backtestRun(spec, onEvent) {
     const code = strategies.get(spec.strategy) ?? reject(`strategy ${spec.strategy}: not found`);
@@ -162,6 +187,24 @@ export const mockBacktests: BacktestApi = {
   },
   async backtestResult(id) {
     return results.get(id) ?? reject("no result for this run");
+  },
+  async backtestTables(id) {
+    return [...mockTables(id)].map(([file, csv]) => ({
+      file,
+      name: TABLE_NAMES[file] ?? file,
+      group: file.startsWith("output/") ? "run" : file.startsWith("tables/") ? "strategy" : "input",
+      rows: csv.split("\n").length - 2,
+      bytes: csv.length,
+    }));
+  },
+  async backtestTable(id, file) {
+    return { csv: mockTables(id).get(file) ?? reject(`not a table of this run: ${file}`), truncated: false };
+  },
+  async backtestTableOpen() {
+    reject("Opening a spreadsheet needs the desktop app");
+  },
+  async backtestReveal() {
+    reject("Showing the run folder needs the desktop app");
   },
   async strategies() {
     return [...strategies.keys()].sort();

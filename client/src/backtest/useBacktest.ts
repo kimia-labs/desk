@@ -22,7 +22,7 @@ export type LiveRun = {
 /** A run on screen: its summary, then its result once loaded. */
 export type Shown = { summary: RunSummary; result?: BacktestResult; error?: string };
 
-export type Tab = "overview" | "trades";
+export type Tab = "overview" | "trades" | "data";
 
 type State = {
   strategies: string[] | null;
@@ -42,8 +42,6 @@ type State = {
   tab: Tab;
   /** editor jump request (n bumps so the same line can be asked twice) */
   jump: { line: number; n: number } | null;
-  /** composer text */
-  draft: string;
 };
 
 const MAX_LOGS = 1_000;
@@ -79,7 +77,6 @@ export const useBacktest = create<State>()(
       compare: null,
       tab: "overview",
       jump: null,
-      draft: "",
     }),
     {
       name: "backtest",
@@ -276,4 +273,3 @@ export async function compareWith(id: string | null) {
 
 export const jumpTo = (line: number) => set((s) => ({ jump: { line, n: (s.jump?.n ?? 0) + 1 } }));
 export const setTab = (tab: Tab) => set({ tab });
-export const setDraft = (draft: string) => set({ draft });

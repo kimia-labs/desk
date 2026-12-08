@@ -167,6 +167,39 @@ pub struct BacktestResult {
     pub equity: Vec<BtPoint>,
 }
 
+/// Where a run's table comes from: the engine's own output, the strategy (`kimia.table`), or
+/// the market data the run read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum BtTableGroup {
+    Run,
+    Strategy,
+    Input,
+}
+
+/// One CSV of a run. `file` (e.g. `output/trades.csv`) is what the table commands take.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BtTable {
+    pub file: String,
+    pub name: String,
+    pub group: BtTableGroup,
+    /// Data rows (lines after the header).
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// A table's CSV text, cut at a line end when the file is bigger than the preview cap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct BtTableText {
+    pub csv: String,
+    pub truncated: bool,
+}
+
 /// Why a run produced no result. `line` points into the strategy file when known.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

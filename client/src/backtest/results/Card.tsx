@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-/** Reference card: dark inset, title left, faint caption right ("Width = people"). */
+/** Reference card on the desk's widget surface: title left, faint caption right ("Width = people"). */
 export function Card({ title, caption, children }: { title: ReactNode; caption?: ReactNode; children: ReactNode }) {
   return (
-    <section className="flex flex-col gap-3 rounded-panel bg-background/80 p-4 ring-1 ring-line">
+    <section className="flex flex-col gap-3 rounded-panel bg-panel p-4 ring-1 ring-line">
       <header className="flex items-baseline gap-3">
         <h3 className="min-w-0 flex-1 truncate text-[14px] font-medium">{title}</h3>
         {caption && <span className="shrink-0 text-[12px] text-faint">{caption}</span>}

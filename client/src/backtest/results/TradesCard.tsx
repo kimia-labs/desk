@@ -3,9 +3,8 @@ import type { BacktestResult } from "@/gen";
 import { formatNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { OUTCOMES, dotGrid, insight, outcomeCounts, type Outcome } from "../math";
-import { setDraft, setTab } from "../useBacktest";
+import { setTab } from "../useBacktest";
 import { Card } from "./Card";
-import { COMPOSER_ID } from "./Composer";
 
 const LABEL: Record<Outcome, string> = { win: "Wins", loss: "Losses", liquidated: "Liquidated", open: "Open" };
 const DOT: Record<Outcome, string> = { win: "bg-pos", loss: "bg-neg", liquidated: "bg-warn", open: "bg-neutral-500" };
@@ -58,19 +57,9 @@ export function TradesCard({ result }: { result: BacktestResult }) {
         <button
           type="button"
           onClick={() => setTab("trades")}
-          className="h-9 rounded-full bg-panel px-4 text-[13px] font-medium ring-1 ring-line outline-none hover:bg-panel-2 focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          Show trades
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setDraft(fact ? `${fact}. Why?` : "Why did this strategy trade the way it did?");
-            document.getElementById(COMPOSER_ID)?.focus();
-          }}
           className="h-9 rounded-full bg-neutral-200 px-4 text-[13px] font-medium text-neutral-900 outline-none hover:bg-white focus-visible:ring-2 focus-visible:ring-ring"
         >
-          Ask why
+          Show trades
         </button>
       </div>
     </Card>

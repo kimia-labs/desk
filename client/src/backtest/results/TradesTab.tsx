@@ -32,7 +32,7 @@ export function TradesTab({ spec, result }: { spec: RunSpec; result: BacktestRes
 
 const LINE = "#404040";
 const FONT = '"Manrope Variable", system-ui, sans-serif';
-const THEME = { background: "#0a0a0a", textColor: NEUTRAL_400, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
+const THEME = { background: "#262626" /* panel, as the desk chart */, textColor: NEUTRAL_400, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
 const GROUP = "trades";
 const timeframeOf = (interval: string) => TIMEFRAMES.find((t) => t.label.toLowerCase() === interval.toLowerCase())?.value ?? "60";
 
@@ -163,7 +163,7 @@ function TradesTable({ trades }: { trades: BtTrade[] }) {
   return (
     <div className="-mx-1 max-h-96 overflow-auto">
       <table className="w-full text-[12px]">
-        <thead className="sticky top-0 bg-background text-left text-[11px] text-faint">
+        <thead className="sticky top-0 bg-panel text-left text-[11px] text-faint">
           <tr>
             <th className="px-1 py-1 font-normal">Side</th>
             <th className="px-1 py-1 font-normal">Entry</th>
@@ -210,7 +210,7 @@ function TradesTable({ trades }: { trades: BtTrade[] }) {
 function Log() {
   const logs = useBacktest((s) => s.logs);
   return (
-    <details className="rounded-panel bg-background/80 ring-1 ring-line">
+    <details className="rounded-panel bg-panel ring-1 ring-line">
       <summary className="cursor-pointer px-4 py-3 text-[14px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring">
         Strategy log <span className="text-faint">{logs.length}</span>
       </summary>

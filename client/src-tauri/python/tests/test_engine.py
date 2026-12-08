@@ -37,8 +37,9 @@ def flat_bars(n: int, price: float = 100.0) -> list[tuple]:
 
 
 def run(code: str, bars: list[tuple], *, funding=(), capital=1000.0, slippage_bps=0.0,
-        tick=0.01, extra: dict | None = None) -> tuple[int, dict]:
-    """Writes a run folder like the desk does and runs kimia_bt on it."""
+        tick=0.01, extra: dict | None = None, files: tuple[str, ...] = ()) -> tuple[int, dict]:
+    """Writes a run folder like the desk does and runs kimia_bt on it. `files`: run-folder paths
+    whose text comes back under the output's "_files" key (None = not written)."""
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         (d / "data").mkdir()
@@ -62,7 +63,9 @@ def run(code: str, bars: list[tuple], *, funding=(), capital=1000.0, slippage_bp
         out = d / ("result.json" if p.returncode == 0 else "error.json")
         if not out.exists():
             raise AssertionError(f"no output; stderr:\n{p.stderr}")
-        return p.returncode, json.loads(out.read_text())
+        result = json.loads(out.read_text())
+        result["_files"] = {f: (d / f).read_text() if (d / f).exists() else None for f in files}
+        return p.returncode, result
 
 
 class EngineTest(unittest.TestCase):
@@ -174,6 +177,43 @@ class EngineTest(unittest.TestCase):
         _, carry = run((TEMPLATES / "funding_carry.py").read_text(), bars, funding=rates)
         self.assertEqual(carry["trades"][0]["side"], "short")
         self.assertGreater(carry["stats"]["funding"], 0, "shorts earn when longs pay")
+
+    def test_strategy_tables_and_full_outputs_are_saved_as_csv(self):
+        """A DataFrame table, a per-bar row table, and every trade + per-bar equity, times UTC."""
+        code = strategy("""
+            from kimia_bt import kimia
+            import pandas as pd
+            kimia.row("bars", i=bar_index, close=close)  # PyneCore: bar_index (and int()) are floats
+            if bar_index == 0:
+                kimia.table("levels", pd.DataFrame({"name": ["a, b"], "price": [1.5]}))
+            if bar_index == 1:
+                strategy.entry("L", strategy.long)
+        """)
+        rc, r = run(code, flat_bars(4), files=("tables/bars.csv", "tables/levels.csv",
+                                                "output/trades.csv", "output/equity.csv"))
+        self.assertEqual(rc, 0, r)
+        f = r["_files"]
+        self.assertEqual(f["tables/bars.csv"].splitlines(), ["i,close", "0.0,100.0", "1.0,100.0", "2.0,100.0", "3.0,100.0"])
+        self.assertEqual(f["tables/levels.csv"].splitlines(), ["name,price", '"a, b",1.5'])
+        trades = f["output/trades.csv"].splitlines()
+        self.assertEqual(trades[0].split(",")[:4], ["market", "side", "size", "entry_time"])
+        self.assertIn("pacifica:BTC,long,1", trades[1])
+        self.assertIn("2023-11-15 02:00", trades[1], "entry at T0 + 2h, UTC")
+        self.assertEqual(len(f["output/equity.csv"].splitlines()), 1 + 4, "header + every bar")
+
+    def test_tables_survive_a_failed_run_and_bad_names_fail_it(self):
+        code = strategy("""
+            from kimia_bt import kimia
+            kimia.row("dbg", i=bar_index)
+            if bar_index == 2:
+                raise ValueError("boom")
+        """)
+        rc, r = run(code, flat_bars(4), files=("tables/dbg.csv",))
+        self.assertEqual(rc, 1)
+        self.assertEqual(r["_files"]["tables/dbg.csv"].splitlines(), ["i", "0.0", "1.0", "2.0"])
+        rc, e = run(strategy('from kimia_bt import kimia\nkimia.row("../x", a=1)\n'), flat_bars(2))
+        self.assertEqual(rc, 1)
+        self.assertIn("table name", e["message"])
 
     def test_errors_point_at_the_strategy_line(self):
         rc, e = run(strategy("x = undefined_name + 1\n"), flat_bars(3))
