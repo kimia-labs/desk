@@ -56,9 +56,55 @@ pub fn fill_gaps(candles: Vec<Candle>, step: i64, until: i64) -> Vec<Candle> {
     out
 }
 
+/// Splits `[from, to]` (unix s) into consecutive windows of at most `max_bars` bars, for venues
+/// that cap bars per request. Windows touch (`b == next a`); duplicates are the caller's to drop.
+pub fn windows(from: i64, to: i64, step: i64, max_bars: i64) -> Vec<(i64, i64)> {
+    let span = step * max_bars.max(1);
+    let mut out = vec![];
+    let mut a = from;
+    while a <= to {
+        let b = (a + span - step).min(to);
+        out.push((a, b));
+        a = b + step;
+    }
+    out
+}
+
+/// Sorts by time and keeps the last bar per timestamp.
+pub fn dedup(mut bars: Vec<Candle>) -> Vec<Candle> {
+    bars.sort_by_key(|c| c.time);
+    let mut out: Vec<Candle> = Vec::with_capacity(bars.len());
+    for c in bars {
+        match out.last_mut() {
+            Some(l) if l.time == c.time => *l = c,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_cover_range_within_cap() {
+        assert_eq!(
+            windows(0, 600, 60, 4),
+            vec![(0, 180), (240, 420), (480, 600)]
+        );
+        assert_eq!(windows(0, 0, 60, 4), vec![(0, 0)]);
+        assert!(windows(10, 0, 60, 4).is_empty());
+        for (a, b) in windows(7, 1_000_000, 60, 2500) {
+            assert!((b - a) / 60 < 2500);
+        }
+    }
+
+    #[test]
+    fn dedup_keeps_last_per_time() {
+        let got = dedup(vec![bar(60, 2.0), bar(0, 1.0), bar(60, 3.0)]);
+        assert_eq!(got.iter().map(|c| c.close).collect::<Vec<_>>(), [1.0, 3.0]);
+    }
 
     fn bar(time: i64, close: f64) -> Candle {
         Candle {

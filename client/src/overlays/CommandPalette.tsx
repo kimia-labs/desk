@@ -18,6 +18,7 @@ import { openSettings, useUi } from "@/store/ui";
 import { CATALOG, REGISTRY } from "@/widgets/registry";
 import { addWidgetToBoard } from "@/overlays/WidgetPalette";
 import { runTradingHotkey } from "@/shell/tradingHotkeys";
+import { openBacktestWindow } from "@/backtest/openWindow";
 
 /** ⌘K: jump to market (focused widget's link group, else red), add widget, switch board, trading hotkeys, settings. */
 export function CommandPalette() {
@@ -86,6 +87,9 @@ export function CommandPalette() {
           </CommandItem>
           <CommandItem value="open portfolio" onSelect={run(() => useUi.getState().set({ view: "portfolio" }))}>
             Open portfolio
+          </CommandItem>
+          <CommandItem value="open backtest strategy" onSelect={run(openBacktestWindow)}>
+            Open backtest
           </CommandItem>
         </CommandGroup>
       </CommandList>

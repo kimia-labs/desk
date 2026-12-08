@@ -1,0 +1,194 @@
+import type { BacktestEvent, BacktestResult, BtPoint, BtTrade, RunSpec, RunSummary } from "@/gen";
+import type { DataSource } from "./source";
+
+// Mock backtests: in-memory strategies and runs, a fake run that streams the same events as Rust
+// (fetching → running → done). A strategy containing `raise` fails at that line, so the UI's
+// error state can be exercised.
+
+type BacktestApi = Pick<
+  DataSource,
+  | "backtestRun"
+  | "backtestCancel"
+  | "backtestRuns"
+  | "backtestResult"
+  | "strategies"
+  | "strategyRead"
+  | "strategyWrite"
+  | "strategyDelete"
+  | "strategyOpenExternal"
+  | "strategyWatch"
+  | "backtestWindowOpen"
+  | "lspStart"
+  | "lspSend"
+>;
+
+const STEP_MS = 150;
+const RUN_STEPS = 5;
+const MAX_POINTS = 500;
+const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+const SMA_TEMPLATE = `"""@pyne"""
+from pynecore.lib import close, script, strategy, ta
+
+@script.strategy("SMA cross")
+def main():
+    fast, slow = ta.sma(close, 10), ta.sma(close, 30)
+    if ta.crossover(fast, slow):
+        strategy.entry("long", strategy.long)
+    if ta.crossunder(fast, slow):
+        strategy.close("long")
+`;
+
+const strategies = new Map<string, string>([["sma_cross", SMA_TEMPLATE]]);
+const summaries: RunSummary[] = [];
+const results = new Map<string, BacktestResult>();
+const cancels = new Map<string, () => void>();
+let nextId = 0;
+
+const reject = (message: string): never => {
+  throw { kind: "rejected", message };
+};
+
+function checkName(name: string) {
+  if (!NAME_RE.test(name)) reject("strategy names use letters, digits, - and _ (max 64)");
+}
+
+const MOCK_TRADES = 53;
+
+/** Deterministic: a drawdown around 40–55% of the range, 53 trades (one liquidated, the last still open). */
+function fakeResult(spec: RunSpec): BacktestResult {
+  const n = Math.min(MAX_POINTS, Math.max(2, Math.floor((spec.to - spec.from) / 3600)));
+  const step = (spec.to - spec.from) / (n - 1);
+  let equity = spec.capital;
+  const curve: BtPoint[] = Array.from({ length: n }, (_, i) => {
+    const dip = i > n * 0.4 && i < n * 0.55 ? -0.004 : 0;
+    equity *= 1 + Math.sin(i / 7) * 0.004 + 0.0012 + dip;
+    return { time: Math.round(spec.from + i * step), equity };
+  });
+  const span = spec.to - spec.from;
+  const trades: BtTrade[] = Array.from({ length: MOCK_TRADES }, (_, i) => {
+    const entryTime = Math.round(spec.from + ((i + 0.5) / MOCK_TRADES) * span);
+    const liquidated = i === 21;
+    const pnl = liquidated ? -spec.capital * 0.04 : spec.capital * 0.006 * (Math.sin(i * 1.7) + 0.25);
+    const entryPrice = 100 + Math.sin(i / 5) * 8;
+    return {
+      market: spec.markets[0],
+      side: i % 3 === 0 ? "short" : "long",
+      size: 0.1,
+      entryTime,
+      entryPrice,
+      ...(i === MOCK_TRADES - 1 ? {} : { exitTime: entryTime + Math.round(span / MOCK_TRADES / 2), exitPrice: entryPrice + pnl / 0.1 }),
+      pnl,
+      fees: 0.08,
+      funding: -0.02,
+      liquidated,
+    };
+  });
+  const netPnl = equity - spec.capital;
+  const closed = trades.filter((t) => t.exitTime !== undefined);
+  return {
+    stats: {
+      netPnl,
+      returnPct: netPnl / spec.capital,
+      maxDrawdown: 0.031,
+      sharpe: 1.4,
+      winRate: closed.filter((t) => t.pnl > 0).length / closed.length,
+      profitFactor: 2,
+      trades: trades.length,
+      fees: 0.08 * trades.length,
+      funding: -0.02 * trades.length,
+      exposure: 0.4,
+    },
+    trades,
+    equity: curve,
+  };
+}
+
+/** `raise` in the strategy → a failed run pointing at that line. */
+function failure(code: string) {
+  const line = code.split("\n").findIndex((l) => l.includes("raise"));
+  if (line < 0) return undefined;
+  return { message: "ValueError: raised by the strategy", line: line + 1, trace: "Traceback (most recent call last): …" };
+}
+
+function finish(summary: RunSummary, onEvent: (e: BacktestEvent) => void) {
+  cancels.delete(summary.id);
+  summaries.unshift(summary);
+  onEvent({ type: "done", summary });
+}
+
+export const mockBacktests: BacktestApi = {
+  async backtestRun(spec, onEvent) {
+    const code = strategies.get(spec.strategy) ?? reject(`strategy ${spec.strategy}: not found`);
+    if (!spec.markets.length) reject("pick 1 to 8 markets");
+    const id = `${String(Date.now()).padStart(13, "0")}-${String(nextId++).padStart(4, "0")}`;
+    const base = { id, spec, createdAt: Date.now() };
+    let step = 0;
+    const timer = setInterval(() => {
+      step += 1;
+      if (step <= spec.markets.length) {
+        onEvent({ type: "fetching", market: spec.markets[step - 1], done: step, total: spec.markets.length });
+        // a venue rate limit between markets, so the UI's wait state shows
+        if (step === 1 && spec.markets.length > 1) onEvent({ type: "waiting", retryMs: STEP_MS });
+        return;
+      }
+      const progress = (step - spec.markets.length) / RUN_STEPS;
+      if (progress < 1) {
+        onEvent({ type: "log", line: `bar ${Math.round(progress * 100)}%: close ${(100 + progress * 3).toFixed(2)}` });
+        return onEvent({ type: "running", progress });
+      }
+      clearInterval(timer);
+      const error = failure(code);
+      if (error) return finish({ ...base, status: "failed", error }, onEvent);
+      const result = fakeResult(spec);
+      results.set(id, result);
+      finish({ ...base, status: "done", stats: result.stats }, onEvent);
+    }, STEP_MS);
+    cancels.set(id, () => {
+      clearInterval(timer);
+      finish({ ...base, status: "cancelled" }, onEvent);
+    });
+    return id;
+  },
+  async backtestCancel(id) {
+    (cancels.get(id) ?? reject("run is not running"))();
+  },
+  async backtestRuns() {
+    return [...summaries];
+  },
+  async backtestResult(id) {
+    return results.get(id) ?? reject("no result for this run");
+  },
+  async strategies() {
+    return [...strategies.keys()].sort();
+  },
+  async strategyRead(name) {
+    checkName(name);
+    return strategies.get(name) ?? reject(`strategy ${name}: not found`);
+  },
+  async strategyWrite(name, code) {
+    checkName(name);
+    strategies.set(name, code);
+  },
+  async strategyDelete(name) {
+    checkName(name);
+    if (!strategies.delete(name)) reject(`strategy ${name}: not found`);
+  },
+  async strategyOpenExternal() {
+    reject("External editors need the desktop app");
+  },
+  // the browser mock has no files to watch
+  async strategyWatch(name) {
+    checkName(name);
+    return () => {};
+  },
+  async backtestWindowOpen() {
+    window.open(`${location.pathname}?window=backtest`, "backtest");
+  },
+  async lspStart() {
+    return reject("The language server needs the desktop app");
+  },
+  async lspSend() {
+    reject("The language server needs the desktop app");
+  },
+};

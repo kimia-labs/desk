@@ -40,6 +40,37 @@ async fn live_markets_book_candles() {
     assert!(c.windows(2).all(|w| w[1].time - w[0].time == 3600));
 }
 
+/// Over the 2500-bar cap: chunked, contiguous, no duplicates. Funding back to listing.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_long_history() {
+    let p = px();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let to = now / 3600 * 3600 - 3600;
+    let from = to - 6000 * 3600;
+    let c = p.candles("BTC", "1h", from, to).await.unwrap();
+    println!("BTC 1h {} bars over 6000h", c.len());
+    assert!(c.len() > 5_500, "{}", c.len());
+    assert!(
+        c.windows(2).all(|w| w[1].time > w[0].time),
+        "sorted, unique"
+    );
+
+    let f = p.funding_history("BTC", 0, now * 1000).await.unwrap();
+    let first = f.first().unwrap().time;
+    println!("BTC funding {} rows from {first}", f.len());
+    assert!(f.len() > 8_760, "more than a year: {}", f.len());
+    assert!(first < 1_764_000_000_000, "reaches 2025-11 launch: {first}");
+    assert!(
+        f.iter()
+            .all(|r| r.time % 3_600_000 == 0 && r.rate.abs() < 0.01)
+    );
+    assert!(f.windows(2).all(|w| w[1].time > w[0].time));
+}
+
 #[tokio::test]
 #[ignore = "live mainnet"]
 async fn live_tickers_and_funding_units() {

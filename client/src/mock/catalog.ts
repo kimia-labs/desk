@@ -86,6 +86,7 @@ export const MARKETS: Market[] = [
         tick: p.tick,
         maxLeverage: p.maxLeverage,
         isolatedOnly: false,
+        costs: { takerFee: venue === "pacifica" ? 0.0004 : 0.0005, makerFee: 0.00015, maintMargin: 0.5 / p.maxLeverage },
       }),
     ),
   ),

@@ -1,4 +1,5 @@
 mod app;
+mod backtests;
 mod commands;
 mod dto;
 mod equity;
@@ -150,6 +151,8 @@ pub fn run() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            let python = backtests::python_path(&app.path().resource_dir()?);
+            app.manage(backtests::Backtests::new(&dir, python));
             let core = build_app(dir);
             let c = core.clone();
             tauri::async_runtime::spawn(async move { c.start() });
@@ -233,7 +236,31 @@ pub fn run() {
             commands::pacifica_withdraw,
             commands::jupiter_claim,
             commands::prediction_quote,
+            commands::backtest_run,
+            commands::backtest_cancel,
+            commands::backtest_runs,
+            commands::backtest_result,
+            commands::strategies,
+            commands::strategy_read,
+            commands::strategy_write,
+            commands::strategy_delete,
+            commands::strategy_open_external,
+            commands::strategy_watch,
+            commands::strategy_unwatch,
+            commands::backtest_window_open,
+            commands::lsp_start,
+            commands::lsp_send,
         ])
+        // the editor's language server lives as long as the Backtest window
+        .on_window_event(|window, event| {
+            if window.label() == "backtest"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(bts) = window.try_state::<Arc<backtests::Backtests>>()
+            {
+                let bts = bts.inner().clone();
+                tauri::async_runtime::spawn(async move { bts.lsp().stop().await });
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|handle, ev| {

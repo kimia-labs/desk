@@ -25,6 +25,7 @@ import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SE
 import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
 import type { OrderKind, TpSl } from "@/model";
 import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome } from "@/gen";
+import { mockBacktests } from "./mockBacktest";
 import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
@@ -639,6 +640,7 @@ const live = async (venue: Venue) => {
 
 export const mockSource: DataSource = {
   kind: "mock",
+  ...mockBacktests,
 
   async markets(venue) {
     await live(venue);

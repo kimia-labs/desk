@@ -155,6 +155,7 @@ fn rules_from_market_are_exact() {
         max_leverage: None,
         event_id: None,
         isolated_only: false,
+        costs: None,
     };
     let r = MarketRules::from_market(&m).unwrap();
     assert_eq!(

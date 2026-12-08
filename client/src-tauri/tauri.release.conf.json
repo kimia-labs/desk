@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/python/": "python/",
+      "../../NOTICE": "NOTICE"
+    }
+  }
+}

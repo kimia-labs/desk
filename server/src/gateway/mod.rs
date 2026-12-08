@@ -1,5 +1,6 @@
 //! Client-facing HTTP: REST reads under `/v1`, the stream at `/v1/stream`, `/health`.
 
+mod blocks;
 mod error;
 mod ip;
 mod protocol;
@@ -27,8 +28,9 @@ use crate::hub::Hub;
 const MARKETS_TTL: Duration = Duration::from_secs(60);
 const TICKERS_TTL: Duration = Duration::from_secs(2);
 const BOOK_TTL: Duration = Duration::from_secs(1);
-/// Rates settle hourly.
-const FUNDING_TTL: Duration = Duration::from_secs(60);
+/// Rates settle hourly. A Pacifica miss walks every page of the market's history (~9 credits
+/// each), so keep it a while.
+const FUNDING_TTL: Duration = Duration::from_secs(600);
 
 pub struct State {
     pub hub: Arc<Hub>,
@@ -46,6 +48,8 @@ pub struct State {
     books: TtlCache<(VenueId, String), Book>,
     /// Everything the venue returns; requests filter their range from it.
     funding: TtlCache<(VenueId, String), Vec<FundingRate>>,
+    /// On-demand candle history (`/v1/history/candles`), in memory with a TTL.
+    blocks: Arc<blocks::Blocks>,
 }
 
 impl State {
@@ -56,7 +60,10 @@ impl State {
         cfg: &Config,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
+        let blocks = Arc::new(blocks::Blocks::new());
+        tokio::spawn(blocks::sweep_loop(blocks.clone()));
         Self {
+            blocks,
             hub,
             venues: venues.iter().map(|v| (v.id(), v.clone())).collect(),
             history,
@@ -84,6 +91,8 @@ pub fn router(state: Arc<State>, cors_origins: &[String]) -> Router {
         .route("/v1/book", get(rest::book))
         .route("/v1/candles", get(rest::candles))
         .route("/v1/funding", get(rest::funding))
+        .route("/v1/history/candles", get(rest::history_candles))
+        .route("/v1/history/funding", get(rest::history_funding))
         .route("/v1/stream", get(ws::upgrade))
         .layer(cors)
         .layer(TraceLayer::new_for_http())

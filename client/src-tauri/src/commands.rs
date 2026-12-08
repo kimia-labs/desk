@@ -13,7 +13,10 @@ use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use zeroize::Zeroizing;
 
+use desk_backtest::{BacktestEvent, BacktestResult, RunSpec, RunSummary};
+
 use crate::app::{App, batched_sink};
+use crate::backtests::{self, Backtests};
 use crate::dto::{
     EquityPoint, ErrorDto, OrderOutcome, SecurityMode, SessionStatus, Sub, WalletBalances,
     WalletCreated, WalletStatus,
@@ -376,3 +379,123 @@ pub async fn prediction_quote(
 ) -> R<PredictionQuote> {
     Ok(app.prediction_quote(&symbol, side, outcome, &size).await?)
 }
+
+// ---------- backtests ----------
+
+type B<'a> = State<'a, Arc<Backtests>>;
+
+fn store_err(message: String) -> ErrorDto {
+    backtests::rejected(message).into()
+}
+
+/// Starts a run; returns its id. `channel` gets `BacktestEvent`s, ending with `done`.
+#[tauri::command]
+pub async fn backtest_run(
+    app: S<'_>,
+    bts: B<'_>,
+    spec: RunSpec,
+    channel: Channel<BacktestEvent>,
+) -> R<String> {
+    let on = move |ev| {
+        if let Err(err) = channel.send(ev) {
+            tracing::debug!(error = %err, "backtest event not sent");
+        }
+    };
+    Ok(bts.start(&app, spec, on).await?)
+}
+
+#[tauri::command]
+pub fn backtest_cancel(bts: B<'_>, id: String) -> R<()> {
+    Ok(bts.cancel(&id)?)
+}
+
+/// Past runs, newest first.
+#[tauri::command]
+pub fn backtest_runs(bts: B<'_>) -> Vec<RunSummary> {
+    bts.store().runs()
+}
+
+#[tauri::command]
+pub fn backtest_result(bts: B<'_>, id: String) -> R<BacktestResult> {
+    bts.store().result(&id).map_err(store_err)
+}
+
+#[tauri::command]
+pub fn strategies(bts: B<'_>) -> Vec<String> {
+    bts.store().strategies()
+}
+
+#[tauri::command]
+pub fn strategy_read(bts: B<'_>, name: String) -> R<String> {
+    bts.store().read_strategy(&name).map_err(store_err)
+}
+
+#[tauri::command]
+pub fn strategy_write(bts: B<'_>, name: String, code: String) -> R<()> {
+    bts.store().write_strategy(&name, &code).map_err(store_err)
+}
+
+#[tauri::command]
+pub fn strategy_delete(bts: B<'_>, name: String) -> R<()> {
+    bts.store().delete_strategy(&name).map_err(store_err)
+}
+
+/// Opens the strategy file in `app` (e.g. "Visual Studio Code"), or the default editor for .py.
+#[tauri::command]
+pub fn strategy_open_external(bts: B<'_>, name: String, app: Option<String>) -> R<()> {
+    let path = bts.store().strategy_path(&name).map_err(store_err)?;
+    tauri_plugin_opener::open_path(&path, app.as_deref())
+        .map_err(|e| store_err(format!("couldn't open {}: {e}", path.display())))
+}
+
+/// `channel` gets the file's modified time (unix ms; 0 = deleted) whenever it changes on disk.
+/// One watch at a time: a new watch or `strategy_unwatch` ends the previous one.
+#[tauri::command]
+pub fn strategy_watch(bts: B<'_>, name: String, channel: Channel<i64>) -> R<()> {
+    Ok(bts.watch(&name, move |modified| channel.send(modified).is_ok())?)
+}
+
+#[tauri::command]
+pub fn strategy_unwatch(bts: B<'_>) {
+    bts.unwatch();
+}
+
+/// Starts (or restarts) the editor's Python language server, sandboxed. `channel` gets each LSP
+/// JSON message it sends; resolves to the workspace root URI (the strategies folder).
+#[tauri::command]
+pub async fn lsp_start(bts: B<'_>, channel: Channel<String>) -> R<String> {
+    let lsp = bts.lsp();
+    lsp.start(move |msg| channel.send(msg).is_ok())
+        .await
+        .map_err(store_err)?;
+    Ok(lsp.root_uri())
+}
+
+/// One LSP JSON message to the language server.
+#[tauri::command]
+pub async fn lsp_send(bts: B<'_>, message: String) -> R<()> {
+    bts.lsp().send(&message).await.map_err(store_err)
+}
+
+/// Shows the Backtest window, creating it on first use.
+#[tauri::command]
+pub fn backtest_window_open(handle: tauri::AppHandle) -> R<()> {
+    use tauri::Manager;
+    if let Some(window) = handle.get_webview_window(BACKTEST_WINDOW) {
+        window.unminimize().ok();
+        return window.set_focus().map_err(|e| store_err(e.to_string()));
+    }
+    let url = tauri::WebviewUrl::App(format!("index.html?window={BACKTEST_WINDOW}").into());
+    tauri::WebviewWindowBuilder::new(&handle, BACKTEST_WINDOW, url)
+        .title("Backtest")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(900.0, 600.0)
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(tauri::window::Color(10, 10, 10, 255))
+        .build()
+        .map(drop)
+        .map_err(|e| store_err(format!("Backtest window: {e}")))
+}
+
+/// Window label; also the `?window=` value `main.tsx` branches on.
+const BACKTEST_WINDOW: &str = "backtest";

@@ -1504,6 +1504,9 @@ pub(crate) mod tests {
             leverage_tiers: vec![LeverageTier { max_leverage: 25.0 }],
             isolated_only: false,
             asset_id: Some(0),
+            taker_fee: None,
+            maker_fee: None,
+            risk_factors: None,
         }
     }
 

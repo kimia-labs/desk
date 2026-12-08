@@ -1,6 +1,7 @@
 import {
   IconEye,
   IconEyeOff,
+  IconFlask,
   IconPlus,
   IconPointer,
   IconSettings,
@@ -20,6 +21,7 @@ import { NavTip } from "@/shell/NavTip";
 import { PanicMenu } from "@/shell/PanicMenu";
 import { SessionChip } from "@/shell/SessionChip";
 import { FOCUS_RING } from "@/shell/navClasses";
+import { openBacktestWindow } from "@/backtest/openWindow";
 import kimiaMark from "@/assets/brand/kimia-mark.png";
 
 const ICON_BTN = "text-muted-foreground";
@@ -69,6 +71,11 @@ export function TopNav({ onCloseBoard }: { onCloseBoard: (id: string) => void })
           isOn={isSoundOn}
           onToggle={toggleFillSound}
         />
+        <NavTip label="Backtest">
+          <Button variant="ghost" size="icon" aria-label="Backtest" onClick={openBacktestWindow} className={ICON_BTN}>
+            <IconFlask aria-hidden />
+          </Button>
+        </NavTip>
         <NavTip label="Settings" keys="⌘,">
           <Button variant="ghost" size="icon" aria-label="Settings" onClick={() => openSettings()} className={ICON_BTN}>
             <IconSettings aria-hidden />
