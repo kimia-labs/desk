@@ -1,0 +1,50 @@
+.venues {
+  composes: section from "@/styles/shared.module.css";
+  display: grid;
+  grid-template-columns: 60% 1fr 1fr;
+  grid-template-rows: 115px 115px;
+}
+.text {
+  grid-row: span 2;
+  padding: 52px 44px 0;
+}
+.cell {
+  display: grid;
+  place-items: center;
+  border-left: 1px solid var(--line);
+  font-size: 21px;
+  font-weight: 600;
+  letter-spacing: -0.4px;
+}
+.cellTop {
+  border-bottom: 1px solid var(--line);
+}
+
+@media (max-width: 1024px) {
+  /* venue cells move under the copy as a 2 x 2 grid */
+  .venues {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: auto;
+  }
+  .text {
+    grid-column: 1 / -1;
+    grid-row: auto;
+    padding-bottom: 40px;
+  }
+  .cell {
+    height: 100px;
+    border-top: 1px solid var(--line);
+    border-bottom: 0;
+  }
+  .venues > :nth-child(2),
+  .venues > :nth-child(4) {
+    border-left: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .text {
+    padding: 40px 20px 32px;
+    height: auto;
+  }
+}

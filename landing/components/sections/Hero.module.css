@@ -1,0 +1,121 @@
+/* hero: the app screenshot sits in flow under the copy */
+.hero {
+  composes: section from "@/styles/shared.module.css";
+  padding-bottom: 56px;
+}
+.text {
+  padding-top: 70px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.h1 {
+  font-size: 49px;
+  line-height: 50px;
+  letter-spacing: -1.4px;
+  font-weight: 400;
+  margin: 0;
+}
+.console {
+  position: relative;
+  z-index: 1;
+  width: min(80%, 1050px);
+  margin: 48px auto 0;
+  padding: 6px;
+  border-radius: 14px;
+  background: #222;
+  border: 1px solid #333;
+  /* eased fade: stays solid for the top half, then falls off smoothly to the page */
+  mask-image: linear-gradient(
+    to bottom,
+    #000 0%,
+    #000 50%,
+    rgba(0, 0, 0, 0.9) 60%,
+    rgba(0, 0, 0, 0.7) 68%,
+    rgba(0, 0, 0, 0.45) 76%,
+    rgba(0, 0, 0, 0.22) 84%,
+    rgba(0, 0, 0, 0.07) 92%,
+    transparent 100%
+  );
+}
+/* light blur that only begins where the image is already fading, so its edge never shows */
+.console::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  backdrop-filter: blur(4px);
+  mask-image: linear-gradient(to bottom, transparent 62%, #000 90%);
+  pointer-events: none;
+}
+.consoleImg {
+  display: block;
+  width: 100%;
+  height: auto;
+  /* matches the ~44px window corners baked into the 2848x1704 screenshot, so its dark corner fill is clipped at any size */
+  border-radius: 1.6% / 2.7%;
+}
+
+.logos {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  height: 100px;
+  border-top: 1px solid var(--line);
+}
+.logos > div {
+  display: grid;
+  place-items: center;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.4px;
+}
+.logos > div + div {
+  border-left: 1px solid var(--line);
+}
+
+@media (max-width: 1024px) {
+  .h1 {
+    font-size: 42px;
+    line-height: 46px;
+  }
+}
+
+@media (max-width: 760px) {
+  .h1 {
+    font-size: 34px;
+    line-height: 38px;
+    letter-spacing: -1px;
+  }
+  .text {
+    padding: 48px 18px 0;
+  }
+  .console {
+    width: calc(100% - 24px);
+    margin-top: 32px;
+    padding: 4px;
+    border-radius: 10px;
+  }
+  .hero {
+    padding-bottom: 32px;
+  }
+  .logos {
+    grid-template-columns: repeat(2, 1fr);
+    height: auto;
+  }
+  .logos > div {
+    height: 64px;
+    font-size: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .logos > div + div {
+    border-left: 0;
+  }
+  .logos > div:nth-child(even) {
+    border-left: 1px solid var(--line);
+  }
+  .logos > div:first-child {
+    border-top: 0;
+  }
+  .logos > div:last-child {
+    grid-column: 1 / -1;
+  }
+}
