@@ -10,10 +10,12 @@ use desk_model::{
 use desk_news::News;
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
+use zeroize::Zeroizing;
 
 use crate::app::{App, batched_sink};
 use crate::dto::{
-    EquityPoint, ErrorDto, OrderOutcome, SecurityMode, SessionStatus, Sub, WalletStatus,
+    EquityPoint, ErrorDto, OrderOutcome, SecurityMode, SessionStatus, Sub, WalletBalances,
+    WalletCreated, WalletStatus,
 };
 
 type S<'a> = State<'a, Arc<App>>;
@@ -215,14 +217,53 @@ pub async fn wallet_status(app: S<'_>) -> R<WalletStatus> {
     Ok(app.wallet_status_fresh().await?)
 }
 
+/// Reconnects a stored wallet, else makes one (12 words returned once). `password` sets the
+/// encrypted file's password on first use, else must match it.
 #[tauri::command]
-pub async fn wallet_create(app: S<'_>) -> R<WalletStatus> {
-    Ok(app.wallet_create().await?)
+pub async fn wallet_create(app: S<'_>, password: String, touch_id: bool) -> R<WalletCreated> {
+    Ok(app
+        .wallet_create(Zeroizing::new(password), touch_id)
+        .await?)
+}
+
+/// `secret`: 12/24-word phrase or base58 private key (64-byte keypair or 32-byte seed).
+#[tauri::command]
+pub async fn wallet_import(
+    app: S<'_>,
+    secret: String,
+    password: String,
+    touch_id: bool,
+) -> R<WalletStatus> {
+    let (secret, password) = (Zeroizing::new(secret), Zeroizing::new(password));
+    Ok(app.wallet_import(secret, password, touch_id).await?)
+}
+
+/// SOL and USDC in the wallet itself (not at a venue).
+#[tauri::command]
+pub async fn wallet_balances(app: S<'_>) -> R<WalletBalances> {
+    Ok(app.wallet_balances().await?)
 }
 
 #[tauri::command]
-pub async fn wallet_import(app: S<'_>, secret: String) -> R<WalletStatus> {
-    Ok(app.wallet_import(secret).await?)
+pub async fn wallet_change_password(app: S<'_>, old: String, new: String) -> R<()> {
+    Ok(app
+        .wallet_change_password(Zeroizing::new(old), Zeroizing::new(new))
+        .await?)
+}
+
+#[tauri::command]
+pub async fn wallet_set_touch_id(app: S<'_>, enabled: bool, password: String) -> R<WalletStatus> {
+    Ok(app
+        .wallet_set_touch_id(enabled, Zeroizing::new(password))
+        .await?)
+}
+
+/// Moves a Keychain wallet into the encrypted file.
+#[tauri::command]
+pub async fn wallet_migrate(app: S<'_>, password: String, touch_id: bool) -> R<WalletStatus> {
+    Ok(app
+        .wallet_migrate(Zeroizing::new(password), touch_id)
+        .await?)
 }
 
 #[tauri::command]
@@ -230,9 +271,10 @@ pub async fn wallet_watch(app: S<'_>, pubkey: String) -> R<WalletStatus> {
     Ok(app.wallet_watch(pubkey).await?)
 }
 
+/// `password` None = Touch ID.
 #[tauri::command]
-pub async fn wallet_export(app: S<'_>) -> R<String> {
-    Ok(app.wallet_export().await?)
+pub async fn wallet_export(app: S<'_>, password: Option<String>) -> R<String> {
+    Ok(app.wallet_export(password.map(Zeroizing::new)).await?)
 }
 
 /// Keeps the key in the Keychain; `wallet_create` reconnects it.
@@ -243,8 +285,8 @@ pub async fn wallet_disconnect(app: S<'_>) -> R<WalletStatus> {
 
 /// Deletes the key for good. The UI must confirm (and offer Export) first.
 #[tauri::command]
-pub async fn wallet_delete(app: S<'_>) -> R<WalletStatus> {
-    Ok(app.wallet_delete().await?)
+pub async fn wallet_delete(app: S<'_>, password: Option<String>) -> R<WalletStatus> {
+    Ok(app.wallet_delete(password.map(Zeroizing::new)).await?)
 }
 
 #[tauri::command]
@@ -257,10 +299,16 @@ pub fn security_set(app: S<'_>, mode: SecurityMode) -> R<SecurityMode> {
     Ok(app.security_set(mode)?)
 }
 
-/// Shows Touch ID once; loads every trade key into memory.
+/// Touch ID (`password` None) or the password, once; loads every trade key into memory.
 #[tauri::command]
-pub async fn session_unlock(app: S<'_>) -> R<()> {
-    Ok(app.session_unlock().await?)
+pub async fn session_unlock(app: S<'_>, password: Option<String>) -> R<()> {
+    Ok(app.session_unlock(password.map(Zeroizing::new)).await?)
+}
+
+/// Call right before a deposit / withdraw / venue setup: approves that one signature (60 s).
+#[tauri::command]
+pub async fn session_confirm(app: S<'_>, password: Option<String>) -> R<()> {
+    Ok(app.session_confirm(password.map(Zeroizing::new)).await?)
 }
 
 #[tauri::command]

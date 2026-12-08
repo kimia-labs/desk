@@ -1,8 +1,8 @@
 import { toast } from "sonner";
 import { source, toErrorDto } from "@/data/source";
-import { authorize } from "@/lib/touchId";
+import { confirmWith } from "@/lib/sensitive";
 import type { WalletStatus } from "@/model";
-import { setWallet } from "@/store/account";
+import { setWallet, useAccount } from "@/store/account";
 
 /** Runs a source command, toasting its ErrorDto on failure. */
 export async function attempt<T>(run: () => Promise<T>): Promise<T | undefined> {
@@ -19,17 +19,24 @@ async function applyStatus(run: () => Promise<WalletStatus>): Promise<boolean> {
   return !!status;
 }
 
-/** Keeps the key in the Keychain (status.saved); reconnectWallet brings the same wallet back. */
+/** Keeps the key stored (status.saved); reconnectWallet brings the same wallet back. */
 export const disconnectWallet = () => applyStatus(() => source.walletDisconnect());
 
-/** walletCreate reconnects the saved Keychain wallet instead of making a new one. */
-export const reconnectWallet = () => applyStatus(() => source.walletCreate());
+// walletCreate reconnects a disconnected wallet without reading the password (signing still asks
+// later). With nothing saved, "" fails the length rule instead of making a new wallet.
+export const reconnectWallet = () => applyStatus(async () => (await source.walletCreate("", false)).status);
 
-/** Deletes the key from the Keychain for good. */
-export const removeWallet = () => applyStatus(() => source.walletDelete());
+const holdsKey = (w: WalletStatus) => w.kind === "key" || w.savedKind === "key";
 
-/** Key export always asks for Touch ID, whatever the unlock window. */
+/** Deletes the key for good after Touch ID or the password (watch-only: no proof needed). */
+export async function removeWallet(): Promise<boolean> {
+  if (!holdsKey(useAccount.getState().wallet)) return applyStatus(() => source.walletDelete());
+  const done = await confirmWith("Delete this wallet's key forever", (password) => source.walletDelete(password));
+  if (done) setWallet(done.value);
+  return done !== null;
+}
+
+/** Key export after Touch ID or the password; undefined if cancelled. */
 export async function exportSecret(): Promise<string | undefined> {
-  if (!(await authorize("Export secret key", { always: true }))) return;
-  return attempt(() => source.walletExport());
+  return (await confirmWith("Show your secret key", (password) => source.walletExport(password)))?.value;
 }

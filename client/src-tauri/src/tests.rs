@@ -7,16 +7,34 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_model::*;
-use desk_signer::{Keystore, Secret, SystemClock, Vault};
+use desk_signer::{FileVault, Keystore, Secret, SystemClock, Vault};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
 
-use crate::app::{App, Setup, batched_sink};
+use crate::app::{App, KeyStores, Setup, batched_sink};
 use crate::dto::*;
 use desk_wire::{BATCH_EVERY, ErrorKind, Merged};
 
-#[derive(Default)]
-struct FakeVault(Mutex<HashMap<String, Vec<u8>>>);
+/// In-memory OS vault. Clones share storage: one "Keychain" across app restarts.
+#[derive(Default, Clone)]
+struct FakeVault(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+
+const PW: &str = "test password 123";
+
+fn pw() -> Zeroizing<String> {
+    Zeroizing::new(PW.into())
+}
+
+/// The app's stores over `os`: encrypted file in `dir`, no Keychain-era wallet.
+fn stores(os: &FakeVault, dir: &std::path::Path) -> KeyStores {
+    let file = FileVault::cheap(&dir.join("wallet.vault"), Box::new(os.clone())).unwrap();
+    KeyStores {
+        file_keys: Keystore::new(Box::new(file.clone()), Box::new(SystemClock)),
+        file,
+        legacy: None,
+    }
+}
 
 impl Vault for FakeVault {
     fn get(&self, account: &str) -> Result<Option<Secret<Vec<u8>>>> {
@@ -241,6 +259,9 @@ impl Setup for Arc<FakeSetup> {
     async fn jupiter_claim(&self, _: &str, _: &dyn Signer) -> Result<Option<String>> {
         Ok(None)
     }
+    async fn wallet_balances(&self, _: &Pubkey) -> Result<(f64, f64)> {
+        Ok((1.5, 42.0))
+    }
 }
 
 type Events = Arc<Mutex<Vec<StreamEvent>>>;
@@ -264,7 +285,11 @@ fn temp_dir() -> std::path::PathBuf {
     d
 }
 
-fn rig_with(fail_runs: usize, keys: Keystore, dir: std::path::PathBuf) -> Rig {
+fn rig_with(fail_runs: usize, os: FakeVault, dir: std::path::PathBuf) -> Rig {
+    rig_stores(fail_runs, stores(&os, &dir), dir)
+}
+
+fn rig_stores(fail_runs: usize, keys: KeyStores, dir: std::path::PathBuf) -> Rig {
     let venues = vec![
         venue(VenueId::Pacifica, fail_runs),
         venue(VenueId::Phoenix, 0),
@@ -286,8 +311,15 @@ fn rig_with(fail_runs: usize, keys: Keystore, dir: std::path::PathBuf) -> Rig {
     }
 }
 
-fn keys() -> Keystore {
-    Keystore::new(Box::new(FakeVault::default()), Box::new(SystemClock))
+fn keys() -> FakeVault {
+    FakeVault::default()
+}
+
+impl Rig {
+    /// New wallet with Touch ID on (the fake "Touch ID" always succeeds), like the old Keychain.
+    async fn create(&self) -> WalletStatus {
+        self.app.wallet_create(pw(), true).await.unwrap().status
+    }
 }
 
 fn rig() -> Rig {
@@ -447,10 +479,14 @@ fn ipc_json_shapes() {
         pacifica_agent: None,
         saved: None,
         saved_kind: None,
+        storage: WalletStorage::Keychain,
+        password_set: false,
+        touch_id: true,
     };
     assert_eq!(
         serde_json::to_value(w).unwrap(),
-        json!({"kind": "watch_only", "pubkey": "x"})
+        json!({"kind": "watch_only", "pubkey": "x", "storage": "keychain",
+               "passwordSet": false, "touchId": true})
     );
 }
 
@@ -700,7 +736,7 @@ async fn trading_needs_a_signing_wallet() {
 #[tokio::test]
 async fn orders_sign_with_main_or_pacifica_agent() {
     let r = rig();
-    let st = r.app.wallet_create().await.unwrap();
+    let st = r.create().await;
     assert_eq!(st.kind, WalletKind::Key);
     let main = Pubkey::from_base58(st.pubkey.as_deref().unwrap()).unwrap();
     assert_eq!(
@@ -757,7 +793,7 @@ async fn orders_sign_with_main_or_pacifica_agent() {
 
     // Delete removes both keys and resets the desk.
     r.app.on_event(Event::Account(acct(VenueId::Phoenix, 25.0)));
-    let st = r.app.wallet_delete().await.unwrap();
+    let st = r.app.wallet_delete(None).await.unwrap();
     assert_eq!(
         st,
         WalletStatus {
@@ -766,7 +802,11 @@ async fn orders_sign_with_main_or_pacifica_agent() {
             pacifica_agent: None,
             saved: None,
             saved_kind: None,
-        }
+            storage: WalletStorage::File,
+            password_set: false,
+            touch_id: false,
+        },
+        "the encrypted file goes too: the next wallet sets a new password"
     );
     assert_eq!(*r.setup.main.lock().unwrap(), None);
     let d = r.app.desk();
@@ -781,7 +821,7 @@ async fn orders_sign_with_main_or_pacifica_agent() {
 #[tokio::test]
 async fn tpsl_and_cancel_all_sign_with_trade_key() {
     let r = rig();
-    let st = r.app.wallet_create().await.unwrap();
+    let st = r.create().await;
     let main = Pubkey::from_base58(st.pubkey.as_deref().unwrap()).unwrap();
     let sl = TpSl {
         trigger_price: Decimal::ONE,
@@ -829,22 +869,30 @@ async fn tpsl_and_cancel_all_sign_with_trade_key() {
 
 #[tokio::test]
 async fn stored_wallet_is_found_and_never_replaced() {
-    let ks = keys();
-    let r = rig_with(0, ks.clone(), temp_dir());
-    // Stored after startup (as if the startup Keychain read failed): status must find it.
+    let dir = temp_dir();
+    let st = stores(&keys(), &dir);
+    st.file.init(PW, true).unwrap();
+    let ks = st.file_keys.clone();
+    let r = rig_stores(0, st, dir);
+    // Stored after startup (as if the startup read failed): status must find it.
     let stored = ks.create(desk_signer::MAIN).unwrap().to_string();
     let found = r.app.wallet_status_fresh().await.unwrap();
     assert_eq!(found.pubkey.as_deref(), Some(stored.as_str()));
     // "Create" with a wallet present reconnects it instead of making a new one.
-    let again = r.app.wallet_create().await.unwrap();
-    assert_eq!(again.pubkey.as_deref(), Some(stored.as_str()));
+    let again = r.app.wallet_create(pw(), true).await.unwrap();
+    assert_eq!(again.status.pubkey.as_deref(), Some(stored.as_str()));
+    assert!(again.phrase.is_none(), "reconnect shows no phrase");
     // The cached pubkey must not outlive its key: remove + create shows the new one.
-    r.app.wallet_delete().await.unwrap();
-    let fresh = r.app.wallet_create().await.unwrap();
-    assert_ne!(fresh.pubkey.as_deref(), Some(stored.as_str()));
+    r.app.wallet_delete(None).await.unwrap();
+    let fresh = r.app.wallet_create(pw(), true).await.unwrap();
+    assert_eq!(
+        fresh.phrase.as_deref().map(|p| p.split(' ').count()),
+        Some(12)
+    );
+    assert_ne!(fresh.status.pubkey.as_deref(), Some(stored.as_str()));
     assert_eq!(
         ks.pubkey(desk_signer::MAIN).unwrap().map(|p| p.to_string()),
-        fresh.pubkey
+        fresh.status.pubkey
     );
 }
 
@@ -853,15 +901,14 @@ async fn disconnect_keeps_the_key_and_connect_brings_it_back() {
     let ks = keys();
     let dir = temp_dir();
     let r = rig_with(0, ks.clone(), dir.clone());
-    let made = r.app.wallet_create().await.unwrap();
+    let made = r.create().await;
     let off = r.app.wallet_disconnect().await.unwrap();
     assert_eq!(off.kind, WalletKind::None);
     assert_eq!(off.saved, made.pubkey, "UI can offer to reconnect it");
     assert_eq!(off.saved_kind, Some(WalletKind::Key));
-    assert!(ks.can_sign(desk_signer::MAIN).unwrap(), "key still stored");
     assert!(
-        r.app.wallet_export().await.is_ok(),
-        "Export first works while disconnected"
+        r.app.wallet_export(None).await.is_ok(),
+        "key still stored: Export first works while disconnected"
     );
     // Survives a restart.
     let restarted = rig_with(0, ks.clone(), dir);
@@ -871,7 +918,7 @@ async fn disconnect_keeps_the_key_and_connect_brings_it_back() {
         (WalletKind::None, made.pubkey.clone())
     );
     // Connect = the same wallet, never a new one.
-    let back = restarted.app.wallet_create().await.unwrap();
+    let back = restarted.create().await;
     assert_eq!((back.kind, back.pubkey), (WalletKind::Key, made.pubkey));
     assert!(back.saved.is_none() && back.saved_kind.is_none());
 }
@@ -886,7 +933,7 @@ async fn disconnected_watch_only_is_saved_as_watch_only() {
         (off.saved, off.saved_kind),
         (Some(pk), Some(WalletKind::WatchOnly))
     );
-    let back = r.app.wallet_create().await.unwrap();
+    let back = r.create().await;
     assert_eq!(
         back.kind,
         WalletKind::WatchOnly,
@@ -899,17 +946,19 @@ async fn wallet_import_export_and_security_persist() {
     let ks = keys();
     let dir = temp_dir();
     let r = rig_with(0, ks.clone(), dir.clone());
-    let made = r.app.wallet_create().await.unwrap();
-    let secret = r.app.wallet_export().await.unwrap();
+    let made = r.create().await;
+    let secret = r.app.wallet_export(Some(pw())).await.unwrap();
+    let import = |s: &str, p: &str| {
+        r.app
+            .wallet_import(Zeroizing::new(s.into()), Zeroizing::new(p.into()), true)
+    };
     assert!(
-        r.app.wallet_import(secret.clone()).await.is_err(),
+        import(&secret, PW).await.is_err(),
         "existing key is never overwritten"
     );
-    r.app.wallet_delete().await.unwrap();
-    assert_eq!(
-        r.app.wallet_import(secret).await.unwrap().pubkey,
-        made.pubkey
-    );
+    r.app.wallet_delete(Some(pw())).await.unwrap();
+    assert!(import(&secret, "").await.is_err(), "empty password");
+    assert_eq!(import(&secret, PW).await.unwrap().pubkey, made.pubkey);
 
     assert_eq!(
         r.app.security_get(),
@@ -925,23 +974,69 @@ async fn wallet_import_export_and_security_persist() {
         .security_set(SecurityMode::Session { minutes: Some(15) })
         .unwrap();
     // Session: one unlock, then status reports it until lock.
-    r.app.session_unlock().await.unwrap();
+    r.app.session_unlock(Some(pw())).await.unwrap();
     assert!(r.app.session_status().unlocked);
     r.app.session_activity();
     r.app.lock();
     assert!(!r.app.session_status().unlocked);
-    // Restart: mode and wallet come back.
-    let r2 = rig_with(
-        0,
-        Keystore::new(Box::new(FakeVault::default()), Box::new(SystemClock)),
-        r.dir.clone(),
+    assert!(
+        r.app
+            .session_unlock(Some(Zeroizing::new("wrong password".into())))
+            .await
+            .is_err()
     );
+    r.app.session_unlock(None).await.unwrap();
+    assert!(r.app.session_status().unlocked, "Touch ID also unlocks");
+    // Restart: mode and wallet come back.
+    let r2 = rig_with(0, keys(), r.dir.clone());
     assert_eq!(
         r2.app.security_get(),
         SecurityMode::Session { minutes: Some(15) }
     );
     let r3 = rig_with(0, ks, dir);
     assert_eq!(r3.app.wallet_status().kind, WalletKind::Key);
+}
+
+#[tokio::test]
+async fn wallet_balances_need_a_wallet_and_work_watch_only() {
+    let r = rig();
+    assert!(matches!(r.app.wallet_balances().await, Err(Error::Auth(_))));
+    r.app
+        .wallet_watch(Pubkey([7; 32]).to_string())
+        .await
+        .unwrap();
+    let b = r.app.wallet_balances().await.unwrap();
+    assert_eq!((b.sol, b.usdc), (1.5, 42.0));
+}
+
+#[tokio::test]
+async fn keychain_wallet_keeps_working_then_moves_to_the_file() {
+    let dir = temp_dir();
+    let legacy = Keystore::new(Box::new(keys()), Box::new(SystemClock));
+    let main = legacy.create(desk_signer::MAIN).unwrap().to_string();
+    let mut st = stores(&keys(), &dir);
+    st.legacy = Some(legacy.clone());
+    let r = rig_stores(0, st, dir);
+    let before = r.app.wallet_status();
+    assert_eq!(before.storage, WalletStorage::Keychain);
+    assert_eq!(before.pubkey.as_deref(), Some(main.as_str()));
+    r.app.place_order(VenueId::Phoenix, &req()).await.unwrap();
+
+    let after = r.app.wallet_migrate(pw(), false).await.unwrap();
+    assert_eq!(
+        (after.storage, after.pubkey.as_deref(), after.password_set),
+        (WalletStorage::File, Some(main.as_str()), true)
+    );
+    assert!(
+        !legacy.has_pubkey(desk_signer::MAIN).unwrap(),
+        "Keychain copy gone"
+    );
+    assert!(
+        r.app.wallet_migrate(pw(), false).await.is_err(),
+        "only once"
+    );
+    r.app.session_unlock(Some(pw())).await.unwrap();
+    r.app.place_order(VenueId::Phoenix, &req()).await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1028,7 +1123,7 @@ async fn batched_sink_sends_once_per_tick_and_stops_when_replaced() {
 #[tokio::test]
 async fn place_orders_returns_one_outcome_per_request() {
     let r = rig();
-    let st = r.app.wallet_create().await.unwrap();
+    let st = r.create().await;
     let main = Pubkey::from_base58(st.pubkey.as_deref().unwrap()).unwrap();
     let mut second = req();
     second.client_id = "c2".into();
@@ -1097,7 +1192,7 @@ async fn algo_streams_follows_its_book_persists_and_restores_paused() {
     use desk_engine::algo::AlgoStatus;
     let dir = temp_dir();
     let r = rig_with(0, keys(), dir.clone());
-    r.app.wallet_create().await.unwrap();
+    r.create().await;
     r.app.start();
     let s = r.app.algo_start(twap_spec("4")).await.unwrap();
     // The fake fills 1 per order: one slice in, then it waits 300s for the next.

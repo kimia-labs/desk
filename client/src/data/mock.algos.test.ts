@@ -11,7 +11,7 @@ beforeAll(async () => {
     setItem: (k: string, v: string) => void store.set(k, v),
   } as Storage;
   mock = (await import("./mock")).mockSource;
-  await mock.walletCreate();
+  await mock.walletCreate("test password 123", true);
 });
 
 const spec = (kind: AlgoSpec["kind"], size = "1"): AlgoSpec => ({ venue: "pacifica", symbol: "SOL", side: "buy", size, reduceOnly: false, kind });

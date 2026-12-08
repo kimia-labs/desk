@@ -162,12 +162,12 @@ fn unlock_loads_every_session_key_with_one_prompt() {
     r.ks.create(MAIN).unwrap();
     r.ks.create(PACIFICA_AGENT).unwrap();
     assert!(!r.ks.status().unlocked);
-    r.ks.unlock().unwrap();
+    r.ks.unlock(None).unwrap();
     assert_eq!((r.prompts(), r.cached()), (1, 2));
     r.sign(SignPurpose::Trade).unwrap();
     r.ks.sign_blocking(PACIFICA_AGENT, b"x", SignPurpose::Trade)
         .unwrap();
-    r.ks.unlock().unwrap();
+    r.ks.unlock(None).unwrap();
     assert_eq!(r.prompts(), 1, "already unlocked: no prompt");
     let st = r.ks.status();
     assert!(st.unlocked);
@@ -191,10 +191,10 @@ fn locked_trade_prompts_once_and_unlocks_the_whole_session() {
 #[test]
 fn unlock_without_prompt_in_every_trade_or_watch_only() {
     let r = Rig::new();
-    r.ks.unlock().unwrap();
+    r.ks.unlock(None).unwrap();
     r.ks.create(MAIN).unwrap();
     r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
-    r.ks.unlock().unwrap();
+    r.ks.unlock(None).unwrap();
     assert_eq!((r.prompts(), r.cached()), (0, 0));
 }
 
@@ -207,7 +207,7 @@ fn idle_lock_fires_on_lock_once_and_until_quit_never_idles() {
         f.fetch_add(1, Ordering::SeqCst);
     });
     r.ks.create(MAIN).unwrap();
-    r.ks.unlock().unwrap();
+    r.ks.unlock(None).unwrap();
     r.advance(30);
     assert!(!r.ks.status().unlocked);
     assert!(!r.ks.status().unlocked);
@@ -216,7 +216,7 @@ fn idle_lock_fires_on_lock_once_and_until_quit_never_idles() {
     assert_eq!(fired.load(Ordering::SeqCst), 1, "nothing held: no event");
 
     r.ks.set_mode(session(None)).unwrap();
-    r.ks.unlock().unwrap();
+    r.ks.unlock(None).unwrap();
     r.advance(24 * 60);
     let st = r.ks.status();
     assert!(st.unlocked && st.lock_at.is_none());
@@ -301,8 +301,8 @@ fn import_export_delete_and_no_overwrite() {
 
     r.ks.set_mode(session(Some(60))).unwrap();
     r.sign(SignPurpose::Trade).unwrap();
-    let exported = r.ks.export(MAIN).unwrap();
-    let _ = r.ks.export(MAIN).unwrap();
+    let exported = r.ks.export(MAIN, None).unwrap();
+    let _ = r.ks.export(MAIN, None).unwrap();
     assert_eq!(
         r.prompts(),
         3,
@@ -466,6 +466,8 @@ fn stale_blob_is_resealed_on_open() {
     );
     r.sign(SignPurpose::Trade).unwrap();
 }
+
+mod vault;
 
 /// #1: `key:` and `pub:` are bound; swapping either alone (or both under an old signer) fails.
 #[tokio::test]

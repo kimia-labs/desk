@@ -27,10 +27,14 @@ import {
   decimal,
   estLiq,
   findReducible,
+  floorToStep,
   insufficient,
+  leverageError,
   marginFor,
   needsReview,
   orderOutcome,
+  priceError,
+  sizeError,
   stepDecimals,
   validateTpsl,
   wireTpsl,
@@ -102,6 +106,7 @@ const DEFAULT_LOT = 0.01;
 const SUBMIT_LONG = "skeuo bg-pos text-neutral-950 hover:bg-pos/90";
 const SUBMIT_SHORT = "skeuo bg-neg text-neutral-950 hover:bg-neg/90";
 const USD_STEP = 1;
+const USD_DECIMALS = 2;
 const SIZE_PCT_CHIPS = [25, 50, 75, 100];
 const trim = (n: number, decimals = 4) => String(Number(n.toFixed(decimals)));
 
@@ -174,6 +179,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const limitPrice = limit.marketId === market.id ? Number(limit.value) || 0 : 0;
   const last = ticker?.last ?? 0;
   const lot = market.lot ?? DEFAULT_LOT;
+  // unknown lot: any precision (the venue decides)
+  const lotDecimals = market.lot ? stepDecimals(market.lot, 0) : undefined;
   const minOrder = Math.max(lot, market.minSize ?? 0);
   // taker side fills market orders; own side (touch) is where makers rest
   const takerTop = isLong ? book?.asks[0]?.price : book?.bids[0]?.price;
@@ -278,6 +285,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (quote.size <= 0) return isPrediction ? "Enter an amount" : "Enter a size";
     const typeError = isPrediction ? null : draftError(type, draft, { venue: market.venue, size: quote.size, minOrder, side: isLong ? "buy" : "sell", last });
     if (typeError) return typeError;
+    const inputError = isPrediction ? null : perpInputError();
+    if (inputError) return inputError;
     const rungsError = rungError(rungs, minOrder);
     if (rungsError) return rungsError;
     if (type === "scale" && rungs.length === 0) return "Ladder isn't ready";
@@ -287,6 +296,28 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (tpslError) return tpslError;
     if (insufficient(quote.cost, availableUsd)) return isPrediction ? "Insufficient balance" : "Insufficient margin";
     return null;
+  }
+
+  /** Size on lot (a USD size is converted, so only the minimum applies), typed prices on tick, leverage in range. */
+  function perpInputError(): string | null {
+    const sizeProblem = sizeError(quote.size, { minOrder, lot: unit === "base" ? market.lot : undefined, symbol: market.symbol });
+    if (sizeProblem) return sizeProblem;
+    const priceProblem = typedPrices().map(([name, price]) => priceError(price, market.tick, name)).find((e) => e !== null);
+    if (priceProblem) return priceProblem;
+    return route === "algo" ? null : leverageError(leverage, market.maxLeverage);
+  }
+
+  function typedPrices(): [string, number][] {
+    switch (type) {
+      case "limit":
+        return [["Limit price", limitPrice]];
+      case "stop_limit":
+        return [["Trigger price", Number(draft.trigger)], ["Limit price", Number(draft.stopLimit)]];
+      case "stop_market":
+        return [["Trigger price", Number(draft.trigger)]];
+      default:
+        return [];
+    }
   }
 
   const applyDesigned = (next: DesignerInputs) => {
@@ -536,11 +567,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (key === "s") setIsLong(false);
   }
 
-  const sizePct = available > 0 ? Math.min(100, (quote.cost / available) * 100) : 0;
+  /** Derived base size: floored to the lot so it can be sent as is. */
+  const toBase = (n: number) => (market.lot ? String(floorToStep(n, market.lot)) : trim(n));
+  const sizePct = available > 0 ?Math.min(100, (quote.cost / available) * 100) : 0;
   const setSizePct = (pct: number) => {
     if (quote.price <= 0) return;
     const notional = (available * pct) / 100 / (1 / leverage + TAKER_FEE);
-    setSizeInput(unit === "base" ? trim(notional / quote.price) : trim(notional, 2));
+    setSizeInput(unit === "base" ? toBase(notional / quote.price) : trim(notional, USD_DECIMALS));
   };
   const presetChips = sizePresets.values.map((value) => ({
     label: sizePresets.unit === "usd" ? `$${formatNumber(value, stepDecimals(value, 0))}` : `${value} ${market.symbol}`,
@@ -553,7 +586,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   };
   const toggleUnit = () => {
     const n = Number(sizeInput) || 0;
-    if (n > 0 && quote.price > 0) setSizeInput(unit === "base" ? trim(n * quote.price, 2) : trim(n / quote.price));
+    if (n > 0 && quote.price > 0) setSizeInput(unit === "base" ? trim(n * quote.price, USD_DECIMALS) : toBase(n / quote.price));
     setUnit(unit === "base" ? "usd" : "base");
   };
 
@@ -602,12 +635,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           placeholder={last ? formatNumber(last, market.decimals) : "0"}
           onChange={(v) => setLimit({ marketId: market.id, value: v })}
           step={market.tick}
+          decimals={priceDecimals}
           suffix={<span className="text-muted-foreground">USD</span>}
           chips={[{ label: touchName, onClick: restAtTouch }]}
         />
       )}
 
-      {!isPrediction && <AdvancedFields id={id} type={type} draft={draft} onChange={patchDraft} />}
+      {!isPrediction && <AdvancedFields id={id} type={type} draft={draft} onChange={patchDraft} priceDecimals={priceDecimals} />}
 
       {isPrediction ? (
         <AmountField
@@ -618,6 +652,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           placeholder="0.00"
           onChange={setAmountInput}
           step={USD_STEP}
+          decimals={USD_DECIMALS}
           suffix={<span className="text-muted-foreground">USD</span>}
           chips={[
             ...[10, 50, 100].map((usd) => ({ label: `+$${usd}`, onClick: () => addAmount(usd) })),
@@ -634,6 +669,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             placeholder="0"
             onChange={setSizeInput}
             step={unit === "base" ? lot : USD_STEP}
+            decimals={unit === "base" ? lotDecimals : USD_DECIMALS}
             suffix={
               <button
                 type="button"
@@ -687,8 +723,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           </div>
           <LadderPreview rungs={rungs} decimals={market.decimals} symbol={market.symbol} />
           {!reduceOnly && supportsTpsl(type) && (
-            <TpslSection id={id} draft={tpsl} onChange={setTpsl} entry={quote.price} side={perpSide} decimals={market.decimals} errors={tpslErrors}>
-              <RiskSizing id={`${id}-risk`} entry={quote.price} available={available} lot={lot} symbol={market.symbol} onApply={applyRiskSize} />
+            <TpslSection id={id} draft={tpsl} onChange={setTpsl} entry={quote.price} side={perpSide} decimals={priceDecimals} errors={tpslErrors}>
+              <RiskSizing id={`${id}-risk`} entry={quote.price} available={available} lot={lot} symbol={market.symbol} priceDecimals={priceDecimals} onApply={applyRiskSize} />
             </TpslSection>
           )}
         </>

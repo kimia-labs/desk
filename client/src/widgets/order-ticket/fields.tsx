@@ -1,12 +1,15 @@
 import type { KeyboardEvent, ReactNode } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Input } from "@/components/ui/input";
+import { NumericInput } from "@/components/ui/numeric-input";
 import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { stepDecimals } from "@/lib/trading";
 import { INPUT_CLASS } from "./TpslSection";
 
 const SHIFT_STEP_MULTIPLIER = 10;
+/** Input chrome comes from the AmountField wrapper; strip the shadcn box. */
+const BARE_INPUT_CLASS =
+  "h-auto min-w-0 flex-1 rounded-none border-0 bg-transparent p-0 font-mono text-[18px] shadow-none outline-none placeholder:text-faint focus-visible:ring-0 aria-invalid:ring-0 md:text-[18px] dark:bg-transparent";
 const ARROW_DIRECTION: Record<string, 1 | -1 | undefined> = { ArrowUp: 1, ArrowDown: -1 };
 
 export function Segmented({
@@ -54,6 +57,7 @@ export function AmountField({
   step,
   suffix,
   chips,
+  decimals,
 }: {
   id: string;
   label: string;
@@ -63,6 +67,8 @@ export function AmountField({
   onChange: (v: string) => void;
   /** ↑/↓ increment (tick or lot) */
   step: number;
+  /** digits allowed after the point (tick / lot decimals) */
+  decimals?: number;
   suffix: ReactNode;
   chips?: { label: string; onClick: () => void }[];
 }) {
@@ -84,15 +90,14 @@ export function AmountField({
         {aside && <span className="font-mono text-[11px] text-muted-foreground">{aside}</span>}
       </div>
       <div className="flex h-12 items-center gap-2 rounded-control bg-background/40 px-3 ring-ring/50 focus-within:ring-2">
-        <input
+        <NumericInput
           id={id}
-          inputMode="decimal"
-          autoComplete="off"
+          decimals={decimals}
           placeholder={placeholder}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={onChange}
           onKeyDown={onArrow}
-          className="min-w-0 flex-1 bg-transparent font-mono text-[18px] outline-none placeholder:text-faint"
+          className={BARE_INPUT_CLASS}
         />
         {suffix}
       </div>
@@ -134,6 +139,7 @@ export function NumberField({
   onChange,
   placeholder,
   suffix,
+  decimals,
 }: {
   id: string;
   label: string;
@@ -141,6 +147,8 @@ export function NumberField({
   onChange: (v: string) => void;
   placeholder?: string;
   suffix?: string;
+  /** digits allowed after the point; 0 = whole numbers (counts) */
+  decimals?: number;
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -148,7 +156,7 @@ export function NumberField({
         {label}
       </Label>
       <div className="relative">
-        <Input id={id} inputMode="decimal" autoComplete="off" placeholder={placeholder} value={value} onChange={(e) => onChange(e.target.value)} className={INPUT_CLASS} />
+        <NumericInput id={id} decimals={decimals} placeholder={placeholder} value={value} onChange={onChange} className={INPUT_CLASS} />
         {suffix ? <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-[11px] text-muted-foreground">{suffix}</span> : null}
       </div>
     </div>

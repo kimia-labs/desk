@@ -275,6 +275,26 @@ impl JupPredict {
     }
 
     /// All positions of `owner`, with claimable / position pubkey details.
+    /// Wallet (not venue) balances: (SOL, USDC). USDC sums every classic-Token USDC account.
+    pub async fn wallet_balances(&self, owner: &Pubkey) -> Result<(f64, f64)> {
+        let owner_s = owner.to_string();
+        let (lamports, usdc) =
+            tokio::try_join!(self.rpc.lamports(&owner_s), self.usdc_balance(owner))?;
+        Ok((lamports as f64 / 1e9, usdc))
+    }
+
+    async fn usdc_balance(&self, owner: &Pubkey) -> Result<f64> {
+        let accts = self
+            .rpc
+            .token_accounts(&owner.to_string(), tx::TOKEN_PROGRAM)
+            .await?;
+        Ok(accts
+            .iter()
+            .filter(|(_, t)| t.mint == USDC_MINT)
+            .map(|(_, t)| t.amount as f64 / 1e6)
+            .sum())
+    }
+
     pub async fn positions(&self, owner: &Pubkey) -> Result<Vec<PredictPosition>> {
         self.positions_q(Prio::Account, &[("ownerPubkey", owner.to_string())])
             .await
@@ -656,19 +676,9 @@ impl Venue for JupPredict {
                 created_at: o.created_at.map(|s| s * 1000),
             })
             .collect();
-        // Buys deposit USDC (classic Token program); RPC failure = unknown, not 0.
-        let available_usd = match self
-            .rpc
-            .token_accounts(&owner.to_string(), tx::TOKEN_PROGRAM)
-            .await
-        {
-            Ok(accts) => Some(
-                accts
-                    .iter()
-                    .filter(|(_, t)| t.mint == USDC_MINT)
-                    .map(|(_, t)| t.amount as f64 / 1e6)
-                    .sum(),
-            ),
+        // Buys deposit USDC; RPC failure = unknown, not 0.
+        let available_usd = match self.usdc_balance(owner).await {
+            Ok(usd) => Some(usd),
             Err(e) => {
                 tracing::warn!("jup-predict usdc balance: {e}");
                 None

@@ -14,13 +14,14 @@ use desk_model::{
     OrderResult, PredictionEvent, Pubkey, Result, Side, Signer, Subscription, Ticker, TpSl, Venue,
     VenueAccount, VenueId, VenueStatus,
 };
-use desk_signer::{KeySigner, Keystore, MAIN, PACIFICA_AGENT, TouchIdMode};
+use desk_signer::{FileVault, KeySigner, Keystore, MAIN, PACIFICA_AGENT, TouchIdMode};
 use desk_wire::{BATCH_EVERY, Batch};
 use tokio::sync::{Notify, mpsc, watch};
+use zeroize::Zeroizing;
 
 use crate::dto::{
-    BookUpdate, BookVenue, EquityPoint, SecurityMode, SessionStatus, StreamEvent, Sub, WalletKind,
-    WalletStatus,
+    BookUpdate, BookVenue, EquityPoint, SecurityMode, SessionStatus, StreamEvent, Sub,
+    WalletBalances, WalletCreated, WalletKind, WalletStatus, WalletStorage,
 };
 use crate::equity::EquityLog;
 
@@ -45,7 +46,20 @@ pub trait Setup: Send + Sync {
     /// Main account Pacifica orders go out for when signed by the agent key. None = sign as main.
     fn pacifica_main(&self, main: Option<Pubkey>);
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>>;
+    /// The wallet's own (SOL, USDC), outside any venue. Read-only RPC.
+    async fn wallet_balances(&self, owner: &Pubkey) -> Result<(f64, f64)>;
 }
+
+/// Where wallet keys live. New wallets go in `file` (encrypted, password or Touch ID).
+/// `legacy` is a wallet made before that, still in the Keychain until the user moves it.
+pub struct KeyStores {
+    pub file: Arc<FileVault>,
+    pub file_keys: Keystore,
+    pub legacy: Option<Keystore>,
+}
+
+/// A user-typed password: wiped from memory when dropped.
+pub type Password = Zeroizing<String>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Wallet {
@@ -98,7 +112,10 @@ pub fn batched_sink(
 pub struct App {
     venues: Vec<Arc<dyn Venue>>,
     setup: Box<dyn Setup>,
-    keys: Keystore,
+    file: Arc<FileVault>,
+    file_keys: Keystore,
+    /// Set while the wallet is still in the Keychain (`wallet_migrate` clears it).
+    legacy: Mutex<Option<Keystore>>,
     data_dir: PathBuf,
     wallet: RwLock<Wallet>,
     /// When a Keychain wallet read last failed (see `wallet_status_fresh`).
@@ -207,6 +224,15 @@ fn forget_pubkeys(dir: &Path) {
     }
 }
 
+/// First wallet sets the file's password; later ones must give the same password.
+fn ready_file(file: &FileVault, password: &str, touch_id: bool) -> Result<()> {
+    if file.is_set_up() {
+        file.verify(password)
+    } else {
+        file.init(password, touch_id)
+    }
+}
+
 fn load_algos(dir: &Path) -> Vec<AlgoState> {
     let Ok(raw) = std::fs::read(dir.join(ALGOS_FILE)) else {
         return vec![];
@@ -236,13 +262,24 @@ impl App {
     pub fn new(
         venues: Vec<Arc<dyn Venue>>,
         setup: Box<dyn Setup>,
-        keys: Keystore,
+        stores: KeyStores,
         data_dir: PathBuf,
     ) -> Arc<Self> {
+        let KeyStores {
+            file,
+            file_keys,
+            legacy,
+        } = stores;
+        let keys = legacy.clone().unwrap_or_else(|| file_keys.clone());
         if let Ok(raw) = std::fs::read(data_dir.join(SECURITY_FILE)) {
-            match serde_json::from_slice::<TouchIdMode>(&raw).map(|m| keys.set_mode(m)) {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!(error = %e, "saved security mode rejected"),
+            match serde_json::from_slice::<TouchIdMode>(&raw) {
+                Ok(m) => {
+                    for ks in legacy.iter().chain([&file_keys]) {
+                        if let Err(e) = ks.set_mode(m) {
+                            tracing::warn!(error = %e, "saved security mode rejected");
+                        }
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "security.json unreadable"),
             }
         }
@@ -268,7 +305,9 @@ impl App {
             restarts: ids.iter().map(|&v| (v, Arc::default())).collect(),
             venues,
             setup,
-            keys,
+            file,
+            file_keys,
+            legacy: Mutex::new(legacy),
             data_dir,
             wallet: RwLock::new(wallet),
             wallet_read_failed: Mutex::new(wallet_read_failed),
@@ -333,31 +372,56 @@ impl App {
         }
     }
 
-    /// Wipe unlocked keys (sleep, screen lock, quit, the UI's Lock button).
-    pub fn lock(&self) {
-        self.keys.lock();
+    /// The store the wallet lives in now.
+    fn keys(&self) -> Keystore {
+        lock(&self.legacy)
+            .clone()
+            .unwrap_or_else(|| self.file_keys.clone())
     }
 
-    /// One Touch ID loads every trade key (no-op if unlocked, every-trade mode or watch-only).
-    pub async fn session_unlock(&self) -> Result<()> {
-        let keys = self.keys.clone();
-        tokio::task::spawn_blocking(move || keys.unlock())
-            .await
-            .map_err(|e| Error::Other(format!("unlock task: {e}")))?
+    /// Both stores: settings and lock apply to whichever holds the wallet.
+    fn all_keys(&self) -> Vec<Keystore> {
+        lock(&self.legacy)
+            .iter()
+            .cloned()
+            .chain([self.file_keys.clone()])
+            .collect()
+    }
+
+    /// Wipe unlocked keys (sleep, screen lock, quit, the UI's Lock button).
+    pub fn lock(&self) {
+        self.all_keys().iter().for_each(Keystore::lock);
+    }
+
+    /// Touch ID (`password` None) or the password loads every trade key. No-op if unlocked,
+    /// every-trade mode or watch-only.
+    pub async fn session_unlock(&self, password: Option<Password>) -> Result<()> {
+        let keys = self.keys();
+        blocking(move || keys.unlock(password.as_deref().map(String::as_str))).await
+    }
+
+    /// Single-use approval for the next deposit / withdraw / venue setup (60 s).
+    pub async fn session_confirm(&self, password: Option<Password>) -> Result<()> {
+        let keys = self.keys();
+        blocking(move || keys.confirm(password.as_deref().map(String::as_str))).await
     }
 
     pub fn session_status(&self) -> SessionStatus {
-        self.keys.status().into()
+        self.keys().status().into()
     }
 
     /// UI input: restarts the idle auto-lock timer. Never prompts.
     pub fn session_activity(&self) {
-        self.keys.touch();
+        self.keys().touch();
     }
 
     /// `f` runs whenever trade keys leave memory (idle, sleep, lock, mode change).
     pub fn on_session_locked(&self, f: impl Fn() + Send + Sync + 'static) {
-        self.keys.on_lock(f);
+        let f = Arc::new(f);
+        for ks in self.all_keys() {
+            let f = f.clone();
+            ks.on_lock(move || f());
+        }
     }
 
     fn wallet(&self) -> Wallet {
@@ -671,7 +735,7 @@ impl App {
                 "watch-only wallet: trading is disabled".into(),
             ));
         }
-        let keys = self.keys.clone();
+        let keys = self.keys();
         blocking(move || keys.signer(name)).await
     }
 
@@ -813,6 +877,13 @@ impl App {
                     WalletKind::WatchOnly
                 }
             }),
+            storage: if lock(&self.legacy).is_some() {
+                WalletStorage::Keychain
+            } else {
+                WalletStorage::File
+            },
+            password_set: self.file.is_set_up(),
+            touch_id: self.file.touch_id(),
         }
     }
 
@@ -822,7 +893,7 @@ impl App {
         f: impl FnOnce(&Keystore) -> Result<()> + Send + 'static,
     ) -> Result<WalletStatus> {
         set_disconnected(&self.data_dir, false)?;
-        let keys = self.keys.clone();
+        let keys = self.keys();
         let res = blocking(move || f(&keys)).await;
         forget_pubkeys(&self.data_dir);
         let status = self.reload_wallet().await?;
@@ -831,7 +902,7 @@ impl App {
 
     /// Re-read the keychain; on owner change reset the desk and re-route account streams.
     async fn reload_wallet(&self) -> Result<WalletStatus> {
-        let keys = self.keys.clone();
+        let keys = self.keys();
         let dir = self.data_dir.clone();
         let w = blocking(move || read_wallet(&keys, &dir)).await?;
         let old = std::mem::replace(
@@ -876,51 +947,134 @@ impl App {
         self.reload_wallet().await
     }
 
-    /// New keypair, unless one is already stored: then that wallet is reconnected, never replaced.
-    pub async fn wallet_create(&self) -> Result<WalletStatus> {
+    /// Reconnects a stored wallet if there is one (no phrase). Otherwise makes a new one from a
+    /// 12-word phrase, shown once, in the encrypted file (setting `password` on first use).
+    pub async fn wallet_create(&self, password: Password, touch_id: bool) -> Result<WalletCreated> {
         if disconnected(&self.data_dir) {
             set_disconnected(&self.data_dir, false)?;
             self.reload_wallet().await?;
         }
         let status = self.wallet_status_fresh().await?;
         if status.kind != WalletKind::None {
-            return Ok(status);
+            return Ok(WalletCreated {
+                status,
+                phrase: None,
+            });
         }
-        self.keys_do(|k| k.create(MAIN).map(drop)).await
+        let phrase = Arc::new(Mutex::new(None));
+        let out = phrase.clone();
+        let file = self.file.clone();
+        let status = self
+            .keys_do(move |k| {
+                ready_file(&file, &password, touch_id)?;
+                let (_, words) = k.create_with_phrase(MAIN)?;
+                *lock(&out) = Some(words.expose().clone());
+                Ok(())
+            })
+            .await?;
+        let phrase = lock(&phrase).take();
+        Ok(WalletCreated { status, phrase })
     }
 
-    /// Base58 keypair / seed, or a 12/24-word phrase. Never logged.
-    pub async fn wallet_import(&self, secret: String) -> Result<WalletStatus> {
-        self.keys_do(move |k| k.import(MAIN, &secret).map(drop))
-            .await
+    /// Base58 keypair / seed, or a 12/24-word phrase, into the encrypted file. Never logged.
+    pub async fn wallet_import(
+        &self,
+        secret: Password,
+        password: Password,
+        touch_id: bool,
+    ) -> Result<WalletStatus> {
+        let file = self.file.clone();
+        self.keys_do(move |k| {
+            ready_file(&file, &password, touch_id)?;
+            k.import(MAIN, &secret).map(drop)
+        })
+        .await
     }
 
+    /// Watch-only: no password needed.
     pub async fn wallet_watch(&self, pubkey: String) -> Result<WalletStatus> {
         self.keys_do(move |k| k.import_watch_only(MAIN, &pubkey).map(drop))
             .await
     }
 
-    /// Base58 64-byte keypair. Always prompts Touch ID.
-    pub async fn wallet_export(&self) -> Result<String> {
-        let keys = self.keys.clone();
-        blocking(move || keys.export(MAIN).map(|s| s.expose().clone())).await
-    }
-
-    /// Removes the main key (or watch-only pubkey) and the Pacifica agent key.
-    pub async fn wallet_delete(&self) -> Result<WalletStatus> {
-        self.keys_do(|k| {
-            k.delete(PACIFICA_AGENT)?;
-            k.delete(MAIN)
+    /// Base58 64-byte keypair. Always asks: Touch ID (`password` None) or the password.
+    pub async fn wallet_export(&self, password: Option<Password>) -> Result<String> {
+        let keys = self.keys();
+        blocking(move || {
+            keys.export(MAIN, password.as_deref().map(String::as_str))
+                .map(|s| s.expose().clone())
         })
         .await
     }
 
+    /// Removes the main key (or watch-only pubkey) and the Pacifica agent key. A signing
+    /// wallet asks first (Touch ID or password). The encrypted file goes too, so the next
+    /// wallet sets a new password.
+    pub async fn wallet_delete(&self, password: Option<Password>) -> Result<WalletStatus> {
+        let on_file = lock(&self.legacy).is_none();
+        let file = self.file.clone();
+        self.keys_do(move |k| {
+            if k.can_sign(MAIN)? {
+                k.confirm(password.as_deref().map(String::as_str))?;
+            }
+            k.delete(PACIFICA_AGENT)?;
+            k.delete(MAIN)?;
+            if on_file {
+                file.destroy()?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn wallet_change_password(&self, old: Password, new: Password) -> Result<()> {
+        let file = self.file.clone();
+        blocking(move || file.change_password(&old, &new)).await
+    }
+
+    /// Touch ID on needs the password once; off drops the Keychain copy of the file key.
+    pub async fn wallet_set_touch_id(
+        &self,
+        enabled: bool,
+        password: Password,
+    ) -> Result<WalletStatus> {
+        let file = self.file.clone();
+        blocking(move || file.set_touch_id(enabled, &password)).await?;
+        Ok(self.wallet_status())
+    }
+
+    /// Moves a Keychain wallet into the encrypted file: one Touch ID, checked before the
+    /// Keychain copy is deleted.
+    pub async fn wallet_migrate(&self, password: Password, touch_id: bool) -> Result<WalletStatus> {
+        let legacy = lock(&self.legacy)
+            .clone()
+            .ok_or_else(|| Error::Signer("wallet is already in the encrypted file".into()))?;
+        let (file, dest) = (self.file.clone(), self.file_keys.clone());
+        blocking(move || {
+            ready_file(&file, &password, touch_id)?;
+            legacy.migrate_into(&dest, &password)
+        })
+        .await?;
+        *lock(&self.legacy) = None;
+        forget_pubkeys(&self.data_dir);
+        self.reload_wallet().await
+    }
+
+    /// SOL and USDC held by the wallet itself (works watch-only). Errors with no wallet.
+    pub async fn wallet_balances(&self) -> Result<WalletBalances> {
+        let owner = self.owner()?;
+        let (sol, usdc) = self.setup.wallet_balances(&owner).await?;
+        Ok(WalletBalances { sol, usdc })
+    }
+
     pub fn security_get(&self) -> SecurityMode {
-        self.keys.mode().into()
+        self.keys().mode().into()
     }
 
     pub fn security_set(&self, mode: SecurityMode) -> Result<SecurityMode> {
-        self.keys.set_mode(mode.into())?;
+        for ks in self.all_keys() {
+            ks.set_mode(mode.into())?;
+        }
         let json = serde_json::to_vec(&mode).map_err(|e| Error::Other(e.to_string()))?;
         std::fs::write(self.data_dir.join(SECURITY_FILE), json)
             .map_err(|e| Error::Other(format!("save security mode: {e}")))?;
@@ -949,7 +1103,7 @@ impl App {
     /// Create (or reuse) the `pacifica_agent` key and bind it to the main wallet.
     pub async fn pacifica_bind_agent(&self) -> Result<WalletStatus> {
         let main = self.signer(MAIN).await?;
-        let keys = self.keys.clone();
+        let keys = self.keys();
         let (agent, created) = blocking(move || match keys.pubkey(PACIFICA_AGENT)? {
             Some(pk) => Ok((pk, false)),
             None => Ok((keys.create(PACIFICA_AGENT)?, true)),
@@ -957,7 +1111,7 @@ impl App {
         .await?;
         if let Err(e) = self.setup.pacifica_bind_agent(&main, &agent).await {
             if created {
-                let keys = self.keys.clone();
+                let keys = self.keys();
                 if let Err(d) = blocking(move || keys.delete(PACIFICA_AGENT)).await {
                     tracing::warn!(error = %d, "unbound agent key not removed");
                 }

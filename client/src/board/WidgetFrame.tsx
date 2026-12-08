@@ -118,7 +118,7 @@ export function WidgetHeader({ className, children }: { className?: string; chil
 export function WidgetMarketPicker({ children }: { children: ReactNode }) {
   const { module, market, selectMarket } = useFrameChrome();
   return (
-    <MarketPicker value={market} onSelect={selectMarket} supports={module.supports} allowsMerged={module.allowsMerged}>
+    <MarketPicker value={market} onSelect={selectMarket} supports={module.supports} allowsMerged={module.allowsMerged} onlyKind={module.marketKind}>
       {children}
     </MarketPicker>
   );

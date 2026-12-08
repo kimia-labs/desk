@@ -98,6 +98,47 @@ export function riskSize(p: { entry: number; stop: number; riskUsd: number; lot:
   return Number((lots * p.lot).toFixed(stepDecimals(p.lot, 6)));
 }
 
+/** Float slack for "is this a whole number of steps" (0.3 / 0.1 = 2.9999999999999996). */
+const STEP_EPSILON = 1e-6;
+
+export function isOnStep(value: number, step: number) {
+  const units = value / step;
+  return Math.abs(units - Math.round(units)) < STEP_EPSILON;
+}
+
+/** `value` floored to a whole number of `step`s. */
+export const floorToStep = (value: number, step: number) => onStep(Math.floor(value / step + LOT_EPSILON), step);
+
+/** Why a base size can't be sent: below the minimum, or (when `lot` is known) not a whole number of lots. */
+export function sizeError(size: number, { minOrder, lot, symbol }: { minOrder: number; lot?: number; symbol: string }): string | null {
+  if (size < minOrder) return `Minimum ${minOrder} ${symbol}`;
+  if (lot && !isOnStep(size, lot)) return `Size must be a multiple of ${lot}`;
+  return null;
+}
+
+/** Why a typed price can't be sent: not positive, or off the market's tick. */
+export function priceError(price: number, tick: number, name = "Price"): string | null {
+  if (!(price > 0)) return `${name} must be above 0`;
+  return isOnStep(price, tick) ? null : `${name} must be a multiple of ${tick}`;
+}
+
+/** Leverage must be 1x up to the market's max (unknown max never blocks). */
+export function leverageError(leverage: number, maxLeverage: number | undefined): string | null {
+  if (!(leverage >= 1)) return "Leverage must be at least 1x";
+  return maxLeverage !== undefined && leverage > maxLeverage ? `Max leverage on this market is ${maxLeverage}x` : null;
+}
+
+const AMOUNT_RE = /^\d+(\.\d+)?$/;
+
+/** Why a deposit / withdraw amount can't be sent. Unknown `available` never blocks (the venue rejects if short). */
+export function fundsError(amount: string, p: { asset: string; decimals: number; min?: number; available?: number }): string | null {
+  if (!AMOUNT_RE.test(amount) || !(Number(amount) > 0)) return "Enter an amount";
+  if ((amount.split(".")[1]?.length ?? 0) > p.decimals) return `${p.asset} allows ${p.decimals} decimals`;
+  if (p.min !== undefined && Number(amount) < p.min) return `Minimum ${p.min} ${p.asset}`;
+  if (insufficient(Number(amount), p.available)) return "Exceeds available";
+  return null;
+}
+
 export const MAX_SIZE_PRESETS = 4;
 
 /** "100, 500,1000" → [100, 500, 1000]; null unless 1–4 distinct positive numbers. */

@@ -54,6 +54,7 @@ const dom: WidgetModule<DomConfig> = {
   group: "Place trades",
   usesMarket: true,
   supports: (m) => (m.kind === "perp" ? true : "Perps only"),
+  marketKind: "perp",
 };
 
 export default dom;

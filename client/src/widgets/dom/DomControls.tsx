@@ -1,12 +1,15 @@
 import { useState, type ReactNode } from "react";
 import { IconArrowsExchange, IconFocusCentered, IconLoader2, IconRefresh, IconSnowflake } from "@tabler/icons-react";
+import { NumericInput } from "@/components/ui/numeric-input";
 import { formatNumber } from "@/lib/format";
+import { stepDecimals } from "@/lib/trading";
 import { cn } from "@/lib/utils";
 import type { DomConfig } from "./config";
 import type { DomAction } from "./controlActions";
 
 const LOT_STEPS = [1, 2, 5, 10];
 const SIZE_DECIMALS = 4;
+const LOTS_DECIMALS = 0;
 
 type Tone = "pos" | "neg" | "warn";
 type ActionButton = { action: DomAction; label: string; tone?: Tone };
@@ -34,6 +37,8 @@ type Props = {
   patch: (p: Partial<DomConfig>) => void;
   size: number;
   symbol: string;
+  /** market size step; unknown = any precision */
+  lot?: number;
   frozen: boolean;
   flight: { phase: "sending" | "checking" } | null;
   refreshing: boolean;
@@ -59,15 +64,15 @@ export function DomControls(p: Props) {
 /** min width lets both groups sit side by side at the default widget size */
 const group = "min-w-[9.5rem] max-w-[20rem] flex-1 gap-[3px]";
 
-function SizeGroup({ config, patch, size, symbol, onAction }: Props) {
+function SizeGroup({ config, patch, size, symbol, lot, onAction }: Props) {
   return (
     <div className={cn(group, "flex flex-col")}>
       <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-1 text-[10px] uppercase tracking-wide text-muted-foreground">
-        <LabelledNumber label="Lots" value={config.lots} onCommit={(lots) => patch({ lots })} />
+        <LabelledNumber label="Lots" decimals={LOTS_DECIMALS} value={config.lots} onCommit={(lots) => patch({ lots })} />
         <span aria-hidden className="pb-1">
           ×
         </span>
-        <LabelledNumber label="Multiplier" value={config.multiplier} onCommit={(multiplier) => patch({ multiplier })} />
+        <LabelledNumber label="Multiplier" decimals={lot ? stepDecimals(lot, 0) : undefined} value={config.multiplier} onCommit={(multiplier) => patch({ multiplier })} />
       </div>
       <div className="grid grid-cols-5 gap-[3px]">
         {LOT_STEPS.map((n) => (
@@ -140,8 +145,8 @@ function ActionChip({ action, label, tone, onAction }: ActionButton & { onAction
   );
 }
 
-/** Keeps the typed text (e.g. "0.") until it parses; commits non-negative numbers only. */
-function LabelledNumber({ label, value, onCommit }: { label: string; value: number; onCommit: (n: number) => void }) {
+/** Keeps the typed text (e.g. "0.") while committing its number; empty commits nothing. */
+function LabelledNumber({ label, decimals, value, onCommit }: { label: string; decimals?: number; value: number; onCommit: (n: number) => void }) {
   const [draft, setDraft] = useState(String(value));
   const [shown, setShown] = useState(value);
   if (value !== shown) {
@@ -150,18 +155,17 @@ function LabelledNumber({ label, value, onCommit }: { label: string; value: numb
   }
   const change = (text: string) => {
     setDraft(text);
-    const n = Number(text);
-    if (text.trim() !== "" && Number.isFinite(n) && n >= 0) onCommit(n);
+    if (text !== "") onCommit(Number(text));
   };
   return (
     <label className="flex min-w-0 flex-col gap-px">
       <span className="truncate leading-3">{label}</span>
-      <input
+      <NumericInput
         aria-label={label}
-        inputMode="decimal"
+        decimals={decimals}
         value={draft}
-        onChange={(e) => change(e.target.value)}
-        className="h-[22px] w-full min-w-0 rounded-sm border border-line bg-surface px-1 text-right font-mono text-[11px] text-foreground tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onChange={change}
+        className="h-[22px] w-full min-w-0 rounded-sm border border-line bg-surface px-1 text-right font-mono text-[11px] text-foreground tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring md:text-[11px] dark:bg-surface"
       />
     </label>
   );

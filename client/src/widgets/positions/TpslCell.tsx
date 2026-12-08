@@ -1,8 +1,8 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { IconPlus, IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NumericInput } from "@/components/ui/numeric-input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { formatNumber } from "@/lib/format";
@@ -13,6 +13,9 @@ import type { Position, TpSl } from "@/model";
 import { useAccount } from "@/store/account";
 import { marketById } from "@/store/market";
 import { tpslError } from "@/widgets/positions/positionMath";
+import { PCT_DECIMALS } from "@/widgets/order-ticket/TpslSection";
+
+const INPUT_CLASS = "h-7 font-mono text-[12px]";
 
 const LEG_KIND: Record<TpslLeg, TpslKind> = { takeProfit: "tp", stopLoss: "sl" };
 
@@ -179,22 +182,22 @@ function LegFields({ leg, draft, resolved, current, byPct, decimals, onChange }:
     <div className="flex flex-col gap-1">
       <span className="font-medium">{label}</span>
       <div className="flex gap-1.5">
-        <Input
-          inputMode="decimal"
+        <NumericInput
+          decimals={byPct ? PCT_DECIMALS : decimals}
           aria-label={`${label} trigger ${byPct ? "% from entry" : "price"}`}
           aria-invalid={resolved.error !== null}
           placeholder={byPct ? "% from entry" : triggerHint}
           value={draft.trigger}
-          onChange={(e) => onChange({ trigger: e.target.value.trim() })}
-          className="h-7 font-mono text-[12px]"
+          onChange={(trigger) => onChange({ trigger })}
+          className={INPUT_CLASS}
         />
-        <Input
-          inputMode="decimal"
+        <NumericInput
+          decimals={decimals}
           aria-label={`${label} limit price (optional)`}
           placeholder="Limit (market)"
           value={draft.limit}
-          onChange={(e) => onChange({ limit: e.target.value.trim() })}
-          className="h-7 font-mono text-[12px]"
+          onChange={(limit) => onChange({ limit })}
+          className={INPUT_CLASS}
         />
       </div>
       {resolved.error ? (

@@ -11,6 +11,9 @@ test("bracketError walks entry, size, both legs, sides, margin", () => {
   expect(bracketError(draft(), { ...ctx, marketPrice: 0 })).toBe("Waiting for a price");
   expect(bracketError(draft({ size: "" }), ctx)).toBe("Enter a size");
   expect(bracketError(draft({ size: "0.001" }), ctx)).toBe("Minimum 0.01 SOL");
+  expect(bracketError(draft({ size: "1.005" }), ctx)).toBe("Size must be a multiple of 0.01");
+  expect(bracketError(draft({ entryType: "limit", limitPrice: "100.005" }), ctx)).toBe("Limit price must be a multiple of 0.01");
+  expect(bracketError(draft({ leverage: 20 }), { ...ctx, market: { ...ctx.market, maxLeverage: 10 } })).toBe("Max leverage on this market is 10x");
   expect(bracketError(draft({ takeProfit: "" }), ctx)).toBe("Enter a take profit");
   expect(bracketError(draft({ stopLoss: "" }), ctx)).toBe("Enter a stop loss");
   expect(bracketError(draft({ takeProfit: "90" }), ctx)).toBe("Take profit must be above entry");

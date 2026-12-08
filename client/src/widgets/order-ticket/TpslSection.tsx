@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { IconChevronDown } from "@tabler/icons-react";
-import { Input } from "@/components/ui/input";
+import { NumericInput } from "@/components/ui/numeric-input";
 import { Label } from "@/components/ui/label";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatNumber } from "@/lib/format";
@@ -45,7 +45,8 @@ export function tpslReviewRows(legs: TpslLegs, decimals: number): [string, strin
 
 const LEG_LABEL: Record<TpslKind, string> = { tp: "Take profit", sl: "Stop loss" };
 const ERROR_KEY: Record<TpslKind, keyof TpslErrors> = { tp: "takeProfit", sl: "stopLoss" };
-export const INPUT_CLASS = "h-9 rounded-control border-0 bg-background/40 font-mono text-[13px] dark:bg-background/40";
+export const PCT_DECIMALS = 2;
+export const INPUT_CLASS ="h-9 rounded-control border-0 bg-background/40 font-mono text-[13px] dark:bg-background/40";
 const TRIGGER_MODES: { value: TriggerMode; label: string }[] = [
   { value: "price", label: "Price" },
   { value: "pct", label: "%" },
@@ -134,23 +135,21 @@ function LegField({
         <MiniToggle label={`${label} trigger as`} value={leg.mode} items={TRIGGER_MODES} onChange={(mode) => onChange({ ...leg, mode, trigger: "" })} />
       </div>
       <div className="grid grid-cols-2 gap-1.5">
-        <Input
+        <NumericInput
           id={id}
-          inputMode="decimal"
-          autoComplete="off"
+          decimals={leg.mode === "pct" ? PCT_DECIMALS : decimals}
           aria-invalid={error ? true : undefined}
           placeholder={leg.mode === "pct" ? "% from entry" : "Trigger price"}
           value={leg.trigger}
-          onChange={(e) => onChange({ ...leg, trigger: e.target.value })}
+          onChange={(trigger) => onChange({ ...leg, trigger })}
           className={INPUT_CLASS}
         />
-        <Input
-          inputMode="decimal"
-          autoComplete="off"
+        <NumericInput
+          decimals={decimals}
           aria-label={`${label} limit price, empty for market`}
           placeholder="Limit (market)"
           value={leg.limit}
-          onChange={(e) => onChange({ ...leg, limit: e.target.value })}
+          onChange={(limit) => onChange({ ...leg, limit })}
           className={INPUT_CLASS}
         />
       </div>

@@ -1,18 +1,32 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { IconArrowDown, IconArrowUp, IconStar, IconStarFilled } from "@tabler/icons-react";
 import { formatCents, formatCompactUsd, formatNumber, formatPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type Market, type MarketRef } from "@/model";
 import { changeAbs, type PickerRow, type Sort, type SortKey } from "./pickerRows";
 
-const COLUMNS: { key: SortKey; label: string }[] = [
-  { key: "market", label: "Market" },
-  { key: "last", label: "Last Price" },
-  { key: "change", label: "24h Change" },
-  { key: "funding", label: "8h Funding" },
-  { key: "volume", label: "Volume" },
-  { key: "oi", label: "Open Interest" },
-];
+type Column = { key: SortKey; label: string };
+export type PickerView = "perps" | "predictions";
+
+const COLUMNS: Record<PickerView, Column[]> = {
+  perps: [
+    { key: "market", label: "Market" },
+    { key: "last", label: "Last Price" },
+    { key: "change", label: "24h Change" },
+    { key: "funding", label: "8h Funding" },
+    { key: "volume", label: "Volume" },
+    { key: "oi", label: "Open Interest" },
+  ],
+  // Jupiter has no 24h change, funding or OI: only what it reports
+  predictions: [
+    { key: "market", label: "Market" },
+    { key: "last", label: "Yes" },
+    { key: "volume", label: "Event volume" },
+    { key: "ends", label: "Ends" },
+  ],
+};
+/** Perp-only stats on a prediction row in the mixed view: left blank, not "—". */
+const PERP_ONLY: SortKey[] = ["change", "funding", "oi"];
 const FUNDING_DECIMALS = 4;
 const NUM = "px-2 text-right font-mono tabular-nums whitespace-nowrap";
 const NONE = "—";
@@ -25,6 +39,7 @@ export const rowSupport = (row: PickerRow, supports?: Support) => (row.market &&
 
 type Props = {
   rows: PickerRow[];
+  view: PickerView;
   sort: Sort;
   onSort: (key: SortKey) => void;
   highlighted: number;
@@ -36,7 +51,8 @@ type Props = {
   onPick: (row: PickerRow) => void;
 };
 
-export function PickerTable({ rows, sort, onSort, highlighted, onHighlight, current, supports, favorites, onToggleFavorite, onPick }: Props) {
+export function PickerTable({ rows, view, sort, onSort, highlighted, onHighlight, current, supports, favorites, onToggleFavorite, onPick }: Props) {
+  const columns = COLUMNS[view];
   const body = useRef<HTMLTableSectionElement>(null);
   useEffect(() => {
     body.current?.querySelector(`[data-index="${highlighted}"]`)?.scrollIntoView({ block: "nearest" });
@@ -46,7 +62,7 @@ export function PickerTable({ rows, sort, onSort, highlighted, onHighlight, curr
     <table className="w-full text-[12px]">
       <thead className="sticky top-0 z-10 bg-popover">
         <tr className="border-b border-line">
-          {COLUMNS.map((c) => (
+          {columns.map((c) => (
             <SortHeader key={c.key} column={c} sort={sort} onSort={onSort} />
           ))}
         </tr>
@@ -56,6 +72,7 @@ export function PickerTable({ rows, sort, onSort, highlighted, onHighlight, curr
           <MarketRow
             key={row.key}
             row={row}
+            columns={columns}
             index={i}
             support={rowSupport(row, supports)}
             active={i === highlighted}
@@ -71,7 +88,7 @@ export function PickerTable({ rows, sort, onSort, highlighted, onHighlight, curr
   );
 }
 
-type HeaderProps = { column: (typeof COLUMNS)[number]; sort: Sort; onSort: (key: SortKey) => void };
+type HeaderProps = { column: Column; sort: Sort; onSort: (key: SortKey) => void };
 
 function SortHeader({ column, sort, onSort }: HeaderProps) {
   const sorted = sort?.key === column.key;
@@ -91,6 +108,7 @@ function SortHeader({ column, sort, onSort }: HeaderProps) {
 
 type RowProps = {
   row: PickerRow;
+  columns: Column[];
   index: number;
   support: true | string;
   active: boolean;
@@ -101,9 +119,8 @@ type RowProps = {
   onPick: (row: PickerRow) => void;
 };
 
-function MarketRow({ row, index, support, active, current, favorite, onHighlight, onToggleFavorite, onPick }: RowProps) {
+function MarketRow({ row, columns, index, support, active, current, favorite, onHighlight, onToggleFavorite, onPick }: RowProps) {
   const disabled = support !== true;
-  const { market, metrics } = row;
   return (
     <tr
       data-index={index}
@@ -117,14 +134,29 @@ function MarketRow({ row, index, support, active, current, favorite, onHighlight
       <td className="px-2">
         <MarketCell row={row} favorite={favorite} reason={disabled ? support : undefined} onToggleFavorite={onToggleFavorite} />
       </td>
-      <td className={NUM}>{metrics.last === undefined || !market ? NONE : formatPrice(market, metrics.last)}</td>
-      <td className={NUM}>{market && metrics.last !== undefined && metrics.change !== undefined ? <Change market={market} last={metrics.last} change={metrics.change} /> : NONE}</td>
-      <td className={NUM}>{metrics.funding === undefined ? NONE : formatPct(metrics.funding, FUNDING_DECIMALS)}</td>
-      <td className={NUM}>{metrics.volume === undefined ? NONE : formatCompactUsd(metrics.volume)}</td>
-      <td className={NUM}>{metrics.oi === undefined ? NONE : formatCompactUsd(metrics.oi)}</td>
+      {columns.slice(1).map((c) => (
+        <td key={c.key} className={NUM}>
+          {statCell(row, c.key)}
+        </td>
+      ))}
     </tr>
   );
 }
+
+function statCell(row: PickerRow, key: SortKey): ReactNode {
+  const { market, metrics } = row;
+  if (market?.kind === "prediction" && PERP_ONLY.includes(key)) return null;
+  if (key === "last") return metrics.last === undefined || !market ? NONE : formatPrice(market, metrics.last);
+  if (key === "change")
+    return market && metrics.last !== undefined && metrics.change !== undefined ? <Change market={market} last={metrics.last} change={metrics.change} /> : NONE;
+  if (key === "funding") return metrics.funding === undefined ? NONE : formatPct(metrics.funding, FUNDING_DECIMALS);
+  if (key === "ends") return metrics.ends === undefined ? NONE : formatEndDate(metrics.ends);
+  const value = key === "volume" ? metrics.volume : metrics.oi;
+  return value === undefined ? NONE : formatCompactUsd(value);
+}
+
+const END_DATE = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" });
+const formatEndDate = (ms: number) => END_DATE.format(ms);
 
 type MarketCellProps = { row: PickerRow; favorite: boolean; reason?: string; onToggleFavorite: (key: string) => void };
 

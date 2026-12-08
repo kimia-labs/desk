@@ -24,7 +24,7 @@ export function SessionChip() {
 
 function LockedChip() {
   return (
-    <NavTip label="Trading locked: unlock with Touch ID">
+    <NavTip label="Trading locked: unlock with Touch ID or password">
       <Button
         variant="ghost"
         size="sm"

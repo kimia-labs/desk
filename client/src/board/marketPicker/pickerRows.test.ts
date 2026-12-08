@@ -25,6 +25,24 @@ const TICKERS: Record<string, Ticker> = {
 const BASE = { markets: MARKETS, tickers: TICKERS, venue: "all", category: "all", query: "", favorites: [], sort: null } as const;
 const keys = (input: Partial<Parameters<typeof pickerRows>[0]>) => pickerRows({ ...BASE, ...input }).map((r) => r.key);
 
+test("onlyKind leaves other kinds out entirely", () => {
+  expect(keys({ onlyKind: "prediction" })).toEqual(["jupiter_predict:SOLX"]);
+  expect(keys({ onlyKind: "perp" })).not.toContain("jupiter_predict:SOLX");
+});
+
+test("prediction rows carry only what Jupiter reports: Yes price, event volume and end", () => {
+  const solx = { ...market("jupiter_predict", "SOLX", "prediction"), eventId: "ev1" };
+  const event = { id: "ev1", title: "SOL above $300?", category: "crypto", endsAt: 1_800_000_000_000, volumeUsd: 42_000, source: "x", outcomes: [] };
+  const [row] = pickerRows({
+    ...BASE,
+    markets: [solx],
+    tickers: { [solx.id]: { ...ticker(solx.id, 0, 0.5, 0.001), last: 0.62 } },
+    events: [event],
+  });
+  expect(row.event?.id).toBe("ev1");
+  expect(row.metrics).toEqual({ last: 0.62, volume: 42_000, ends: 1_800_000_000_000 });
+});
+
 test("default: coins by total volume desc, venues adjacent in venue order", () => {
   expect(keys({})).toEqual(["pacifica:SOL", "phoenix:SOL", "pacifica:BTC", "phoenix:BTC", "pacifica:ETH", "jupiter_predict:SOLX"]);
 });

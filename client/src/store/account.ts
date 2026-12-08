@@ -13,7 +13,7 @@ type AccountStore = {
   desk: Desk | null;
 };
 
-export const useAccount = create<AccountStore>()(() => ({ wallet: { kind: "none" }, walletLoaded: false, desk: null }));
+export const useAccount = create<AccountStore>()(() => ({ wallet: { kind: "none", storage: "file", passwordSet: false, touchId: false }, walletLoaded: false, desk: null }));
 
 /** Wallet changes drop the old desk; the stream sends the new one. */
 export function setWallet(wallet: WalletStatus) {

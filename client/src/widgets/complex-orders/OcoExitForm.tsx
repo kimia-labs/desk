@@ -58,8 +58,8 @@ function ExitLegsForm({ id, position, market }: { id: string; position: Position
         <Row label="Current SL" value={price(position.stopLoss)} />
       </dl>
       <div className="grid grid-cols-2 gap-2">
-        <LegInput id={`${id}-exit-tp`} label="Take profit" value={draft.takeProfit} error={isTouched ? errors.takeProfit : undefined} onChange={(takeProfit) => setDraft((d) => ({ ...d, takeProfit }))} />
-        <LegInput id={`${id}-exit-sl`} label="Stop loss" value={draft.stopLoss} error={isTouched ? errors.stopLoss : undefined} onChange={(stopLoss) => setDraft((d) => ({ ...d, stopLoss }))} />
+        <LegInput id={`${id}-exit-tp`} label="Take profit" decimals={decimals} value={draft.takeProfit} error={isTouched ? errors.takeProfit : undefined} onChange={(takeProfit) => setDraft((d) => ({ ...d, takeProfit }))} />
+        <LegInput id={`${id}-exit-sl`} label="Stop loss" decimals={decimals} value={draft.stopLoss} error={isTouched ? errors.stopLoss : undefined} onChange={(stopLoss) => setDraft((d) => ({ ...d, stopLoss }))} />
       </div>
       <p className="text-[11px] text-muted-foreground">Both legs trigger at market and replace any current TP / SL. When one fills, the other is cancelled with the position.</p>
       <Button type="submit" disabled={!canSave} className="h-10 rounded-control font-semibold">
@@ -69,10 +69,10 @@ function ExitLegsForm({ id, position, market }: { id: string; position: Position
   );
 }
 
-function LegInput(p: { id: string; label: string; value: string; error?: string; onChange: (v: string) => void }) {
+function LegInput(p: { id: string; label: string; value: string; decimals: number; error?: string; onChange: (v: string) => void }) {
   return (
     <div className="flex flex-col gap-1">
-      <NumberField id={p.id} label={p.label} placeholder="Trigger price" value={p.value} onChange={(v) => p.onChange(v.trim())} />
+      <NumberField id={p.id} label={p.label} placeholder="Trigger price" decimals={p.decimals} value={p.value} onChange={p.onChange} />
       {p.error ? (
         <p role="alert" className="text-[11px] text-neg">
           {p.error}

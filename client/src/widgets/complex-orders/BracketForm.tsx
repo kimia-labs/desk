@@ -10,7 +10,7 @@ import { tickerSub, useSubs } from "@/data/connect";
 import { formatNumber, formatUsd } from "@/lib/format";
 import { playFill } from "@/lib/sound";
 import { authorize } from "@/lib/touchId";
-import { LEVERAGES, needsReview, orderOutcome } from "@/lib/trading";
+import { LEVERAGES, needsReview, orderOutcome, stepDecimals } from "@/lib/trading";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type ErrorDto, type Market, type OrderResult } from "@/model";
 import { useAccount } from "@/store/account";
@@ -53,6 +53,7 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
   const patch = (p: Partial<BracketDraft>) => setDraft((d) => ({ ...d, ...p }));
 
   const isLong = draft.side === "long";
+  const priceDecimals = stepDecimals(market.tick, market.decimals);
   const takerTop = isLong ? book?.asks[0]?.price : book?.bids[0]?.price;
   const ctx = { market, marketPrice: takerTop ?? last, availableUsd };
   const quote = bracketQuote(draft, ctx);
@@ -165,6 +166,7 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
           placeholder={last ? formatNumber(last, market.decimals) : "0"}
           onChange={(limitPrice) => patch({ limitPrice })}
           step={market.tick}
+          decimals={priceDecimals}
           suffix={<span className="text-muted-foreground">USD</span>}
         />
       )}
@@ -176,6 +178,7 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
         placeholder="0"
         onChange={(size) => patch({ size })}
         step={market.lot ?? market.tick}
+        decimals={market.lot ? stepDecimals(market.lot, 0) : undefined}
         suffix={<span className="text-muted-foreground">{market.symbol}</span>}
       />
       <div className="flex items-center gap-2">
@@ -196,8 +199,8 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
         </Select>
       </div>
       <div className="grid grid-cols-2 gap-2">
-        <NumberField id={`${id}-tp`} label="Take profit" placeholder="Trigger price" value={draft.takeProfit} onChange={(takeProfit) => patch({ takeProfit })} />
-        <NumberField id={`${id}-sl`} label="Stop loss" placeholder="Trigger price" value={draft.stopLoss} onChange={(stopLoss) => patch({ stopLoss })} />
+        <NumberField id={`${id}-tp`} label="Take profit" placeholder="Trigger price" decimals={priceDecimals} value={draft.takeProfit} onChange={(takeProfit) => patch({ takeProfit })} />
+        <NumberField id={`${id}-sl`} label="Stop loss" placeholder="Trigger price" decimals={priceDecimals} value={draft.stopLoss} onChange={(stopLoss) => patch({ stopLoss })} />
       </div>
       <SummaryRows rows={rows} />
       {flight?.phase === "checking" && <CheckingStatus refreshing={refreshing} onRefresh={refresh} />}

@@ -352,6 +352,8 @@ code?: string, retryAfterMs?: number, };
 
 export type WalletKind = "none" | "key" | "watch_only";
 
+export type WalletStorage = "file" | "keychain";
+
 export type WalletStatus = { kind: WalletKind, pubkey?: string, 
 /**
  * Pacifica agent key bound to the main wallet (trades sign with it).
@@ -365,7 +367,23 @@ saved?: string,
 /**
  * With `saved`: `key` (Export works while disconnected) or `watch_only` (nothing to export).
  */
-savedKind?: WalletKind, };
+savedKind?: WalletKind, 
+/**
+ * `keychain`: made before the encrypted file; the UI offers to move it (`wallet_migrate`).
+ */
+storage: WalletStorage, 
+/**
+ * The encrypted file has a password (unlock, export and confirm accept it).
+ */
+passwordSet: boolean, 
+/**
+ * Touch ID also opens the encrypted file.
+ */
+touchId: boolean, };
+
+export type WalletCreated = { status: WalletStatus, phrase?: string, };
+
+export type WalletBalances = { sol: number, usdc: number, };
 
 export type VenueEquity = { venue: VenueId, equityUsd: number, };
 

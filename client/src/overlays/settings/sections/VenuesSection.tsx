@@ -59,7 +59,7 @@ export function VenuesSection() {
       <SettingRow icon={IconCash} title="Pacifica deposit" description={PACIFICA_DEPOSIT_BLOCKED}>
         <Button variant="secondary" size="sm" disabled title={PACIFICA_DEPOSIT_BLOCKED}>Deposit</Button>
       </SettingRow>
-      <SettingRow icon={IconCash} title="Pacifica withdraw" description="USDC to your main wallet. $1 fee, Touch ID every time.">
+      <SettingRow icon={IconCash} title="Pacifica withdraw" description="USDC to your main wallet. $1 fee, Touch ID or password every time.">
         <PacificaWithdrawForm disabled={!canSign} />
       </SettingRow>
       <SettingRow icon={IconPlugConnected} title="Phoenix account" description={PHOENIX_RENT_NOTE}>

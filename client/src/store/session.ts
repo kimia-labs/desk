@@ -1,11 +1,7 @@
 import { create } from "zustand";
-import { toast } from "sonner";
 import { source } from "@/data/source";
 import type { SecurityMode } from "@/model";
-import type { ScanState } from "@/overlays/touchId/FingerprintScan";
 
-/** How long the success / failure frame stays before the unlock dialog closes. */
-const RESULT_HOLD_MS = 650;
 const DEFAULT_MODE: SecurityMode = { mode: "session", minutes: 30 };
 
 type SessionStore = {
@@ -13,26 +9,24 @@ type SessionStore = {
   isUnlocked: boolean;
   /** unix ms the session locks at if idle; absent when locked or "until quit" */
   lockAt?: number;
-  /** unlock dialog frame; null = dialog closed */
-  scan: ScanState | null;
+  /** unlock dialog open */
+  isUnlocking: boolean;
   refresh: () => Promise<void>;
   setMode: (mode: SecurityMode) => Promise<void>;
-  /** true when trades may sign: already unlocked, or one Touch ID just unlocked the session */
+  /** true when trades may sign: already unlocked, or the unlock dialog just unlocked the session */
   ensureUnlocked: () => Promise<boolean>;
+  /** the unlock dialog's result: closes it and settles ensureUnlocked */
+  finishUnlock: (ok: boolean) => Promise<void>;
   lock: () => Promise<void>;
-  cancelUnlock: () => void;
 };
 
-const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const isCancelled = (e: unknown) => String((e as { message?: string })?.message ?? e).includes("cancelled");
-
 let pendingUnlock: Promise<boolean> | null = null;
-let cancelled = false;
+let settleUnlock: ((ok: boolean) => void) | null = null;
 
 export const useSession = create<SessionStore>()((set, get) => ({
   mode: DEFAULT_MODE,
   isUnlocked: false,
-  scan: null,
+  isUnlocking: false,
 
   refresh: async () => {
     const status = await source.sessionStatus().catch(() => null);
@@ -50,42 +44,26 @@ export const useSession = create<SessionStore>()((set, get) => ({
       source.sessionActivity().catch(() => {});
       return Promise.resolve(true);
     }
-    pendingUnlock ??= unlockWithAnimation().finally(() => (pendingUnlock = null));
+    pendingUnlock ??= new Promise<boolean>((resolve) => {
+      settleUnlock = resolve;
+      set({ isUnlocking: true });
+    });
     return pendingUnlock;
+  },
+
+  finishUnlock: async (ok) => {
+    set({ isUnlocking: false });
+    if (ok) await get().refresh();
+    settleUnlock?.(ok);
+    settleUnlock = null;
+    pendingUnlock = null;
   },
 
   lock: async () => {
     await source.lockSession();
     set({ isUnlocked: false, lockAt: undefined });
   },
-
-  cancelUnlock: () => {
-    cancelled = true;
-    set({ scan: null });
-  },
 }));
-
-async function unlockWithAnimation(): Promise<boolean> {
-  cancelled = false;
-  useSession.setState({ scan: "scanning" });
-  try {
-    await source.unlockSession();
-  } catch (e) {
-    if (!cancelled) await showResult("failed");
-    if (!isCancelled(e)) toast.error(`Unlock failed: ${String((e as { message?: string })?.message ?? e)}`);
-    return false;
-  }
-  await useSession.getState().refresh();
-  if (cancelled) return false;
-  await showResult("success");
-  return true;
-}
-
-async function showResult(scan: ScanState) {
-  useSession.setState({ scan });
-  await wait(RESULT_HOLD_MS);
-  useSession.setState({ scan: null });
-}
 
 /** Loads mode + lock state from the started source and follows its lock events. Returns unsubscribe. */
 export function attachSession(): () => void {

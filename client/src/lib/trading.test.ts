@@ -19,7 +19,55 @@ import {
   tpslTrigger,
   validateTpsl,
   wireTpsl,
+  floorToStep,
+  fundsError,
+  isOnStep,
+  leverageError,
+  priceError,
+  sizeError,
 } from "./trading";
+
+test("isOnStep / floorToStep: whole steps with float slack", () => {
+  expect(isOnStep(0.3, 0.1)).toBe(true);
+  expect(isOnStep(97120.5, 0.5)).toBe(true);
+  expect(isOnStep(97120.3, 0.5)).toBe(false);
+  expect(isOnStep(123456.78, 0.01)).toBe(true);
+  expect(floorToStep(1.239, 0.01)).toBe(1.23);
+  expect(floorToStep(0.3, 0.1)).toBe(0.3);
+});
+
+test("sizeError: minimum, then lot multiple when the lot is known", () => {
+  const ctx = { minOrder: 0.01, lot: 0.01, symbol: "SOL" };
+  expect(sizeError(1.25, ctx)).toBeNull();
+  expect(sizeError(0.005, ctx)).toBe("Minimum 0.01 SOL");
+  expect(sizeError(1.5, { ...ctx, lot: 1, minOrder: 1 })).toBe("Size must be a multiple of 1");
+  expect(sizeError(1.234567, { ...ctx, lot: undefined })).toBeNull();
+});
+
+test("priceError: positive and on tick", () => {
+  expect(priceError(97120.5, 0.5)).toBeNull();
+  expect(priceError(0, 0.5)).toBe("Price must be above 0");
+  expect(priceError(97120.3, 0.5, "Limit price")).toBe("Limit price must be a multiple of 0.5");
+});
+
+test("fundsError: amount shape, decimals, minimum, available", () => {
+  const usdc = { asset: "USDC", decimals: 6, min: 1, available: 50 };
+  expect(fundsError("10.5", usdc)).toBeNull();
+  expect(fundsError("", usdc)).toBe("Enter an amount");
+  expect(fundsError("0", usdc)).toBe("Enter an amount");
+  expect(fundsError("5.", usdc)).toBe("Enter an amount");
+  expect(fundsError("1.1234567", usdc)).toBe("USDC allows 6 decimals");
+  expect(fundsError("0.5", usdc)).toBe("Minimum 1 USDC");
+  expect(fundsError("51", usdc)).toBe("Exceeds available");
+  expect(fundsError("51", { ...usdc, available: undefined })).toBeNull();
+});
+
+test("leverageError: 1x to market max", () => {
+  expect(leverageError(5, 10)).toBeNull();
+  expect(leverageError(5, undefined)).toBeNull();
+  expect(leverageError(20, 10)).toBe("Max leverage on this market is 10x");
+  expect(leverageError(0, 10)).toBe("Leverage must be at least 1x");
+});
 
 test("tpslTrigger: % from entry by side", () => {
   expect(tpslTrigger(100, 5, "long", "tp")).toBeCloseTo(105);

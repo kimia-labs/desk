@@ -58,7 +58,47 @@ const load = <T>(key: string, fallback: T): T => {
     return fallback;
   }
 };
-let wallet = load<WalletStatus>("mock:wallet", { kind: "none" });
+type MockWallet = Omit<WalletStatus, "storage" | "passwordSet" | "touchId">;
+let wallet = load<MockWallet>("mock:wallet", { kind: "none" });
+// mock only: the "encrypted file". Rust never stores the password.
+let vault = load<{ password: string | null; touchId: boolean }>("mock:vault", { password: null, touchId: false });
+const EMPTY_PASSWORD = "password can't be empty";
+const statusOf = (w: MockWallet): WalletStatus => ({
+  ...w,
+  storage: "file",
+  passwordSet: vault.password !== null,
+  touchId: vault.touchId,
+});
+const saveVault = (v: typeof vault) => {
+  vault = v;
+  localStorage.setItem("mock:vault", JSON.stringify(v));
+};
+/** Like Rust `ready_file`: the first wallet sets the password, later ones must match it. */
+function readyVault(password: string, touchId: boolean) {
+  if (vault.password === null) {
+    if (!password) fail("signer", EMPTY_PASSWORD);
+    saveVault({ password, touchId });
+  } else if (password !== vault.password) {
+    fail("signer", "wrong password");
+  }
+}
+/** Touch ID (no password) only if it is on; else the password must match. */
+function checkAuth(password?: string) {
+  if (password === undefined) {
+    if (!vault.touchId) fail("signer", "password required");
+  } else if (password !== vault.password) {
+    fail("signer", "wrong password");
+  }
+}
+let approvalUntil = 0;
+/** Like Rust: deposit / withdraw / venue setup need Touch ID, or a fresh confirmSensitive (single use). */
+function requireApproval() {
+  if (vault.touchId) return;
+  const ok = Date.now() < approvalUntil;
+  approvalUntil = 0;
+  if (!ok) fail("signer", "password required");
+}
+const PHRASE_WORDS = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse", "access", "accident"];
 let security = load<SecurityMode>("mock:security", { mode: "session", minutes: 30 });
 // an old saved "window" pref reads as a session (the Rust side does the same)
 if ((security.mode as string) === "window") security = { mode: "session", minutes: 30 };
@@ -71,10 +111,10 @@ function lockMockSession() {
   session = { unlocked: false, lastActive: 0 };
   if (was) sessionLockListeners.forEach((cb) => cb());
 }
-const setMockWallet = (w: WalletStatus) => {
+const setMockWallet = (w: MockWallet): WalletStatus => {
   wallet = w;
   localStorage.setItem("mock:wallet", JSON.stringify(w));
-  return w;
+  return statusOf(w);
 };
 
 // ---- market state ----
@@ -807,39 +847,65 @@ export const mockSource: DataSource = {
   },
 
   async walletStatus() {
-    return wallet;
+    return statusOf(wallet);
   },
-  async walletCreate() {
+  async walletCreate(password, touchId) {
     // like Rust: a disconnected wallet is reconnected, never replaced
     if (wallet.kind === "none" && wallet.saved) {
-      return setMockWallet({ kind: wallet.savedKind ?? "key", pubkey: wallet.saved });
+      return { status: setMockWallet({ kind: wallet.savedKind ?? "key", pubkey: wallet.saved }) };
     }
-    if (wallet.kind !== "none") return wallet;
-    return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
+    if (wallet.kind !== "none") return { status: statusOf(wallet) };
+    readyVault(password, touchId);
+    const phrase = PHRASE_WORDS.map(() => PHRASE_WORDS[Math.floor(Math.random() * PHRASE_WORDS.length)]).join(" ");
+    return { status: setMockWallet({ kind: "key", pubkey: randomBase58(44) }), phrase };
   },
   async walletDisconnect() {
-    if (wallet.kind === "none") return wallet;
+    if (wallet.kind === "none") return statusOf(wallet);
     return setMockWallet({ kind: "none", saved: wallet.pubkey, savedKind: wallet.kind });
   },
-  async walletImport(secret) {
+  async walletImport(secret, password, touchId) {
     const s = secret.trim();
     const words = s.split(/\s+/);
-    if (words.length !== 12 && words.length !== 24 && !/^[1-9A-HJ-NP-Za-km-z]{64,88}$/.test(s)) {
-      fail("rejected", "Enter a 12 or 24 word seed phrase, or a base58 secret key.");
+    if (words.length !== 12 && words.length !== 24 && !/^[1-9A-HJ-NP-Za-km-z]{43,88}$/.test(s)) {
+      fail("rejected", "Enter a 12 or 24 word seed phrase, or a base58 private key.");
     }
+    if (wallet.kind !== "none") fail("signer", 'key "main" exists; delete it first');
+    readyVault(password, touchId);
     return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
   },
   async walletWatch(pubkey) {
     if (!PUBKEY_RE.test(pubkey.trim())) fail("rejected", "That isn't a valid Solana public key.");
     return setMockWallet({ kind: "watch_only", pubkey: pubkey.trim() });
   },
-  async walletExport() {
-    // like Rust: a disconnected key is still in the Keychain, so it exports
+  async walletExport(password) {
+    // like Rust: a disconnected key is still stored, so it exports
     if (wallet.savedKind !== "key") requireSigner();
+    checkAuth(password);
     return randomBase58(88);
   },
-  async walletDelete() {
+  async walletDelete(password) {
+    if (wallet.kind === "key") checkAuth(password);
+    saveVault({ password: null, touchId: false });
+    lockMockSession();
     return setMockWallet({ kind: "none" });
+  },
+  async walletBalances() {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    await sleep(200);
+    return { sol: 1.2345, usdc: 250.5 };
+  },
+  async walletChangePassword(oldPassword, newPassword) {
+    checkAuth(oldPassword);
+    if (!newPassword) fail("signer", EMPTY_PASSWORD);
+    saveVault({ ...vault, password: newPassword });
+  },
+  async walletSetTouchId(enabled, password) {
+    checkAuth(password);
+    saveVault({ ...vault, touchId: enabled });
+    return statusOf(wallet);
+  },
+  async walletMigrate() {
+    return fail("signer", "wallet is already in the encrypted file");
   },
 
   async securityGet() {
@@ -850,10 +916,16 @@ export const mockSource: DataSource = {
     localStorage.setItem("mock:security", JSON.stringify(mode));
     lockMockSession();
   },
-  async unlockSession() {
+  async unlockSession(password) {
     if (security.mode !== "session" || session.unlocked || wallet.kind !== "key") return;
     await sleep(600);
+    checkAuth(password);
     session = { unlocked: true, lastActive: Date.now() };
+  },
+  async confirmSensitive(password) {
+    requireSigner();
+    checkAuth(password);
+    approvalUntil = Date.now() + 60_000;
   },
   async lockSession() {
     lockMockSession();
@@ -874,10 +946,12 @@ export const mockSource: DataSource = {
 
   async phoenixRegister() {
     requireSigner();
+    requireApproval();
     await sleep(800);
   },
   async phoenixFunds(direction, asset, amount) {
     requireSigner();
+    requireApproval();
     await sleep(800);
     // shortcut: mock values SOL at $1; only the balance moving matters here
     const delta = (direction === "deposit" ? 1 : -1) * Number(amount) - (asset === "USDC" && direction === "withdraw" ? 0.5 : 0);
@@ -887,6 +961,7 @@ export const mockSource: DataSource = {
   },
   async pacificaBindAgent() {
     requireSigner();
+    requireApproval();
     await sleep(800);
     setMockWallet({ ...wallet, pacificaAgent: randomBase58(44) });
   },
@@ -897,6 +972,7 @@ export const mockSource: DataSource = {
   },
   async pacificaWithdraw(amount) {
     requireSigner();
+    requireApproval();
     await sleep(800);
     const usd = Number(amount);
     if (!(usd >= 1)) fail("rejected", "Minimum withdraw is 1 USDC");

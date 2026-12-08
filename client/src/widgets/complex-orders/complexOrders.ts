@@ -5,7 +5,10 @@ import {
   TAKER_FEE,
   decimal,
   insufficient,
+  leverageError,
   marginFor,
+  priceError,
+  sizeError,
   stepDecimals,
   validateTpsl,
   wireTpsl,
@@ -43,7 +46,7 @@ export const EMPTY_BRACKET: BracketDraft = {
 const DEFAULT_LOT = 0.01;
 const SIZE_DECIMALS_WITHOUT_LOT = 6;
 
-type Sizing = Pick<Market, "symbol" | "tick" | "lot" | "decimals" | "minSize">;
+type Sizing = Pick<Market, "symbol" | "tick" | "lot" | "decimals" | "minSize" | "maxLeverage">;
 
 export type BracketContext = {
   market: Sizing;
@@ -74,9 +77,12 @@ export function bracketError(draft: BracketDraft, ctx: BracketContext): string |
   const q = bracketQuote(draft, ctx);
   const minOrder = Math.max(ctx.market.lot ?? DEFAULT_LOT, ctx.market.minSize ?? 0);
   if (draft.entryType === "limit" && !(q.entry > 0)) return "Enter a limit price";
+  const limitProblem = draft.entryType === "limit" ? priceError(q.entry, ctx.market.tick, "Limit price") : null;
+  if (limitProblem) return limitProblem;
   if (!(q.entry > 0)) return "Waiting for a price";
   if (!(q.size > 0)) return "Enter a size";
-  if (q.size < minOrder) return `Minimum ${minOrder} ${ctx.market.symbol}`;
+  const sizeProblem = sizeError(q.size, { minOrder, lot: ctx.market.lot, symbol: ctx.market.symbol }) ?? leverageError(draft.leverage, ctx.market.maxLeverage);
+  if (sizeProblem) return sizeProblem;
   const legs = bracketLegs(draft);
   if (!legs.takeProfit) return "Enter a take profit";
   if (!legs.stopLoss) return "Enter a stop loss";

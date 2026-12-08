@@ -1,36 +1,31 @@
-import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { source } from "@/data/source";
+import { usesTouchId } from "@/lib/walletAuth";
 import type { SecurityMode } from "@/model";
+import { useAccount } from "@/store/account";
 import { useSession } from "@/store/session";
-import { FingerprintScan, type ScanState } from "./FingerprintScan";
-
-const STATUS: Record<ScanState, string> = {
-  scanning: "Touch the sensor to unlock",
-  success: "Unlocked",
-  failed: "Not unlocked",
-};
+import { AuthPrompt } from "./AuthPrompt";
 
 function lockRule(mode: SecurityMode) {
   if (mode.mode !== "session" || mode.minutes === null) return "Trades sign without asking until you quit Desk.";
   return `Trades sign without asking until ${mode.minutes} min with no activity.`;
 }
 
-/** Session unlock: one Touch ID, animated; the desktop signer shows the system prompt alongside. */
+const finishUnlock = (ok: boolean) => void useSession.getState().finishUnlock(ok);
+
+/** Session unlock: Touch ID first when it's on (the desktop shows the system prompt alongside), else the password. */
 export function UnlockDialog() {
-  const scan = useSession((s) => s.scan);
+  const isOpen = useSession((s) => s.isUnlocking);
   const mode = useSession((s) => s.mode);
+  const canUseTouchId = useAccount((s) => usesTouchId(s.wallet));
   return (
-    <Dialog open={scan !== null} onOpenChange={(open) => !open && useSession.getState().cancelUnlock()}>
+    <Dialog open={isOpen} onOpenChange={(open) => !open && finishUnlock(false)}>
       <DialogContent showCloseButton={false} className="flex w-80 flex-col items-center gap-4 pt-7 text-center">
-        <FingerprintScan state={scan ?? "success"} />
         <DialogTitle className="text-[15px]">Unlock trading</DialogTitle>
         <DialogDescription className="text-[12px]">{lockRule(mode)}</DialogDescription>
-        <p role="status" className="text-[11px] text-muted-foreground">
-          {STATUS[scan ?? "success"]}
-        </p>
-        <Button variant="ghost" size="sm" disabled={scan !== "scanning"} onClick={() => useSession.getState().cancelUnlock()}>
-          Cancel
-        </Button>
+        {isOpen && (
+          <AuthPrompt canUseTouchId={canUseTouchId} run={(password) => source.unlockSession(password)} onDone={finishUnlock} submitLabel="Unlock" />
+        )}
       </DialogContent>
     </Dialog>
   );

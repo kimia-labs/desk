@@ -18,7 +18,8 @@ import { TradingHotkeyConfirm } from "@/shell/tradingHotkeys";
 import { CommandPalette } from "@/overlays/CommandPalette";
 import { Onboarding } from "@/overlays/Onboarding";
 import { SettingsModal } from "@/overlays/settings/SettingsModal";
-import { TouchIdDialog } from "@/overlays/TouchIdDialog";
+import { SensitiveConfirmDialog } from "@/overlays/touchId/SensitiveConfirmDialog";
+import { MigrationBanner } from "@/shell/MigrationBanner";
 import { UnlockDialog } from "@/overlays/touchId/UnlockDialog";
 import { useSessionActivity } from "@/lib/useSessionActivity";
 import { WidgetPalette } from "@/overlays/WidgetPalette";
@@ -102,6 +103,7 @@ export default function App() {
           <div data-tauri-drag-region className="shrink-0 pr-4 pl-[100px]">
             <TopNav onCloseBoard={requestCloseBoard} />
           </div>
+          <MigrationBanner />
           <div className="min-h-0 flex-1 px-2 pb-2">
             <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-window bg-surface p-2">
               {view === "portfolio" ? <PortfolioPage onBack={showBoard} /> : <Board />}
@@ -113,7 +115,7 @@ export default function App() {
         <WidgetPalette />
         <SettingsModal />
         <Onboarding />
-        <TouchIdDialog />
+        <SensitiveConfirmDialog />
         <UnlockDialog />
         <TradingHotkeyConfirm />
         <Toaster position="bottom-right" duration={4000} />

@@ -3,9 +3,13 @@ import { formatNumber } from "@/lib/format";
 import type { Rung } from "@/lib/trading";
 import { CheckField, NumberField, Segmented } from "./fields";
 import { RANGE_PRESETS_PCT, type AdvancedDraft, type ClickSide, type TicketType } from "./orderTypes";
+import { PCT_DECIMALS } from "./TpslSection";
 
 type Patch = (patch: Partial<AdvancedDraft>) => void;
-type Props = { id: string; type: TicketType; draft: AdvancedDraft; onChange: Patch };
+type Props = { id: string; type: TicketType; draft: AdvancedDraft; onChange: Patch; /** tick decimals */ priceDecimals: number };
+
+const COUNT_DECIMALS = 0;
+const SKEW_DECIMALS = 2;
 
 const SHAPES: { value: Shape; label: string }[] = [
   { value: "linear", label: "Linear" },
@@ -39,7 +43,7 @@ export function AdvancedFields(p: Props) {
     case "swarm":
       return (
         <div className="grid grid-cols-2 items-end gap-2">
-          <NumberField id={`${p.id}-lots`} label="Lots" value={p.draft.lots} onChange={(lots) => p.onChange({ lots })} />
+          <NumberField id={`${p.id}-lots`} label="Lots" decimals={COUNT_DECIMALS} value={p.draft.lots} onChange={(lots) => p.onChange({ lots })} />
           <CheckField id={`${p.id}-irregular`} label="Irregular sizes" checked={p.draft.irregular} onChange={(irregular) => p.onChange({ irregular })} />
         </div>
       );
@@ -51,11 +55,11 @@ export function AdvancedFields(p: Props) {
   }
 }
 
-function StopFields({ id, type, draft, onChange }: Props) {
+function StopFields({ id, type, draft, onChange, priceDecimals }: Props) {
   return (
     <div className="grid grid-cols-2 gap-2">
-      <NumberField id={`${id}-trigger`} label="Trigger price (last)" value={draft.trigger} onChange={(trigger) => onChange({ trigger })} />
-      {type === "stop_limit" ? <NumberField id={`${id}-stop-limit`} label="Limit price" value={draft.stopLimit} onChange={(stopLimit) => onChange({ stopLimit })} /> : null}
+      <NumberField id={`${id}-trigger`} label="Trigger price (last)" decimals={priceDecimals} value={draft.trigger} onChange={(trigger) => onChange({ trigger })} />
+      {type === "stop_limit" ? <NumberField id={`${id}-stop-limit`} label="Limit price" decimals={priceDecimals} value={draft.stopLimit} onChange={(stopLimit) => onChange({ stopLimit })} /> : null}
     </div>
   );
 }
@@ -72,7 +76,7 @@ function ClickFields({ draft, onChange }: Props) {
 function ChaseToField({ id, draft, onChange }: Pick<Props, "id" | "draft" | "onChange">) {
   return (
     <div className="grid grid-cols-2 items-end gap-2">
-      {draft.untilFill ? <span /> : <NumberField id={`${id}-chase-to`} label="Chase to" value={draft.chaseToPct} onChange={(chaseToPct) => onChange({ chaseToPct })} suffix="%" />}
+      {draft.untilFill ? <span /> : <NumberField id={`${id}-chase-to`} label="Chase to" decimals={PCT_DECIMALS} value={draft.chaseToPct} onChange={(chaseToPct) => onChange({ chaseToPct })} suffix="%" />}
       <CheckField id={`${id}-until-fill`} label="Until filled" checked={draft.untilFill} onChange={(untilFill) => onChange({ untilFill })} />
     </div>
   );
@@ -82,7 +86,7 @@ function ChaseFields(p: Props) {
   return (
     <div className="flex flex-col gap-2">
       <ChaseToField {...p} />
-      <NumberField id={`${p.id}-timeout`} label="Timeout (optional)" placeholder="None" value={p.draft.chaseTimeoutSecs} onChange={(chaseTimeoutSecs) => p.onChange({ chaseTimeoutSecs })} suffix="s" />
+      <NumberField id={`${p.id}-timeout`} label="Timeout (optional)" placeholder="None" decimals={COUNT_DECIMALS} value={p.draft.chaseTimeoutSecs} onChange={(chaseTimeoutSecs) => p.onChange({ chaseTimeoutSecs })} suffix="s" />
     </div>
   );
 }
@@ -92,7 +96,7 @@ function ScheduleFields(p: Props) {
   return (
     <div className="flex flex-col gap-2">
       <div className="grid grid-cols-2 gap-2">
-        <NumberField id={`${id}-lots`} label="Slices" value={draft.lots} onChange={(lots) => onChange({ lots })} />
+        <NumberField id={`${id}-lots`} label="Slices" decimals={COUNT_DECIMALS} value={draft.lots} onChange={(lots) => onChange({ lots })} />
         <NumberField id={`${id}-minutes`} label="Duration" value={draft.minutes} onChange={(minutes) => onChange({ minutes })} suffix="min" />
       </div>
       <div className="flex flex-wrap gap-x-4 gap-y-2">
@@ -101,7 +105,7 @@ function ScheduleFields(p: Props) {
       </div>
       {type === "chase_twap" ? (
         <>
-          <NumberField id={`${id}-chase-pct`} label="Chase duration (% of interval)" value={draft.chasePct} onChange={(chasePct) => onChange({ chasePct })} suffix="%" />
+          <NumberField id={`${id}-chase-pct`} label="Chase duration (% of interval)" decimals={COUNT_DECIMALS} value={draft.chasePct} onChange={(chasePct) => onChange({ chasePct })} suffix="%" />
           <Segmented label="When a chase runs out" value={draft.fallback} onChange={(v) => onChange({ fallback: v as AdvancedDraft["fallback"] })} items={FALLBACKS} />
           <ChaseToField {...p} />
         </>
@@ -110,20 +114,20 @@ function ScheduleFields(p: Props) {
   );
 }
 
-function LadderFields({ id, type, draft, onChange }: Props) {
+function LadderFields({ id, type, draft, onChange, priceDecimals }: Props) {
   return (
     <div className="flex flex-col gap-2">
-      <NumberField id={`${id}-orders`} label="Orders" value={draft.lots} onChange={(lots) => onChange({ lots })} />
+      <NumberField id={`${id}-orders`} label="Orders" decimals={COUNT_DECIMALS} value={draft.lots} onChange={(lots) => onChange({ lots })} />
       {type === "scale" ? (
         <div className="grid grid-cols-2 gap-2">
-          <NumberField id={`${id}-price-a`} label="From price" value={draft.priceA} onChange={(priceA) => onChange({ priceA })} />
-          <NumberField id={`${id}-price-b`} label="To price" value={draft.priceB} onChange={(priceB) => onChange({ priceB })} />
+          <NumberField id={`${id}-price-a`} label="From price" decimals={priceDecimals} value={draft.priceA} onChange={(priceA) => onChange({ priceA })} />
+          <NumberField id={`${id}-price-b`} label="To price" decimals={priceDecimals} value={draft.priceB} onChange={(priceB) => onChange({ priceB })} />
         </div>
       ) : (
         <>
           <div className="grid grid-cols-2 gap-2">
-            <NumberField id={`${id}-offset`} label="Quote offset" value={draft.offsetPct} onChange={(offsetPct) => onChange({ offsetPct })} suffix="%" />
-            <NumberField id={`${id}-range`} label="Percent range" value={draft.rangePct} onChange={(rangePct) => onChange({ rangePct })} suffix="%" />
+            <NumberField id={`${id}-offset`} label="Quote offset" decimals={PCT_DECIMALS} value={draft.offsetPct} onChange={(offsetPct) => onChange({ offsetPct })} suffix="%" />
+            <NumberField id={`${id}-range`} label="Percent range" decimals={PCT_DECIMALS} value={draft.rangePct} onChange={(rangePct) => onChange({ rangePct })} suffix="%" />
           </div>
           <div className="grid grid-cols-4 gap-1">
             {RANGE_PRESETS_PCT.map((pct) => (
@@ -152,7 +156,7 @@ function CurveField({ id, label, shape, skew, onChange }: { id: string; label: s
       <span className="text-[11px] text-muted-foreground">{label}</span>
       <div className="grid grid-cols-[1fr_5rem] items-end gap-2">
         <Segmented label={label} value={shape} onChange={(v) => onChange(v as Shape, skew)} items={SHAPES} />
-        {shape === "linear" ? <span /> : <NumberField id={`${id}-skew`} label="Skew 0–1" value={skew} onChange={(s) => onChange(shape, s)} />}
+        {shape === "linear" ? <span /> : <NumberField id={`${id}-skew`} label="Skew 0–1" decimals={SKEW_DECIMALS} value={skew} onChange={(s) => onChange(shape, s)} />}
       </div>
     </div>
   );

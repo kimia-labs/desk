@@ -1,31 +1,22 @@
 import { isDesktopSource, source } from "@/data/source";
+import { confirmSensitive } from "@/lib/sensitive";
+import { usesTouchId } from "@/lib/walletAuth";
+import { canTrade, useAccount } from "@/store/account";
 import { useSession } from "@/store/session";
-import { useUi } from "@/store/ui";
 
 /**
  * Gate before signing. Resolves true when the action may go ahead.
- * - Trades in session mode: one Touch ID unlocks the session, later trades pass straight through.
- * - Trades in every-trade mode, and `always` actions (withdraw, approve, export): Touch ID each time.
- * The desktop signer shows the real Touch ID itself for per-action prompts, so only the browser
- * mock shows TouchIdDialog for those.
+ * - Trades in session mode: one unlock (Touch ID or password), later trades pass straight through.
+ * - Trades in every-trade mode, and `always` actions (withdraw, approve, claim): fresh proof each time.
+ *   The desktop signer shows the native Touch ID itself when it's on; otherwise the confirm dialog
+ *   gets the password (or mock Touch ID) and grants a single-use approval.
  */
 export function authorize(reason: string, { always = false } = {}): Promise<boolean> {
+  const { wallet } = useAccount.getState();
+  // nothing to unlock or approve: the signer rejects watch-only / no wallet itself
+  if (!canTrade(wallet)) return Promise.resolve(true);
   const isSessionTrade = !always && useSession.getState().mode.mode === "session";
   if (isSessionTrade) return useSession.getState().ensureUnlocked();
-  if (isDesktopSource(source)) return Promise.resolve(true);
-  return mockTouchId(reason);
-}
-
-function mockTouchId(reason: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    useUi.getState().set({
-      touchIdRequest: {
-        reason,
-        resolve: (ok) => {
-          useUi.getState().set({ touchIdRequest: null });
-          resolve(ok);
-        },
-      },
-    });
-  });
+  if (isDesktopSource(source) && usesTouchId(wallet)) return Promise.resolve(true);
+  return confirmSensitive(reason);
 }

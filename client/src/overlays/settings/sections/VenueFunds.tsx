@@ -1,25 +1,35 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { NumericInput } from "@/components/ui/numeric-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { fundsError } from "@/lib/trading";
 import { PHOENIX_FUNDS_NOTE, movePhoenixFunds, withdrawPacifica, type FundsAsset } from "@/lib/venueSetup";
+import type { Venue } from "@/model";
+import { useAccount } from "@/store/account";
 
 export type FundsDirection = "deposit" | "withdraw";
 
-const AMOUNT_RE = /^\d+(\.\d+)?$/;
-const PACIFICA_AMOUNT_RE = /^\d+(\.\d{1,6})?$/;
+const ASSET_DECIMALS: Record<FundsAsset, number> = { USDC: 6, SOL: 9 };
 const PACIFICA_MIN_WITHDRAW = 1;
 
-/** Phoenix deposit/withdraw: amount, fee note, confirm → Touch ID (always) → toast with tx link. */
+const useAvailableUsd = (venue: Venue) => useAccount((s) => s.desk?.venues.find((v) => v.venue === venue)?.availableUsd);
+
+/** Empty field keeps the plain verb; anything typed shows why it can't go yet. */
+const buttonLabel = (amount: string, reason: string | null, verb: string) => (amount !== "" && reason) || verb;
+
+/** Phoenix deposit/withdraw: amount, fee note, confirm → Touch ID or password (always) → toast with tx link. */
 export function PhoenixFundsDialog({ direction, onClose }: { direction: FundsDirection | null; onClose: () => void }) {
   const [asset, setAsset] = useState<FundsAsset>("USDC");
   const [amount, setAmount] = useState("");
   const [isPending, setPending] = useState(false);
-  const isValid = AMOUNT_RE.test(amount) && Number(amount) > 0;
+  const availableUsd = useAvailableUsd("phoenix");
   const isWithdraw = direction === "withdraw";
+  // wallet balances aren't tracked: deposits (and SOL withdrawals) leave the check to the chain
+  const available = isWithdraw && asset === "USDC" ? availableUsd : undefined;
+  const reason = fundsError(amount, { asset, decimals: ASSET_DECIMALS[asset], available });
   const submit = async () => {
-    if (!direction || !isValid || isPending) return;
+    if (!direction || reason || isPending) return;
     setPending(true);
     const ok = await movePhoenixFunds(direction, asset, amount);
     setPending(false);
@@ -35,7 +45,7 @@ export function PhoenixFundsDialog({ direction, onClose }: { direction: FundsDir
           <DialogDescription>{PHOENIX_FUNDS_NOTE}</DialogDescription>
         </DialogHeader>
         <div className="flex gap-2">
-          <Input inputMode="decimal" placeholder="Amount" aria-label="Amount" value={amount} onChange={(e) => setAmount(e.target.value.trim())} />
+          <NumericInput decimals={ASSET_DECIMALS[asset]} placeholder="Amount" aria-label="Amount" value={amount} onChange={setAmount} />
           <Select value={asset} onValueChange={(v) => setAsset(v as FundsAsset)}>
             <SelectTrigger className="w-24" aria-label="Asset"><SelectValue /></SelectTrigger>
             <SelectContent>
@@ -46,8 +56,8 @@ export function PhoenixFundsDialog({ direction, onClose }: { direction: FundsDir
         </div>
         <DialogFooter>
           <Button variant="ghost" disabled={isPending} onClick={onClose}>Cancel</Button>
-          <Button disabled={!isValid || isPending} onClick={submit}>
-            {isPending ? "Signing…" : isWithdraw ? "Withdraw" : "Deposit"}
+          <Button disabled={reason !== null || isPending} onClick={submit}>
+            {isPending ? "Signing…" : buttonLabel(amount, reason, isWithdraw ? "Withdraw" : "Deposit")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -55,11 +65,12 @@ export function PhoenixFundsDialog({ direction, onClose }: { direction: FundsDir
   );
 }
 
-/** Pacifica USDC withdraw to the main wallet ($1 fee, Touch ID every time). */
+/** Pacifica USDC withdraw to the main wallet ($1 fee, Touch ID or password every time). */
 export function PacificaWithdrawForm({ disabled }: { disabled: boolean }) {
   const [amount, setAmount] = useState("");
   const [isRunning, setRunning] = useState(false);
-  const isValid = PACIFICA_AMOUNT_RE.test(amount) && Number(amount) >= PACIFICA_MIN_WITHDRAW;
+  const available = useAvailableUsd("pacifica");
+  const reason = fundsError(amount, { asset: "USDC", decimals: ASSET_DECIMALS.USDC, min: PACIFICA_MIN_WITHDRAW, available });
   const submit = async () => {
     setRunning(true);
     if (await withdrawPacifica(amount)) setAmount("");
@@ -70,20 +81,20 @@ export function PacificaWithdrawForm({ disabled }: { disabled: boolean }) {
       className="flex gap-1.5"
       onSubmit={(e) => {
         e.preventDefault();
-        if (isValid) void submit();
+        if (!reason) void submit();
       }}
     >
-      <Input
+      <NumericInput
+        decimals={ASSET_DECIMALS.USDC}
         value={amount}
-        onChange={(e) => setAmount(e.target.value.trim())}
+        onChange={setAmount}
         placeholder="USDC"
-        inputMode="decimal"
         aria-label="Withdraw amount (USDC)"
         className="w-24"
         disabled={disabled || isRunning}
       />
-      <Button type="submit" variant="secondary" size="sm" disabled={disabled || isRunning || !isValid}>
-        Withdraw
+      <Button type="submit" variant="secondary" size="sm" disabled={disabled || isRunning || reason !== null}>
+        {buttonLabel(amount, reason, "Withdraw")}
       </Button>
     </form>
   );

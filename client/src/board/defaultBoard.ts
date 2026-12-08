@@ -1,5 +1,5 @@
 import { newId, type Board, type GridItem, type LinkColor, type WidgetInstance, type WidgetType } from "@/store/boards";
-import { REGISTRY } from "@/widgets/registry";
+import { CATALOG, REGISTRY } from "@/widgets/registry";
 
 // UI.md §5. Read-only template: every call returns a fresh editable copy.
 // No market-header: the chart shows those stats as an overlay strip (C0).
@@ -26,6 +26,26 @@ export function createDefaultBoard(name = "Default"): Board {
     widgets.push(widget);
     layout.push({ i: widget.id, ...pos });
   }
+  return { id: newId("board"), name, widgets, layout };
+}
+
+const ALL_COLS = 3;
+const ALL_W = 12 / ALL_COLS;
+const ALL_H = 10;
+/** Not market-driven: left unlinked so they don't follow the red group. */
+const UNLINKED: WidgetType[] = ["event-card", "event-explorer", "calendar"];
+
+/** Every built widget (catalog order), 3 per row, market widgets on the red link group. */
+export function createAllWidgetsBoard(name = "All widgets"): Board {
+  const types = CATALOG.filter((c) => REGISTRY[c.type]);
+  const widgets: WidgetInstance[] = [];
+  const layout: GridItem[] = [];
+  types.forEach(({ type, group }, n) => {
+    const linked = group !== "Your activity" && !UNLINKED.includes(type);
+    const widget = createWidget(type, linked ? "red" : "none");
+    widgets.push(widget);
+    layout.push({ i: widget.id, x: (n % ALL_COLS) * ALL_W, y: Math.floor(n / ALL_COLS) * ALL_H, w: ALL_W, h: ALL_H });
+  });
   return { id: newId("board"), name, widgets, layout };
 }
 

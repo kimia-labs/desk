@@ -46,7 +46,6 @@ export type DesignerRequest =
   | { kind: "discard" };
 export type DesignerCommand = DesignerRequest & { ticketId: string; nonce: number };
 
-type TouchIdRequest ={ reason: string; resolve: (ok: boolean) => void };
 
 /** What a venue said it won't do for us this session (from order errors). */
 export type VenueGate = "geo_blocked" | "not_onboarded" | "beta_required";
@@ -66,7 +65,6 @@ type UiStore = {
   /** section Settings opens on */
   settingsSection: SettingsSectionId;
   ticketIntent: TicketIntent | null;
-  touchIdRequest: TouchIdRequest | null;
   venueGates: Partial<Record<Venue, VenueGate>>;
   set: (patch: Partial<Omit<UiStore, "set" | "sendTicketIntent" | "sendDesignerCommand" | "setVenueGate">>) => void;
   sendTicketIntent: (intent: Omit<TicketIntent, "nonce">) => void;
@@ -84,7 +82,6 @@ export const useUi = create<UiStore>()((set) => ({
   settingsOpen: false,
   settingsSection: "general",
   ticketIntent: null,
-  touchIdRequest: null,
   venueGates: {},
   set: (patch) => set(patch),
   sendTicketIntent: (intent) => set({ ticketIntent: { ...intent, nonce: Date.now() } }),

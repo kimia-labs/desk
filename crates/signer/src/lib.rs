@@ -8,11 +8,17 @@
 //!   (`touch` or a signature); `None` = until quit.
 //! - `TouchIdMode::EveryTrade`: every signature prompts.
 //! - `Approve` / `Deposit` / `Withdraw` and `export` always prompt and never unlock a session.
+//!   With a password-only wallet the UI calls `Keystore::confirm` first: one single-use
+//!   approval for the next such signature, valid `APPROVAL_TTL`.
 //! - `Keystore::lock()` wipes every unlocked key. The app calls it on sleep, screen lock and quit.
+//!
+//! Storage: `FileVault` (encrypted `wallet.vault`, password or Touch ID) for new wallets;
+//! `KeychainVault` for wallets made before it, until the user moves them (`migrate_into`).
 
 mod import;
 #[cfg(target_os = "macos")]
 mod macos;
+mod vault_file;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -28,6 +34,7 @@ use zeroize::{Zeroize, Zeroizing};
 pub use import::{SOLANA_PATH, parse_secret, seed_from_base58, seed_from_mnemonic, slip10_ed25519};
 #[cfg(target_os = "macos")]
 pub use macos::{KeychainVault, Protection};
+pub use vault_file::{FileVault, PASSWORD_REQUIRED, check_password};
 
 /// Keychain service name for every item this crate writes.
 pub const SERVICE: &str = "Desk";
@@ -39,6 +46,8 @@ pub const PACIFICA_AGENT: &str = "pacifica_agent";
 pub const SESSION_KEYS: [&str; 2] = [MAIN, PACIFICA_AGENT];
 /// Default idle auto-lock.
 pub const DEFAULT_SESSION_MINUTES: u32 = 30;
+/// How long a `confirm` approval waits for its sensitive signature.
+pub const APPROVAL_TTL: Duration = Duration::from_secs(60);
 
 /// Secret value: zeroized on drop, `Debug` redacted. Read with `expose()`.
 pub struct Secret<T: Zeroize>(Zeroizing<T>);
@@ -122,6 +131,18 @@ pub trait Vault: Send + Sync {
     fn open_many(&self, blobs: &[&[u8]], reason: &str) -> Result<Vec<Secret<Vec<u8>>>> {
         blobs.iter().map(|b| self.open(b, reason)).collect()
     }
+    /// `open_many` with a typed password instead of a prompt. Only `FileVault` takes one.
+    fn open_many_with(
+        &self,
+        blobs: &[&[u8]],
+        reason: &str,
+        password: Option<&str>,
+    ) -> Result<Vec<Secret<Vec<u8>>>> {
+        if password.is_some() {
+            return Err(Error::Signer("this wallet has no password".into()));
+        }
+        self.open_many(blobs, reason)
+    }
     /// True if `blob` uses weaker protection than `seal` now gives (re-sealed after open).
     fn stale(&self, _blob: &[u8]) -> bool {
         false
@@ -173,6 +194,8 @@ struct State {
     /// Bumped by `lock` / `set_mode` / `delete` / idle lock so an in-flight prompt does not
     /// cache and a stale expiry thread stops.
     epoch: u64,
+    /// `confirm`: keys for the next sensitive signature, until the deadline. Single use.
+    approval: Option<(Instant, HashMap<String, SigningKey>)>,
 }
 
 impl State {
@@ -209,6 +232,7 @@ impl State {
     fn wipe(&mut self) -> bool {
         let had = !self.keys.is_empty();
         self.keys.clear();
+        self.approval = None;
         self.active = None;
         self.epoch += 1;
         had
@@ -327,9 +351,9 @@ impl Keystore {
         }
     }
 
-    /// One prompt loads every session key. Ok without a prompt when already unlocked, in
-    /// `EveryTrade` mode, or with no signing key stored (watch-only).
-    pub fn unlock(&self) -> Result<()> {
+    /// One prompt (or `password`) loads every session key. Ok without a prompt when already
+    /// unlocked, in `EveryTrade` mode, or with no signing key stored (watch-only).
+    pub fn unlock(&self, password: Option<&str>) -> Result<()> {
         let _p = guard(&self.0.prompt);
         let mode = {
             let mut s = guard(&self.0.state);
@@ -343,7 +367,56 @@ impl Keystore {
             self.touch();
             return Ok(());
         }
-        self.load_session(None, "unlock trading").map(drop)
+        self.load_session(None, "unlock trading", password)
+            .map(drop)
+    }
+
+    /// Proves the user is present (Touch ID or `password`) for the next `Approve` /
+    /// `Deposit` / `Withdraw` signature, within `APPROVAL_TTL`. Works in every mode.
+    pub fn confirm(&self, password: Option<&str>) -> Result<()> {
+        let _p = guard(&self.0.prompt);
+        let names = self.signable(SESSION_KEYS)?;
+        if names.is_empty() {
+            return Err(Error::Signer("no signing key stored".into()));
+        }
+        let keys = self.open_keys(&names, "confirm a sensitive action", password)?;
+        let deadline = self.0.clock.now().0 + APPROVAL_TTL;
+        guard(&self.0.state).approval = Some((deadline, keys.into_iter().collect()));
+        Ok(())
+    }
+
+    /// Takes the pending approval (single use). `None` if missing, expired or not for `name`.
+    fn take_approval(&self, name: &str) -> Option<SigningKey> {
+        let now = self.0.clock.now().0;
+        let (deadline, keys) = guard(&self.0.state).approval.take()?;
+        if now >= deadline {
+            return None;
+        }
+        keys.get(name).cloned()
+    }
+
+    fn signable<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<Vec<&'a str>> {
+        let mut out: Vec<&str> = Vec::new();
+        for n in names {
+            if !out.contains(&n) && self.can_sign(n)? {
+                out.push(n);
+            }
+        }
+        Ok(out)
+    }
+
+    fn open_keys(
+        &self,
+        names: &[&str],
+        why: &str,
+        password: Option<&str>,
+    ) -> Result<Vec<(String, SigningKey)>> {
+        let seeds = self.open_many(names, why, password)?;
+        Ok(names
+            .iter()
+            .zip(&seeds)
+            .map(|(n, seed)| ((*n).to_owned(), SigningKey::from_bytes(seed.expose())))
+            .collect())
     }
 
     /// User activity: restarts the idle timer while unlocked. Never prompts.
@@ -372,13 +445,13 @@ impl Keystore {
 
     /// Prompts once for every stored session key plus `extra`, caches them (if nothing
     /// changed meanwhile) and returns `extra`'s key. Caller holds `prompt`.
-    fn load_session(&self, extra: Option<&str>, why: &str) -> Result<Option<SigningKey>> {
-        let mut names: Vec<&str> = Vec::new();
-        for n in SESSION_KEYS.into_iter().chain(extra) {
-            if !names.contains(&n) && self.can_sign(n)? {
-                names.push(n);
-            }
-        }
+    fn load_session(
+        &self,
+        extra: Option<&str>,
+        why: &str,
+        password: Option<&str>,
+    ) -> Result<Option<SigningKey>> {
+        let names = self.signable(SESSION_KEYS.into_iter().chain(extra))?;
         if let Some(e) = extra
             && !names.contains(&e)
         {
@@ -388,12 +461,7 @@ impl Keystore {
             return Ok(None);
         }
         let epoch = guard(&self.0.state).epoch;
-        let seeds = self.open_many(&names, why)?;
-        let keys: Vec<(String, SigningKey)> = names
-            .iter()
-            .zip(&seeds)
-            .map(|(n, seed)| ((*n).to_owned(), SigningKey::from_bytes(seed.expose())))
-            .collect();
+        let keys = self.open_keys(&names, why, password)?;
         let wanted = extra.and_then(|e| keys.iter().find(|(n, _)| n == e).map(|(_, k)| k.clone()));
         let mut s = guard(&self.0.state);
         if s.epoch == epoch && matches!(s.mode, TouchIdMode::Session { .. }) {
@@ -413,6 +481,18 @@ impl Keystore {
         let mut seed = Seed::new([0u8; 32]);
         getrandom::fill(&mut seed.0[..]).map_err(|e| Error::Signer(format!("rng: {e}")))?;
         self.store(name, &seed)
+    }
+
+    /// New wallet from a fresh 12-word phrase (m/44'/501'/0'/0', Phantom-compatible). The
+    /// phrase is returned once for the user to write down; it is not stored.
+    pub fn create_with_phrase(&self, name: &str) -> Result<(Pubkey, Secret<String>)> {
+        let entropy = Zeroizing::new(vault_file::random::<16>()?);
+        let phrase = bip39::Mnemonic::from_entropy(&entropy[..])
+            .map_err(|e| Error::Signer(format!("phrase: {e}")))?
+            .to_string();
+        let phrase = Secret::new(phrase);
+        let pk = self.store(name, &seed_from_mnemonic(phrase.expose())?)?;
+        Ok((pk, phrase))
     }
 
     /// Base58 (64-byte keypair or 32-byte seed) or BIP39 phrase (m/44'/501'/0'/0').
@@ -485,10 +565,11 @@ impl Keystore {
         self.0.vault.exists(&format!("key:{name}"))
     }
 
-    /// Phantom-importable base58 64-byte keypair. Always prompts.
-    pub fn export(&self, name: &str) -> Result<Secret<String>> {
+    /// Phantom-importable base58 64-byte keypair. Always asks (Touch ID or `password`).
+    pub fn export(&self, name: &str, password: Option<&str>) -> Result<Secret<String>> {
         let _p = guard(&self.0.prompt);
-        let seed = self.open(name, &format!("EXPORT your {name} private key"))?;
+        let why = format!("EXPORT your {name} private key");
+        let seed = self.open_many(&[name], &why, password)?.remove(0);
         let s = import::to_base58_keypair(&seed);
         Ok(Secret::new(s.as_str().to_owned()))
     }
@@ -498,6 +579,7 @@ impl Keystore {
         {
             let mut s = guard(&self.0.state);
             s.keys.remove(name);
+            s.approval = None;
             s.epoch += 1;
         }
         self.0.vault.delete(&format!("key:{name}"))?;
@@ -551,12 +633,15 @@ impl Keystore {
             self.notify_locked(locked);
             session
         };
+        let why = reason(purpose, name);
         let key = if session {
             // Locked: this prompt unlocks the whole session, then the trade goes out.
-            self.load_session(Some(name), &reason(purpose, name))?
+            self.load_session(Some(name), &why, None)?
                 .ok_or_else(|| Error::Signer(format!("{name:?} is watch-only or missing")))?
+        } else if let Some(key) = self.take_approval(name) {
+            key
         } else {
-            SigningKey::from_bytes(self.open(name, &reason(purpose, name))?.expose())
+            SigningKey::from_bytes(self.open_many(&[name], &why, None)?.remove(0).expose())
         };
         check_expected(&key, expect)?;
         Ok(sign_all(&key))
@@ -591,14 +676,9 @@ impl Keystore {
         });
     }
 
-    /// Prompts for one key.
-    fn open(&self, name: &str, why: &str) -> Result<Seed> {
-        Ok(self.open_many(&[name], why)?.remove(0))
-    }
-
-    /// One prompt for all `names`. Checks each sealed pubkey matches its seed and `pub:<name>`,
-    /// and upgrades weaker blobs (dev fallback) to the current protection.
-    fn open_many(&self, names: &[&str], why: &str) -> Result<Vec<Seed>> {
+    /// One prompt (or `password`) for all `names`. Checks each sealed pubkey matches its seed
+    /// and `pub:<name>`, and upgrades weaker blobs (dev fallback) to the current protection.
+    fn open_many(&self, names: &[&str], why: &str, password: Option<&str>) -> Result<Vec<Seed>> {
         let mut blobs = Vec::with_capacity(names.len());
         for name in names {
             blobs.push(
@@ -609,7 +689,7 @@ impl Keystore {
             );
         }
         let refs: Vec<&[u8]> = blobs.iter().map(|b| b.expose().as_slice()).collect();
-        let plains = self.0.vault.open_many(&refs, why)?;
+        let plains = self.0.vault.open_many_with(&refs, why, password)?;
         let mut seeds = Vec::with_capacity(names.len());
         for ((name, blob), plain) in names.iter().zip(&blobs).zip(&plains) {
             let p = plain.expose();
@@ -635,6 +715,45 @@ impl Keystore {
             seeds.push(seed);
         }
         Ok(seeds)
+    }
+
+    /// Moves every session key (and watch-only pubkey) into `dest` (a password-protected
+    /// `FileVault` store). One prompt here; `dest` is re-opened with `password` and checked
+    /// before anything is deleted, so a failure part-way leaves this store intact. Re-runnable.
+    pub fn migrate_into(&self, dest: &Keystore, password: &str) -> Result<()> {
+        let _p = guard(&self.0.prompt);
+        let names = self.signable(SESSION_KEYS)?;
+        let seeds = self.open_many(&names, "move your wallet to the encrypted file", None)?;
+        for (name, seed) in names.iter().zip(&seeds) {
+            dest.store_or_keep(name, seed)?;
+        }
+        for name in SESSION_KEYS.iter().filter(|n| !names.contains(n)) {
+            if let Some(pk) = self.pubkey(name)?
+                && dest.pubkey(name)? != Some(pk)
+            {
+                dest.import_watch_only(name, &pk.to_string())?;
+            }
+        }
+        let back = dest.open_many(&names, "verify", Some(password))?;
+        if back
+            .iter()
+            .zip(&seeds)
+            .any(|(a, b)| a.expose() != b.expose())
+        {
+            return Err(Error::Signer(
+                "migration check failed; nothing deleted".into(),
+            ));
+        }
+        self.lock();
+        SESSION_KEYS.iter().try_for_each(|n| self.delete(n))
+    }
+
+    /// `store`, but Ok if `name` already holds this exact key (re-run after a partial move).
+    fn store_or_keep(&self, name: &str, seed: &Seed) -> Result<()> {
+        if self.pubkey(name)? == Some(pubkey_of(seed)) && self.can_sign(name)? {
+            return Ok(());
+        }
+        self.store(name, seed).map(drop)
     }
 
     /// API secret (Jupiter key, ...) under `api:<name>`. No prompt.

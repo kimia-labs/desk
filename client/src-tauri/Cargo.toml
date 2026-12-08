@@ -33,6 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # TS bindings -> client/src/gen (see src/ts.rs).
 ts-rs = "12"
+zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
@@ -41,6 +42,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util"] }
+desk-signer = { path = "../../crates/signer", features = ["test-util"] }
 
 # Standalone workspace: backend crates in main/crates must not break the app build.
 [workspace]

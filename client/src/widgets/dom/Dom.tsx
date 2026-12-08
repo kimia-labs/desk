@@ -108,6 +108,7 @@ export function Dom({ id, config, market }: { id: string; config: DomConfig; mar
         patch={patch}
         size={size}
         symbol={market.symbol}
+        lot={market.lot}
         frozen={frozen !== null}
         flight={trader.flight}
         refreshing={trader.refreshing}

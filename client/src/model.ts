@@ -38,8 +38,11 @@ export type {
   TpSl,
   VenueAccount,
   VenueStatus,
+  WalletBalances,
+  WalletCreated,
   WalletKind,
   WalletStatus,
+  WalletStorage,
 } from "@/gen";
 
 export type Venue = VenueId;

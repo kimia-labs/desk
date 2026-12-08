@@ -60,6 +60,39 @@ pub struct WalletStatus {
     /// With `saved`: `key` (Export works while disconnected) or `watch_only` (nothing to export).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_kind: Option<WalletKind>,
+    /// `keychain`: made before the encrypted file; the UI offers to move it (`wallet_migrate`).
+    pub storage: WalletStorage,
+    /// The encrypted file has a password (unlock, export and confirm accept it).
+    pub password_set: bool,
+    /// Touch ID also opens the encrypted file.
+    pub touch_id: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WalletStorage {
+    /// Encrypted `wallet.vault`, opened by password or Touch ID.
+    File,
+    /// Older wallet in the macOS Keychain (Touch ID only).
+    Keychain,
+}
+
+/// The wallet's own balances (not deposited at any venue).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, TS)]
+pub struct WalletBalances {
+    pub sol: f64,
+    pub usdc: f64,
+}
+
+/// `wallet_create`. `phrase`: the new wallet's 12 words, shown once; absent when an existing
+/// wallet was reconnected.
+#[derive(Debug, Clone, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(optional_fields)]
+pub struct WalletCreated {
+    pub status: WalletStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phrase: Option<String>,
 }
 
 /// One Portfolio chart point: every venue's latest known equity summed.

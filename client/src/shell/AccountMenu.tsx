@@ -17,6 +17,7 @@ import { useSettings } from "@/store/settings";
 import { openSettings } from "@/store/ui";
 import { disconnectWallet } from "@/overlays/settings/walletActions";
 import { BALANCE_MASK, NAV_CHIP } from "@/shell/navClasses";
+import { WalletBalanceRows } from "@/shell/WalletBalanceRows";
 
 /** One local wallet for now; the label is ready for more. */
 const ACCOUNT_COUNT = 1;
@@ -70,6 +71,7 @@ function ConnectedMenu({ pubkey, isWatchOnly }: { pubkey: string; isWatchOnly: b
           <span className="font-mono">{shortKey(pubkey)}</span>
           <IconCopy className="ml-auto" aria-label="Copy public key" />
         </DropdownMenuItem>
+        <WalletBalanceRows isHidden={isHidden} />
         <DropdownMenuSeparator />
         <DropdownMenuLabel className="text-[11px]">Equity by venue</DropdownMenuLabel>
         {desk.venues.map((v) => (

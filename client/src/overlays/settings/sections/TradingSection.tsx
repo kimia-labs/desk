@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { toast } from "sonner";
+import { useId, useState } from "react";
 import { IconAlertTriangle, IconChecklist, IconFingerprint, IconRuler } from "@tabler/icons-react";
 import { Input } from "@/components/ui/input";
+import { NumericInput } from "@/components/ui/numeric-input";
+import { rangeError } from "@/lib/numericInput";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { LARGE_ORDER_MAX_PCT, LARGE_ORDER_MIN_PCT, MAX_SIZE_PRESETS, parseSizePresets } from "@/lib/trading";
 import type { SecurityMode } from "@/model";
@@ -56,24 +57,42 @@ function TouchIdRow() {
 
 const PRESETS_HINT = `Ticket size buttons, up to ${MAX_SIZE_PRESETS} comma-separated numbers`;
 
-/** Comma-separated preset values; typed freely, validated on blur (invalid reverts). */
+const PRESETS_ERROR = `Up to ${MAX_SIZE_PRESETS} numbers above 0, comma-separated`;
+
+/** Comma-separated preset values; saved on blur / Enter only when every item is valid (invalid stays with its message). */
 function SizePresetsRow() {
   const presets = useSettings((s) => s.sizePresets);
   const [draft, setDraft] = useState<string | null>(null);
+  const values = draft === null ? null : parseSizePresets(draft);
+  const error = draft !== null && values === null ? PRESETS_ERROR : undefined;
+  const errorId = useId();
   const commit = () => {
-    if (draft === null) return;
-    const values = parseSizePresets(draft);
-    if (values) useSettings.getState().set({ sizePresets: { ...presets, values } });
-    else toast.error(`Size presets: ${PRESETS_HINT.toLowerCase()}, each above 0`);
+    if (!values) return;
+    useSettings.getState().set({ sizePresets: { ...presets, values } });
     setDraft(null);
   };
   const setUnit = (unit: string) => useSettings.getState().set({ sizePresets: { ...presets, unit: unit as SizePresets["unit"] } });
   return (
-    <SettingRow icon={IconRuler} title="Size presets" description={PRESETS_HINT}>
+    <SettingRow
+      icon={IconRuler}
+      title="Size presets"
+      description={
+        error ? (
+          <span id={errorId} role="alert" className="text-neg">
+            {error}
+          </span>
+        ) : (
+          PRESETS_HINT
+        )
+      }
+    >
       <span className="flex items-center gap-1.5">
         <Input
           inputMode="decimal"
+          autoComplete="off"
           aria-label="Size presets, comma-separated"
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? errorId : undefined}
           value={draft ?? presets.values.join(", ")}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commit}
@@ -92,30 +111,35 @@ function SizePresetsRow() {
   );
 }
 
-/** % of available that triggers the review; typed freely, clamped on blur. */
+const LARGE_ORDER_RANGE = { min: LARGE_ORDER_MIN_PCT, max: LARGE_ORDER_MAX_PCT };
+const WHOLE_PERCENT = 0;
+
+/** % of available that triggers the review; saved on blur / Enter only when in range (out of range stays with its message). */
 function LargeOrderRow() {
   const largeOrderPct = useSettings((s) => s.largeOrderPct);
   const [draft, setDraft] = useState<string | null>(null);
   const commit = () => {
-    const typed = Number(draft);
-    if (draft !== null && draft.trim() !== "" && Number.isFinite(typed)) {
-      useSettings.getState().set({ largeOrderPct: Math.round(Math.min(LARGE_ORDER_MAX_PCT, Math.max(LARGE_ORDER_MIN_PCT, typed))) });
-    }
+    if (draft === null || rangeError(draft, LARGE_ORDER_RANGE)) return;
+    if (draft !== "") useSettings.getState().set({ largeOrderPct: Number(draft) });
     setDraft(null);
   };
   return (
     <SettingRow icon={IconAlertTriangle} title="Large order warning" description={`Review orders above this % of available. ${LARGE_ORDER_MAX_PCT} turns it off.`}>
-      <span className="flex items-center gap-1.5">
-        <Input
-          inputMode="numeric"
+      {/* column so the range message sits under the box; % overlays the box's right edge */}
+      <span className="relative flex flex-col items-end gap-1">
+        <NumericInput
+          decimals={WHOLE_PERCENT}
+          {...LARGE_ORDER_RANGE}
           aria-label="Large order warning, percent of available balance"
           value={draft ?? String(largeOrderPct)}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={setDraft}
           onBlur={commit}
           onKeyDown={(e) => (e.key === "Enter" ? commit() : null)}
-          className="w-16 text-right font-mono tabular-nums"
+          className="w-20 pr-6 text-right font-mono tabular-nums"
         />
-        <span className="text-[13px] text-muted-foreground">%</span>
+        <span aria-hidden className="pointer-events-none absolute top-0 right-2.5 flex h-8 items-center text-[13px] text-muted-foreground">
+          %
+        </span>
       </span>
     </SettingRow>
   );

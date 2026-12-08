@@ -71,6 +71,9 @@ impl Setup for Live {
     async fn jupiter_claim(&self, position: &str, main: &dyn Signer) -> Result<Option<String>> {
         self.jupiter.claim(position, main).await
     }
+    async fn wallet_balances(&self, owner: &Pubkey) -> Result<(f64, f64)> {
+        self.jupiter.wallet_balances(owner).await
+    }
 }
 
 fn build_app(dir: PathBuf) -> Arc<App> {
@@ -98,9 +101,26 @@ fn build_app(dir: PathBuf) -> Arc<App> {
             phoenix,
             jupiter,
         }),
-        desk_signer::Keystore::keychain(),
+        key_stores(&dir),
         dir,
     )
+}
+
+/// The encrypted wallet file, plus the Keychain wallet when one was made before it (until
+/// the user moves it). A wallet already in the file always wins.
+fn key_stores(dir: &std::path::Path) -> app::KeyStores {
+    use desk_signer::{FileVault, KeychainVault, Keystore, MAIN, SystemClock};
+    let file = FileVault::open(dir.join("wallet.vault"), Box::new(KeychainVault::new()))
+        .unwrap_or_else(|e| panic!("wallet file unusable: {e}"));
+    let file_keys = Keystore::new(Box::new(file.clone()), Box::new(SystemClock));
+    let legacy = Keystore::keychain();
+    let has = |ks: &Keystore| ks.has_pubkey(MAIN).unwrap_or(false);
+    let legacy = (!has(&file_keys) && has(&legacy)).then_some(legacy);
+    app::KeyStores {
+        file,
+        file_keys,
+        legacy,
+    }
 }
 
 fn init_tracing() {
@@ -185,6 +205,11 @@ pub fn run() {
             commands::wallet_export,
             commands::wallet_disconnect,
             commands::wallet_delete,
+            commands::wallet_balances,
+            commands::wallet_change_password,
+            commands::wallet_set_touch_id,
+            commands::wallet_migrate,
+            commands::session_confirm,
             commands::security_get,
             commands::security_set,
             commands::session_unlock,

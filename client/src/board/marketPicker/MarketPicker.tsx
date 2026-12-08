@@ -4,10 +4,10 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { tickerSub, useSubs } from "@/data/connect";
-import type { MarketRef } from "@/model";
+import type { Market, MarketKind, MarketRef, Venue } from "@/model";
 import { useMarket } from "@/store/market";
 import { useSampledTickers } from "@/store/useSampledTickers";
-import { PickerTable, rowSupport, type Support } from "./PickerTable";
+import { PickerTable, rowSupport, type PickerView, type Support } from "./PickerTable";
 import { ROWS_PER_PAGE, pickerRows, type Category, type PickerRow, type Sort, type SortKey, type VenueFilter } from "./pickerRows";
 import { useFavorites } from "./useFavorites";
 
@@ -38,11 +38,16 @@ type Props = {
   /** true or a reason string shown greyed (UI.md §3) */
   supports?: Support;
   allowsMerged?: boolean;
+  /** the widget only takes this kind: other markets, tabs and venues are hidden */
+  onlyKind?: MarketKind;
   children: ReactNode;
 };
 
+// spot has no tab of its own: "All" (already narrowed to spot by onlyKind)
+const KIND_CATEGORY: Record<MarketKind, Category> = { perp: "perps", prediction: "predictions", spot: "all" };
+
 /** Market search table: venues of a coin side by side, live stats, favorites, keyboard driven. */
-export function MarketPicker({ value, onSelect, supports, allowsMerged, children }: Props) {
+export function MarketPicker({ value, onSelect, supports, allowsMerged, onlyKind, children }: Props) {
   const [open, setOpen] = useState(false);
 
   const pick = (ref: MarketRef) => {
@@ -54,27 +59,40 @@ export function MarketPicker({ value, onSelect, supports, allowsMerged, children
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>{children}</PopoverTrigger>
       <PopoverContent align="start" className="w-[760px] max-w-[calc(100vw-2rem)] gap-0 overflow-hidden p-0">
-        {open && <PickerBody value={value} onPick={pick} supports={supports} allowsMerged={allowsMerged} />}
+        {open && <PickerBody value={value} onPick={pick} supports={supports} allowsMerged={allowsMerged} onlyKind={onlyKind} />}
       </PopoverContent>
     </Popover>
   );
 }
 
-type BodyProps = Pick<Props, "value" | "supports" | "allowsMerged"> & { onPick: (ref: MarketRef) => void };
+type BodyProps = Pick<Props, "value" | "supports" | "allowsMerged" | "onlyKind"> & { onPick: (ref: MarketRef) => void };
+
+/** Tabs and venue chips that make sense for the widget: all of them, or just its kind's. */
+function scopeOptions(markets: Market[], onlyKind?: MarketKind) {
+  if (!onlyKind) return { categories: CATEGORIES, venues: VENUE_OPTIONS };
+  const kindVenues = new Set(markets.filter((m) => m.kind === onlyKind).map((m) => m.venue));
+  const categories = CATEGORIES.filter((c) => c.value === KIND_CATEGORY[onlyKind] || c.value === "favorites");
+  // a single venue needs no switch
+  const venues = kindVenues.size > 1 ? VENUE_OPTIONS.filter((o) => o.value === "all" || kindVenues.has(o.value as Venue)) : [];
+  return { categories, venues };
+}
 
 /** Mounted only while open, so filters, sort and paging reset on every open (and tickers stop sampling on close). */
-function PickerBody({ value, onPick, supports, allowsMerged }: BodyProps) {
+function PickerBody({ value, onPick, supports, allowsMerged, onlyKind }: BodyProps) {
   const [query, setQuery] = useState("");
   const [venue, setVenue] = useState<VenueFilter>("all");
-  const [category, setCategory] = useState<Category>("all");
+  const [category, setCategory] = useState<Category>(onlyKind ? KIND_CATEGORY[onlyKind] : "all");
   const [sort, setSort] = useState<Sort>(null);
   const [pages, setPages] = useState(1);
   const [highlighted, setHighlighted] = useState(0);
   const markets = useMarket((s) => s.markets);
+  const events = useMarket((s) => s.events);
   const tickers = useSampledTickers();
   const { favorites, toggle } = useFavorites();
 
-  const rows = pickerRows({ markets, tickers, venue, category, query, favorites, sort, allowsMerged });
+  const { categories, venues } = scopeOptions(markets, onlyKind);
+  const view: PickerView = onlyKind === "prediction" || category === "predictions" ? "predictions" : "perps";
+  const rows = pickerRows({ markets, tickers, venue, category, query, favorites, sort, allowsMerged, events, onlyKind });
   const visible = rows.slice(0, pages * ROWS_PER_PAGE);
   const hasMore = rows.length > visible.length;
   const active = Math.min(highlighted, visible.length - 1);
@@ -126,20 +144,22 @@ function PickerBody({ value, onPick, supports, allowsMerged }: BodyProps) {
       <div onMouseDown={keepSearchFocus} className="flex items-center justify-between gap-2 border-b border-line px-3 py-1.5">
         <Tabs value={category} onValueChange={(v) => changeView(setCategory)(v as Category)}>
           <TabsList variant="line" className="h-7">
-            {CATEGORIES.map((c) => (
+            {categories.map((c) => (
               <TabsTrigger key={c.value} value={c.value} className="px-2 text-[12px]">
                 {c.label}
               </TabsTrigger>
             ))}
           </TabsList>
         </Tabs>
-        <ToggleGroup type="single" size="sm" variant="outline" spacing={0} value={venue} onValueChange={(v) => v && changeView(setVenue)(v as VenueFilter)} aria-label="Venue">
-          {VENUE_OPTIONS.map((o) => (
-            <ToggleGroupItem key={o.value} value={o.value} className="h-6 px-2 text-[11px]">
-              {o.label}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
+        {venues.length > 0 && (
+          <ToggleGroup type="single" size="sm" variant="outline" spacing={0} value={venue} onValueChange={(v) => v && changeView(setVenue)(v as VenueFilter)} aria-label="Venue">
+            {venues.map((o) => (
+              <ToggleGroupItem key={o.value} value={o.value} className="h-6 px-2 text-[11px]">
+                {o.label}
+              </ToggleGroupItem>
+            ))}
+          </ToggleGroup>
+        )}
       </div>
       <div onMouseDown={keepSearchFocus} className="min-h-0 flex-1 overflow-auto">
         {visible.length === 0 ? (
@@ -147,6 +167,7 @@ function PickerBody({ value, onPick, supports, allowsMerged }: BodyProps) {
         ) : (
           <PickerTable
             rows={visible}
+            view={view}
             sort={sort}
             onSort={sortBy}
             highlighted={active}

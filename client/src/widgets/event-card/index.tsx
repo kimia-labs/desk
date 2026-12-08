@@ -123,6 +123,7 @@ const eventCard: WidgetModule<EventCardConfig> = {
   group: "Market data",
   usesMarket: true,
   supports: (m) => (m.kind === "prediction" ? true : UNSUPPORTED),
+  marketKind: "prediction",
 };
 
 export default eventCard;

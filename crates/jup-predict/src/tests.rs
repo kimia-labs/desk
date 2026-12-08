@@ -195,6 +195,17 @@ fn buy(usd: &str) -> OrderRequest {
 }
 
 #[tokio::test]
+async fn wallet_balances_read_sol_and_usdc_only() {
+    let user = FakeSigner::new(1).pubkey();
+    let mut sc = Sc::new(user);
+    sc.lamports = 2_500_000_000;
+    sc.usdc = 12_340_000;
+    let f = serve(handler(sc)).await;
+    let (sol, usdc) = venue(&f).wallet_balances(&user).await.unwrap();
+    assert_eq!((sol, usdc), (2.5, 12.34), "Token-2022 other mint ignored");
+}
+
+#[tokio::test]
 async fn buy_signs_only_user_slot_and_executes() {
     let signer = FakeSigner::new(1);
     let f = serve(handler(Sc::new(signer.pubkey()))).await;

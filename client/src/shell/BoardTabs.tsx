@@ -9,7 +9,7 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { createBlankBoard, createDefaultBoard, duplicateBoard } from "@/board/defaultBoard";
+import { createAllWidgetsBoard, createBlankBoard, createDefaultBoard, duplicateBoard } from "@/board/defaultBoard";
 import { cn } from "@/lib/utils";
 import { useBoards, type Board } from "@/store/boards";
 import { useUi } from "@/store/ui";
@@ -174,6 +174,7 @@ function LayoutsMenu({ onRename, onCloseBoard }: { onRename: (id: string) => voi
           <DropdownMenuShortcut>⌘T</DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => useBoards.getState().addBoard(createBlankBoard(nextBoardName()))}>New blank board</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => useBoards.getState().addBoard(createAllWidgetsBoard())}>New with all widgets</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );

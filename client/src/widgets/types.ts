@@ -23,6 +23,8 @@ export type WidgetModule<C> = {
   allowsMerged?: boolean;
   /** true = supported; string = reason shown greyed in the market picker */
   supports?: (market: Market) => true | string;
+  /** widget takes only this kind: the picker leaves every other market out instead of greying it */
+  marketKind?: Market["kind"];
   /** View renders its own `WidgetHeader` (frame controls + its own title) instead of the frame's title bar */
   ownsHeader?: true;
 };

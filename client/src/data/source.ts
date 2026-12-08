@@ -18,6 +18,8 @@ import type {
   TpSl,
   Venue,
   VenueAccount,
+  WalletBalances,
+  WalletCreated,
   WalletStatus,
 } from "@/model";
 import type { AlgoSpec, AlgoState, EquityPoint, FundingRate, OrderOutcome, SessionStatus } from "@/gen";
@@ -87,20 +89,41 @@ export interface DataSource {
   algoList(): Promise<AlgoState[]>;
   // wallet
   walletStatus(): Promise<WalletStatus>;
-  walletCreate(): Promise<WalletStatus>;
-  walletImport(secret: string): Promise<WalletStatus>;
+  /**
+   * Reconnects a stored wallet (no phrase), else makes a new one: `phrase` = its 12 words, shown once.
+   * `password` (any non-empty) sets the encrypted wallet file's password on first use, else must match it.
+   */
+  walletCreate(password: string, touchId: boolean): Promise<WalletCreated>;
+  /** `secret`: 12/24-word phrase or base58 private key (Phantom export). Same password rule as walletCreate. */
+  walletImport(secret: string, password: string, touchId: boolean): Promise<WalletStatus>;
+  /** Watch-only: no password. */
   walletWatch(pubkey: string): Promise<WalletStatus>;
-  /** always prompts in Rust */
-  walletExport(): Promise<string>;
+  /** Always asks: Touch ID when `password` is omitted. Rejects "signer" "password required" without Touch ID. */
+  walletExport(password?: string): Promise<string>;
   /** Stop using the wallet; the key stays stored (status.saved). walletCreate reconnects it. */
   walletDisconnect(): Promise<WalletStatus>;
-  /** Deletes the key for good: confirm in the UI and offer Export first. */
-  walletDelete(): Promise<WalletStatus>;
+  /** Deletes the key (and the wallet file) for good: confirm in the UI and offer Export first. Asks like walletExport. */
+  walletDelete(password?: string): Promise<WalletStatus>;
+  /** SOL + USDC held by the wallet itself (not at a venue). Works watch-only; rejects "auth" with no wallet. One RPC round trip: poll ≤ every 30 s. */
+  walletBalances(): Promise<WalletBalances>;
+  walletChangePassword(oldPassword: string, newPassword: string): Promise<void>;
+  /** Turning Touch ID on or off needs the password. */
+  walletSetTouchId(enabled: boolean, password: string): Promise<WalletStatus>;
+  /** status.storage "keychain" only: moves the wallet into the encrypted file (one Touch ID). */
+  walletMigrate(password: string, touchId: boolean): Promise<WalletStatus>;
   // security
   securityGet(): Promise<SecurityMode>;
   securitySet(mode: SecurityMode): Promise<void>;
-  /** One Touch ID loads every trade key. No-op if unlocked / every_trade / watch-only. Rejects "signer" "cancelled". */
-  unlockSession(): Promise<void>;
+  /**
+   * Touch ID (no `password`) or the password loads every trade key. No-op if unlocked / every_trade / watch-only.
+   * Rejects "signer": "cancelled", "wrong password", or "password required" (Touch ID off: ask for the password).
+   */
+  unlockSession(password?: string): Promise<void>;
+  /**
+   * Call right before a deposit / withdraw / venue setup (Pacifica bind, Phoenix register, claim):
+   * approves that one signature for 60 s. Without it a password-only wallet rejects "password required".
+   */
+  confirmSensitive(password?: string): Promise<void>;
   /** Wipes trade keys from memory now; fires onSessionLocked. */
   lockSession(): Promise<void>;
   /** lockAt: unix ms the idle auto-lock fires (absent when locked or until quit). */
