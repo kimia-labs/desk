@@ -1,0 +1,5 @@
+.hatch {
+  height: 56px;
+  border-top: 1px solid var(--line);
+  background: repeating-linear-gradient(90deg, #1f1f1f 0 1px, var(--bg) 1px 4px);
+}

@@ -55,8 +55,7 @@ pub struct Config {
     pub api_key: Option<String>,
     /// Put into every order's signed data once the user approved it.
     pub builder_code: Option<String>,
-    /// USDC deposit program accounts. None until the program id is confirmed with Pacifica:
-    /// `bridge/info` says `pCfAcx…`, live deposits go through `PCFA5…`. See `DepositConfig`.
+    /// USDC deposit program accounts (default: the live `PCFA5…` program). None disables deposit.
     pub deposit: Option<DepositConfig>,
     /// Solana RPC (Helius) for on-chain checks. Never hardcode; comes from app config.
     pub rpc_url: Option<String>,
@@ -72,7 +71,7 @@ impl Default for Config {
             ws_url: MAINNET_WS.into(),
             api_key: None,
             builder_code: None,
-            deposit: None,
+            deposit: Some(DepositConfig::live()),
             rpc_url: None,
             state_dir: None,
         }

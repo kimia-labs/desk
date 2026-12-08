@@ -29,7 +29,7 @@ use desk_model::{
 };
 use phoenix_rise::ix::prelude::Direction;
 use serde_json::json;
-use solana_instruction::Instruction;
+pub use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey as SPubkey;
 use tokio::sync::{Mutex, mpsc, watch};
 
@@ -488,8 +488,7 @@ impl Phoenix {
         );
         let (err, units, logs) = self.rpc.simulate(&unsigned).await?;
         if let Some(err) = err {
-            tracing::info!(?logs, "phoenix simulation failed");
-            return Err(tx::map_tx_error(&err, &probe));
+            return Err(tx::map_sim_error(&err, &logs, &probe));
         }
         Ok((units.unwrap_or(tx::MAX_CU as u64), fee))
     }
@@ -652,12 +651,12 @@ impl Phoenix {
             &vec![[0u8; 64]; m.header.num_required_signatures as usize],
             &tx::message_bytes(m),
         );
-        let (err, after) = self
+        let (err, after, logs) = self
             .rpc
             .simulate_lamports_after(&unsigned, authority)
             .await?;
         if let Some(e) = err {
-            return Err(tx::map_tx_error(&e, &[]));
+            return Err(tx::map_sim_error(&e, &logs, &[]));
         }
         let spent = before.saturating_sub(after.unwrap_or(0));
         if spent > max_lamports {
@@ -690,7 +689,25 @@ impl Phoenix {
             .map(|(sig, _)| sig)
     }
 
-    /// STATE-CHANGING (user pays ~0.04 SOL rent): sign (Approve), hand to Phoenix which adds the
+    /// Read-only: the `move_funds` tx for `authority`, simulated unsigned. Returns CU used.
+    pub async fn simulate_funds(
+        &self,
+        deposit: bool,
+        asset: &str,
+        amount: desk_model::Decimal,
+        authority: &Pubkey,
+    ) -> Result<u64> {
+        let (ixs, _) = tx::funds_ixs(
+            &self.keys().await?,
+            tx::spk(authority),
+            deposit,
+            asset,
+            amount,
+        )?;
+        self.simulate(&ixs, authority).await.map(|(cu, _)| cu)
+    }
+
+    /// STATE-CHANGING (user pays ~0.028 SOL rent + fees, measured 2026-12-08): sign (Approve), hand to Phoenix which adds the
     /// onboarder signature and submits, then confirm. Returns the tx signature.
     pub async fn register(&self, signer: &dyn Signer) -> Result<String> {
         let pk = signer.pubkey();
@@ -1171,6 +1188,21 @@ mod tests {
             code(p.move_funds(true, "USDC", Decimal::ZERO, &s).await),
             "bad_amount"
         );
+        assert_eq!(s.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Live 2026-12-08: deposit from a never-activated wallet fails as InvalidAccountData; the
+    /// log line is what says "activate first".
+    #[tokio::test]
+    async fn unactivated_wallet_deposit_is_not_onboarded() {
+        let s = CountingSigner(FakeSigner::new(), Default::default());
+        let p = funds_rig(json!({
+            "err": {"InstructionError": [4, "InvalidAccountData"]},
+            "logs": ["Program log: Phoenix Eternal: DepositFunds", "Program log: DynamicTrader header is too small"],
+        }))
+        .await;
+        let r = p.move_funds(true, "USDC", Decimal::ONE, &s).await;
+        assert!(matches!(r, Err(Error::NotOnboarded)), "{r:?}");
         assert_eq!(s.1.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

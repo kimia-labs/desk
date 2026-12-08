@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { create } from "zustand";
-import type { Desk, Position, VenueAccount, WalletStatus } from "@/model";
+import { source } from "@/data/source";
+import type { Desk, Position, VenueAccount, WalletBalances, WalletStatus } from "@/model";
 import { STALE_AFTER_MS, VENUES, useMarket, type Feed } from "@/store/market";
 
 // Cache of wallet status + the desk snapshot, filled only by data/connect.ts.
@@ -11,13 +12,50 @@ type AccountStore = {
   walletLoaded: boolean;
   /** null until the first desk event (or with no wallet) */
   desk: Desk | null;
+  /** The wallet's own SOL/USDC (outside every venue); null = not loaded / no wallet. */
+  walletBalances: WalletBalances | null;
 };
 
-export const useAccount = create<AccountStore>()(() => ({ wallet: { kind: "none", storage: "file", passwordSet: false, touchId: false }, walletLoaded: false, desk: null }));
+export const useAccount = create<AccountStore>()(() => ({
+  wallet: { kind: "none", storage: "file", passwordSet: false, touchId: false },
+  walletLoaded: false,
+  desk: null,
+  walletBalances: null,
+}));
 
-/** Wallet changes drop the old desk; the stream sends the new one. */
+/** Wallet changes drop the old desk and balances; the stream / next poll send the new ones. */
 export function setWallet(wallet: WalletStatus) {
-  useAccount.setState({ wallet, walletLoaded: true, ...(wallet.kind === "none" ? { desk: null } : {}) });
+  const changed = useAccount.getState().wallet.pubkey !== wallet.pubkey;
+  useAccount.setState({
+    wallet,
+    walletLoaded: true,
+    ...(wallet.kind === "none" ? { desk: null } : {}),
+    ...(wallet.kind === "none" || changed ? { walletBalances: null } : {}),
+  });
+  if (changed && hasWallet(wallet)) void refreshWalletBalances();
+}
+
+/** One RPC call; data/connect.ts polls it, deposit/withdraw flows call it right after a move. */
+export async function refreshWalletBalances() {
+  if (!hasWallet(useAccount.getState().wallet)) return;
+  const balances = await source.walletBalances().catch(() => null);
+  if (balances) useAccount.setState({ walletBalances: balances });
+}
+
+const SOL_MARKETS = ["pacifica:SOL", "phoenix:SOL"];
+
+/** Wallet SOL + USDC in USD (SOL at the venue price). null until both are known. */
+export function useWalletUsd(): { sol: number; usdc: number; totalUsd: number } | null {
+  const balances = useAccount((s) => s.walletBalances);
+  const solUsd = useMarket((s) => SOL_MARKETS.map((id) => s.tickers[id]?.mark ?? s.tickers[id]?.last).find((p) => p && p > 0));
+  if (!balances) return null;
+  return { ...balances, totalUsd: balances.usdc + balances.sol * (solUsd ?? 0) };
+}
+
+/** Everything the wallet owns: venue equity + wallet SOL/USDC. */
+export function useTotalUsd(): number {
+  const venuesUsd = useAccount((s) => s.desk?.totalEquityUsd ?? 0);
+  return venuesUsd + (useWalletUsd()?.totalUsd ?? 0);
 }
 
 export const hasWallet = (w: WalletStatus) => w.kind !== "none";

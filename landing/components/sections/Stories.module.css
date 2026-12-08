@@ -1,0 +1,73 @@
+.head {
+  composes: section from "@/styles/shared.module.css";
+  height: 208px;
+  padding: 52px 44px 0;
+}
+.stories {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  height: 455px;
+  border-top: 1px solid var(--line);
+}
+.story {
+  position: relative;
+  overflow: hidden;
+  padding: 22px 22px;
+  color: #111;
+  display: flex;
+  flex-direction: column;
+}
+.story + .story {
+  border-left: 1px solid #111;
+}
+.storyHead {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+}
+.role {
+  font-weight: 400;
+}
+.stat {
+  position: relative;
+  margin-top: 70px;
+  font-size: 64px;
+  line-height: 1;
+  letter-spacing: -2px;
+  font-weight: 500;
+}
+.quote {
+  margin-top: auto;
+  font-size: 16.5px;
+  line-height: 20px;
+  position: relative;
+}
+
+@media (max-width: 1024px) {
+  .stat {
+    font-size: 48px;
+  }
+  .quote {
+    font-size: 15px;
+  }
+}
+
+@media (max-width: 760px) {
+  .head {
+    padding: 40px 20px 32px;
+    height: auto;
+  }
+  .stories {
+    grid-template-columns: 1fr;
+    height: auto;
+  }
+  .story {
+    min-height: 360px;
+  }
+  .story + .story {
+    border-left: 0;
+    border-top: 1px solid #111;
+  }
+}

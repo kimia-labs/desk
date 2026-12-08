@@ -11,7 +11,7 @@ import { ChartOrders } from "./ChartOrders";
 import { OhlcLegend } from "./OhlcLegend";
 import { snapToTick } from "./orderLines";
 import { ticksClearOf } from "./axisTicks";
-import { PROVIDER, deskProvider, toInterval, toSymbol } from "./provider";
+import { HISTORY_BARS, PROVIDER, deeperBars, deskProvider, loadedHistory, timeframeMs, toInterval, toSymbol } from "./provider";
 import { useDrawingPersistence, type SavedDrawings } from "./drawings";
 import { DEFAULT_SCALE, INDICATORS, type ChartConfig, type ChartType, type ConfigPatch } from "./chartConfig";
 import { BottomBar } from "./bottomBar/BottomBar";
@@ -77,8 +77,27 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
 
   useEffect(() => {
     if (!chart || (chart.market.symbol === symbol && chart.market.timeframe === config.timeframe)) return;
-    void chart.setMarket({ symbol, timeframe: config.timeframe });
+    // a new series starts shallow again; panning back deepens it (below)
+    void chart.setMarket({ symbol, timeframe: config.timeframe, bars: HISTORY_BARS });
   }, [chart, symbol, config.timeframe]);
+
+  // Panning to the oldest loaded bar loads more (Vela has no paging: reload deeper, keep the view).
+  useEffect(() => {
+    const barMs = timeframeMs(config.timeframe);
+    if (!chart || !barMs) return;
+    let busy = false;
+    return chart.on("viewport:changed", (view) => {
+      if (busy) return;
+      const bars = deeperBars(view, loadedHistory(market.id, config.timeframe), barMs, Date.now());
+      if (bars === null) return;
+      busy = true;
+      const keep = chart.getVisibleRange();
+      void chart
+        .setMarket({ bars })
+        .then(() => keep && chart.setVisibleRange(keep))
+        .finally(() => (busy = false));
+    });
+  }, [chart, market.id, config.timeframe]);
 
   useEffect(() => {
     chart?.renderer.set("priceStyle", priceStyle);
@@ -120,7 +139,7 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
     const c = new Vela(containerRef.current!, {
       ...initial.current,
       live: true,
-      bars: 500,
+      bars: HISTORY_BARS,
       theme: THEME,
       upColor: POS,
       downColor: NEG,

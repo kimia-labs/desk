@@ -1,4 +1,7 @@
+import { useState } from "react";
 import { toast } from "sonner";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { VenueCard } from "@/pages/portfolio/VenueCards";
 import { IconChevronDown, IconCopy, IconLogout, IconWallet } from "@tabler/icons-react";
 import {
   DropdownMenu,
@@ -11,8 +14,8 @@ import {
 import { VenueLogo } from "@/components/market";
 import { formatUsd, shortKey } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL } from "@/model";
-import { useAccount, useDesk } from "@/store/account";
+import { VENUE_LABEL, type Venue } from "@/model";
+import { useAccount, useDesk, useTotalUsd } from "@/store/account";
 import { useSettings } from "@/store/settings";
 import { openSettings } from "@/store/ui";
 import { disconnectWallet } from "@/overlays/settings/walletActions";
@@ -48,6 +51,9 @@ export function AccountMenu() {
 
 function ConnectedMenu({ pubkey, isWatchOnly }: { pubkey: string; isWatchOnly: boolean }) {
   const desk = useDesk();
+  const totalUsd = useTotalUsd();
+  const [openVenue, setOpenVenue] = useState<Venue | null>(null);
+  const openAccount = desk.venues.find((v) => v.venue === openVenue);
   const isHidden = useSettings((s) => s.hideBalances);
   const usd = (value: number) => (isHidden ? BALANCE_MASK : formatUsd(value));
   const copyKey = async () => {
@@ -60,7 +66,7 @@ function ConnectedMenu({ pubkey, isWatchOnly }: { pubkey: string; isWatchOnly: b
       <DropdownMenuTrigger asChild>
         <button type="button" aria-label="Account menu" className={cn(NAV_CHIP, "tabular-nums")}>
           <span className={cn("h-2 w-2 rounded-full", isWatchOnly ? "bg-warn" : "bg-pos")} aria-hidden />
-          {ACCOUNT_COUNT} account · <span className="font-mono">{usd(desk.totalEquityUsd)}</span>
+          {ACCOUNT_COUNT} account · <span className="font-mono">{usd(totalUsd)}</span>
           <IconChevronDown className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
         </button>
       </DropdownMenuTrigger>
@@ -74,19 +80,28 @@ function ConnectedMenu({ pubkey, isWatchOnly }: { pubkey: string; isWatchOnly: b
         <WalletBalanceRows isHidden={isHidden} />
         <DropdownMenuSeparator />
         <DropdownMenuLabel className="text-[11px]">Equity by venue</DropdownMenuLabel>
-        {desk.venues.map((v) => (
-          <div key={v.venue} className="flex items-center gap-2 px-2 py-1 text-[12px]">
-            <VenueLogo venue={v.venue} size={14} />
-            {VENUE_LABEL[v.venue]}
-            <span className="ml-auto font-mono tabular-nums">{usd(v.equityUsd)}</span>
-          </div>
-        ))}
+        {/* Jupiter Predict is custodial per bet: no collateral account to show or fund */}
+        {desk.venues
+          .filter((v) => v.venue !== "jupiter_predict")
+          .map((v) => (
+            <DropdownMenuItem key={v.venue} onSelect={() => setOpenVenue(v.venue)} className="text-[12px]">
+              <VenueLogo venue={v.venue} size={14} />
+              {VENUE_LABEL[v.venue]}
+              <span className="ml-auto font-mono tabular-nums">{usd(v.equityUsd)}</span>
+            </DropdownMenuItem>
+          ))}
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={openWalletSettings}>Settings › Wallet</DropdownMenuItem>
         <DropdownMenuItem variant="destructive" onSelect={() => void disconnectWallet()}>
           <IconLogout aria-hidden /> Disconnect
         </DropdownMenuItem>
       </DropdownMenuContent>
+      <Dialog open={openAccount !== undefined} onOpenChange={(o) => !o && setOpenVenue(null)}>
+        <DialogContent className="p-0 sm:max-w-sm" aria-describedby={undefined}>
+          <DialogTitle className="sr-only">{openAccount ? VENUE_LABEL[openAccount.venue] : "Venue"}</DialogTitle>
+          {openAccount && <VenueCard account={openAccount} />}
+        </DialogContent>
+      </Dialog>
     </DropdownMenu>
   );
 }

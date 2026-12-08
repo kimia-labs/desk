@@ -1,0 +1,25 @@
+# dependencies
+/node_modules
+
+# next.js
+/.next/
+/out/
+next-env.d.ts
+
+# typescript
+*.tsbuildinfo
+
+# env files
+.env*
+
+# deploy
+.vercel
+
+# instruction files written by `next dev`; only the README is kept
+/*.md
+!/README.md
+
+# misc
+.DS_Store
+*.pem
+npm-debug.log*

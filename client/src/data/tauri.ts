@@ -75,6 +75,7 @@ export const tauriSource: DataSource = {
   pacificaBindAgent: () => call("pacifica_bind_agent"),
   pacificaClaimAccess: (code) => call("pacifica_claim_access", { code }),
   pacificaWithdraw: (amount) => call("pacifica_withdraw", { amount }),
+  pacificaDeposit: (amount) => call("pacifica_deposit", { amount }),
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
   predictionQuote: (symbol, side, outcome, size) => call("prediction_quote", { symbol, side, outcome, size }),
 

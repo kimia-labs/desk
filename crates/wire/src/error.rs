@@ -36,7 +36,11 @@ pub struct ErrorDto {
 
 impl From<Error> for ErrorDto {
     fn from(e: Error) -> Self {
-        let message = e.to_string();
+        let message = match &e {
+            // the code travels in `code`; the user reads the venue's sentence, not "rejected (1): …"
+            Error::Rejected { message, .. } => message.clone(),
+            _ => e.to_string(),
+        };
         let (kind, code, retry_after_ms) = match e {
             Error::Network(_) => (ErrorKind::Network, None, None),
             Error::Timeout => (ErrorKind::Timeout, None, None),

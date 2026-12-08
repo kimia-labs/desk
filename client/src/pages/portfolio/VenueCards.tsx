@@ -1,12 +1,12 @@
-import { Button } from "@/components/ui/button";
+import { IconWallet } from "@tabler/icons-react";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
-import { formatSignedUsd, formatUsd } from "@/lib/format";
-import { PACIFICA_DEPOSIT_BLOCKED } from "@/lib/venueSetup";
+import { formatNumber, formatSignedUsd, formatUsd, shortKey } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type Venue, type VenueAccount, type VenueStatus } from "@/model";
-import { useAccount, canTrade } from "@/store/account";
+import { useAccount, useWalletUsd } from "@/store/account";
 import { useSettings } from "@/store/settings";
-import { openSettings, useUi, type VenueGate } from "@/store/ui";
+import { useUi, type VenueGate } from "@/store/ui";
+import { FundsButtons } from "@/overlays/FundsDialog";
 import { maskAmount } from "@/pages/portfolio/portfolioMath";
 
 const STATUS_LABEL: Record<VenueStatus, string> = {
@@ -22,20 +22,11 @@ const GATE_LABEL: Record<VenueGate, string> = {
   beta_required: "Beta code needed",
 };
 
-type FundsAction = { label: string; blockedReason?: string };
-
-/** Funds moves each venue supports; the forms live in Settings → Venues. */
-const FUNDS_ACTIONS: Record<Venue, FundsAction[]> = {
-  pacifica: [{ label: "Deposit", blockedReason: PACIFICA_DEPOSIT_BLOCKED }, { label: "Withdraw" }],
-  phoenix: [{ label: "Deposit" }, { label: "Withdraw" }],
-  jupiter_predict: [],
-};
-
-const openVenueSettings = () => openSettings("venues");
-
+/** Wallet card first (where deposits come from), then one card per venue. */
 export function VenueCards({ venues }: { venues: VenueAccount[] }) {
   return (
-    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+    <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+      <WalletCard />
       {venues.map((account) => (
         <VenueCard key={account.venue} account={account} />
       ))}
@@ -43,7 +34,33 @@ export function VenueCards({ venues }: { venues: VenueAccount[] }) {
   );
 }
 
-function VenueCard({ account }: { account: VenueAccount }) {
+/** The wallet's own SOL/USDC, outside every venue: what Deposit moves in. */
+function WalletCard() {
+  const hidden = useSettings((s) => s.hideBalances);
+  const wallet = useWalletUsd();
+  const pubkey = useAccount((s) => s.wallet.pubkey);
+  const amount = (text: string) => (wallet ? maskAmount(text, hidden) : "—");
+  return (
+    <section aria-label="Wallet" className="flex flex-col gap-3 rounded-panel bg-panel p-4 text-[12px]">
+      <header className="flex items-center gap-2">
+        <IconWallet className="h-[18px] w-[18px] text-muted-foreground" aria-hidden />
+        <h3 className="text-[13px] font-medium">Wallet</h3>
+        {pubkey && <span className="ml-auto font-mono text-muted-foreground">{shortKey(pubkey)}</span>}
+      </header>
+      <div>
+        <p className="text-muted-foreground">Value</p>
+        <p className="font-mono text-[18px] font-semibold tabular-nums">{amount(formatUsd(wallet?.totalUsd ?? 0))}</p>
+      </div>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
+        <Stat label="USDC" value={amount(formatUsd(wallet?.usdc ?? 0))} />
+        <Stat label="SOL" value={amount(formatNumber(wallet?.sol ?? 0, 4))} />
+      </dl>
+      <p className="mt-auto text-muted-foreground">Not trading yet: deposit to a venue to use it.</p>
+    </section>
+  );
+}
+
+export function VenueCard({ account }: { account: VenueAccount }) {
   const hidden = useSettings((s) => s.hideBalances);
   const amount = (usd: number | undefined) => (usd === undefined ? "—" : maskAmount(formatUsd(usd), hidden));
   return (
@@ -67,7 +84,7 @@ function VenueCard({ account }: { account: VenueAccount }) {
           className={account.uPnl >= 0 ? "text-pos" : "text-neg"}
         />
       </dl>
-      <FundsButtons venue={account.venue} />
+      {account.venue !== "jupiter_predict" && <FundsButtons venue={account.venue} className="mt-auto" />}
     </section>
   );
 }
@@ -92,25 +109,3 @@ function Stat({ label, value, className }: { label: string; value: string; class
   );
 }
 
-function FundsButtons({ venue }: { venue: Venue }) {
-  const canSign = useAccount((s) => canTrade(s.wallet));
-  const actions = FUNDS_ACTIONS[venue];
-  if (actions.length === 0) return null;
-  return (
-    <div className="mt-auto flex gap-2">
-      {actions.map(({ label, blockedReason }) => (
-        <Button
-          key={label}
-          size="sm"
-          variant="secondary"
-          className="flex-1"
-          disabled={!canSign || blockedReason !== undefined}
-          title={blockedReason ?? (canSign ? `${label} in Settings → Venues` : "Connect a wallet that can sign")}
-          onClick={openVenueSettings}
-        >
-          {label}
-        </Button>
-      ))}
-    </div>
-  );
-}

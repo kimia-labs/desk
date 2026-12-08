@@ -362,6 +362,12 @@ pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
     Ok(app.pacifica_withdraw(amount).await?)
 }
 
+/// `amount`: USDC decimal string, ≥ 10. Returns the tx signature.
+#[tauri::command]
+pub async fn pacifica_deposit(app: S<'_>, amount: Decimal) -> R<String> {
+    Ok(app.pacifica_deposit(amount).await?)
+}
+
 #[tauri::command]
 pub async fn jupiter_claim(app: S<'_>, position_pubkey: String) -> R<Option<String>> {
     Ok(app.jupiter_claim(&position_pubkey).await?)

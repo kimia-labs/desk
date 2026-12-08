@@ -155,6 +155,12 @@ export interface DataSource {
   pacificaClaimAccess(code: string): Promise<void>;
   /** USDC decimal string; main key, always prompts. Never auto-retry on unknown. */
   pacificaWithdraw(amount: string): Promise<void>;
+  /**
+   * On-chain USDC deposit (≥ 10) from the main wallet into its Pacifica account. Resolves to the
+   * tx signature once confirmed on Solana; Pacifica credits it shortly after (watch `desk`).
+   * Main key, always prompts. Never auto-retry on "unknown".
+   */
+  pacificaDeposit(amount: string): Promise<string>;
   jupiterClaim(positionPubkey: string): Promise<void>;
   /**
    * Jupiter Predict order preview from the live Polymarket book: contracts, avg price, Jupiter fee

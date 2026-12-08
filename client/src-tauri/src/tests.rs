@@ -254,6 +254,14 @@ impl Setup for Arc<FakeSetup> {
         self.withdraws.lock().unwrap().push((main.pubkey(), amount));
         Ok(())
     }
+    async fn pacifica_deposit(&self, main: &dyn Signer, amount: Decimal) -> Result<String> {
+        main.sign(b"deposit", SignPurpose::Deposit).await?;
+        self.withdraws
+            .lock()
+            .unwrap()
+            .push((main.pubkey(), -amount));
+        Ok("sig".into())
+    }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         *self.main.lock().unwrap() = main;
     }
@@ -409,7 +417,10 @@ fn error_dto_maps_every_variant() {
         (Error::Other("o".into()), "other"),
     ];
     for (e, kind) in cases {
-        let msg = e.to_string();
+        let msg = match &e {
+            Error::Rejected { message, .. } => message.clone(),
+            e => e.to_string(),
+        };
         let v = serde_json::to_value(ErrorDto::from(e)).unwrap();
         assert_eq!(v["kind"], kind);
         assert_eq!(v["message"], msg);
@@ -421,7 +432,7 @@ fn error_dto_maps_every_variant() {
     .unwrap();
     assert_eq!(
         v,
-        json!({"kind": "rejected", "message": "rejected (42): m", "code": "42"})
+        json!({"kind": "rejected", "message": "m", "code": "42"})
     );
     let v = serde_json::to_value(ErrorDto::from(Error::RateLimited {
         retry_after_ms: 1500,
@@ -784,9 +795,11 @@ async fn orders_sign_with_main_or_pacifica_agent() {
     assert_eq!(*r.setup.main.lock().unwrap(), Some(main));
     // Withdraw signs with the main key even with an agent bound.
     r.app.pacifica_withdraw(Decimal::TEN).await.unwrap();
+    // Deposit too: the agent key can't move funds (logged as a negative withdraw).
+    r.app.pacifica_deposit(Decimal::TEN).await.unwrap();
     assert_eq!(
         *r.setup.withdraws.lock().unwrap(),
-        vec![(main, Decimal::TEN)]
+        vec![(main, Decimal::TEN), (main, -Decimal::TEN)]
     );
 
     r.app.place_order(VenueId::Pacifica, &req()).await.unwrap();

@@ -337,3 +337,56 @@ async fn live_priority_fee() {
     let fee = rpc.priority_fee(&accts, 200_000).await;
     assert!((1_000..=200_000).contains(&fee));
 }
+
+/// Read-only: deposit/withdraw txs for `DESK_PUBKEY`, simulated unsigned; prints program logs.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_simulate_funds() {
+    use desk_model::Decimal;
+    use desk_phoenix::tx;
+    let Ok(pk) = std::env::var("DESK_PUBKEY") else {
+        return;
+    };
+    let owner = tx::spk(&Pubkey::from_base58(pk.trim()).unwrap());
+    let keys = px().keys().await.unwrap();
+    let url = std::env::var("HELIUS_RPC_URL").unwrap_or_else(|_| Config::default().rpc_url);
+    let rpc = tx::Rpc::new(&url);
+    for (deposit, asset, amount) in [
+        (true, "USDC", Decimal::ONE),
+        (true, "SOL", Decimal::new(1, 2)),
+    ] {
+        let (ixs, _) = tx::funds_ixs(&keys, owner, deposit, asset, amount).unwrap();
+        let probe = tx::with_budget(tx::MAX_CU, 0, &ixs);
+        let m = tx::compile(&owner, &probe, solana_hash::Hash::default()).unwrap();
+        let wire = tx::wire(
+            &vec![[0u8; 64]; m.header.num_required_signatures as usize],
+            &tx::message_bytes(&m),
+        );
+        let (err, cu, logs) = rpc.simulate(&wire).await.unwrap();
+        println!("--- deposit={deposit} {asset}: err={err:?} cu={cu:?}");
+        for l in logs {
+            println!("  {l}");
+        }
+        let typed = px()
+            .simulate_funds(deposit, asset, amount, &Pubkey(owner.to_bytes()))
+            .await;
+        println!("typed: {typed:?}");
+    }
+    // activation (register) tx as Phoenix builds it, simulated unsigned
+    let r = px()
+        .build_register_tx(&Pubkey(owner.to_bytes()))
+        .await
+        .unwrap();
+    let wire = tx::wire(
+        &vec![[0u8; 64]; r.message.header.num_required_signatures as usize],
+        &tx::message_bytes(&r.message),
+    );
+    let (err, _, logs) = rpc.simulate(&wire).await.unwrap();
+    println!("--- register: err={err:?}");
+    for l in logs
+        .iter()
+        .filter(|l| !l.contains("invoke") && !l.contains("success") && !l.contains("consumed"))
+    {
+        println!("  {l}");
+    }
+}

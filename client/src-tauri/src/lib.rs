@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use desk_jup_predict::JupPredict;
-use desk_model::{Decimal, OrderSide, PredictionQuote, Pubkey, Result, Side, Signer, Size, Venue};
+use desk_model::{
+    Decimal, OrderSide, PredictionQuote, Pubkey, Result, Side, SignPurpose, Signer, Size, Venue,
+};
 use desk_pacifica::Pacifica;
 use desk_phoenix::Phoenix;
 use tauri::{Emitter, Manager};
@@ -34,6 +36,24 @@ fn rpc_url() -> String {
             );
             PUBLIC_RPC.to_owned()
         }
+    }
+}
+
+/// Pacifica's instruction type → the Solana one Phoenix's send path takes.
+fn solana_ix(ix: &desk_pacifica::Instruction) -> desk_phoenix::Instruction {
+    let pk = |p: &Pubkey| desk_phoenix::tx::spk(p);
+    desk_phoenix::Instruction {
+        program_id: pk(&ix.program_id),
+        accounts: ix
+            .accounts
+            .iter()
+            .map(|a| desk_phoenix::AccountMeta {
+                pubkey: pk(&a.pubkey),
+                is_signer: a.is_signer,
+                is_writable: a.is_writable,
+            })
+            .collect(),
+        data: ix.data.clone(),
     }
 }
 
@@ -65,6 +85,16 @@ impl Setup for Live {
     }
     async fn pacifica_withdraw(&self, main: &dyn Signer, amount: Decimal) -> Result<()> {
         self.pacifica.withdraw(main, amount).await
+    }
+    async fn pacifica_deposit(&self, main: &dyn Signer, amount: Decimal) -> Result<String> {
+        let ixs = [solana_ix(
+            &self.pacifica.deposit_instruction(&main.pubkey(), amount)?,
+        )];
+        let no_journal = async |_: &str, _: u64| Ok(());
+        let (sig, _) = (self.phoenix)
+            .submit(&ixs, main, SignPurpose::Deposit, no_journal)
+            .await?;
+        Ok(sig)
     }
     fn pacifica_main(&self, main: Option<Pubkey>) {
         self.pacifica.set_main_account(main);
@@ -234,6 +264,7 @@ pub fn run() {
             commands::pacifica_bind_agent,
             commands::pacifica_claim_access,
             commands::pacifica_withdraw,
+            commands::pacifica_deposit,
             commands::jupiter_claim,
             commands::prediction_quote,
             commands::backtest_run,

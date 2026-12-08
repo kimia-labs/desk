@@ -1,0 +1,105 @@
+.markets {
+  composes: section from "@/styles/shared.module.css";
+  height: 571px;
+}
+.text {
+  padding: 50px 44px 0;
+}
+.list {
+  position: absolute;
+  left: 0;
+  top: 220px;
+  width: min(59%, 720px);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  font-size: 11px;
+}
+.list > div {
+  height: 43px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 44px;
+}
+.list > div:nth-child(4n + 1),
+.list > div:nth-child(4n + 2) {
+  background: #1d1d1d;
+}
+.list > div:nth-child(odd) {
+  padding-right: 22px;
+}
+.list > div:nth-child(even) {
+  padding-left: 0;
+}
+.token {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+}
+.tag {
+  margin-left: auto;
+  background: #2a2a2a;
+  color: #aaa;
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 10px;
+}
+.spacer {
+  margin-left: auto;
+}
+.soon {
+  color: #777;
+}
+.flag {
+  width: 19px;
+  height: 13px;
+  border-radius: 1px;
+  border: 1px dashed #555;
+}
+/* one oversized tilted, dotted Solana mark, half cropped by the section's right edge */
+.mark {
+  position: absolute;
+  right: -300px;
+  top: 50%;
+  transform: translateY(-58%);
+  rotate: -12deg;
+  opacity: 0.45;
+  /* show the mark as a dot screen rather than solid faces */
+  mask-image: radial-gradient(circle, #000 1.3px, transparent 1.7px);
+  mask-size: 6px 6px;
+}
+
+@media (max-width: 1024px) {
+  /* the market list takes the full width; the dotted mark would sit under it */
+  .markets {
+    height: auto;
+    padding-bottom: 40px;
+  }
+  .list {
+    position: relative;
+    top: 0;
+    width: 100%;
+    margin-top: 32px;
+  }
+  .mark {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .text {
+    padding: 40px 20px 32px;
+    height: auto;
+  }
+  .list > div,
+  .list > div:nth-child(odd),
+  .list > div:nth-child(even) {
+    padding: 0 20px;
+  }
+  /* phones get a short list: SOL, BTC, ETH, HYPE, Elections, Sports (3 rows of 2);
+     the desktop 4n+1/4n+2 striping still alternates rows with these hidden */
+  .list > div:nth-child(n + 5):nth-child(-n + 12),
+  .list > div:nth-child(n + 15) {
+    display: none;
+  }
+}

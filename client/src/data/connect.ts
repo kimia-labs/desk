@@ -1,13 +1,15 @@
 import { useEffect } from "react";
 import type { Candle, Desk, Market, StreamEvent, Sub, Venue, VenueAccount } from "@/model";
 import { initSource, source, type DataSourceKind } from "@/data/source";
-import { setWallet, useAccount } from "@/store/account";
+import { refreshWalletBalances, setWallet, useAccount } from "@/store/account";
 import { STALE_AFTER_MS, TRADES_KEPT, VENUES, useMarket, type Feed } from "@/store/market";
 
 // Starts the active DataSource and pipes its stream into the stores.
 
 const FLUSH_MS = 50;
 const NEWS_POLL_MS = 30_000;
+/** Wallet SOL/USDC: one RPC call each; fund moves refresh it immediately too. */
+const WALLET_POLL_MS = 30_000;
 const SUBS_DEBOUNCE_MS = 100;
 /** feed.updatedAt only needs ~1s resolution (staleness is 10s); avoids a re-render per tick */
 const FEED_TOUCH_MS = 1000;
@@ -299,8 +301,10 @@ export async function startData(kind: DataSourceKind, serverUrl?: string): Promi
   void loadUntilComplete();
   void loadNews();
   const newsTimer = setInterval(loadNews, NEWS_POLL_MS);
+  const walletTimer = setInterval(() => void refreshWalletBalances(), WALLET_POLL_MS);
   return () => {
     stopped = true;
+    clearInterval(walletTimer);
     clearTimeout(retryTimer);
     clearInterval(watchdog);
     close();

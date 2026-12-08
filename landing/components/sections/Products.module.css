@@ -1,0 +1,34 @@
+/* product cards */
+.products {
+  composes: section from "@/styles/shared.module.css";
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.products > div + div {
+  border-left: 1px solid var(--line);
+}
+.text {
+  height: 227px;
+  padding: 50px 44px 0;
+}
+
+@media (max-width: 1024px) {
+  /* desktop line breaks in the product cards; the space before each keeps words apart */
+  .text br {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .text {
+    padding: 40px 20px 32px;
+    height: auto;
+  }
+  .products {
+    grid-template-columns: 1fr;
+  }
+  .products > div + div {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}

@@ -1,0 +1,70 @@
+.head {
+  composes: section from "@/styles/shared.module.css";
+  height: 216px;
+  padding: 50px 44px 0;
+}
+.notes {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border-top: 1px solid var(--line);
+}
+.bands {
+  composes: notes;
+  border-top: 0;
+}
+.note {
+  height: 177px;
+  padding: 22px 16px;
+}
+.note + .note {
+  border-left: 1px solid var(--line);
+}
+.date {
+  font-family: var(--font-mono), monospace;
+  font-size: 9px;
+  letter-spacing: 0.6px;
+  color: #8a8a8a;
+}
+.title {
+  margin-top: 22px;
+  font-size: 14px;
+  line-height: 21px;
+}
+.band {
+  position: relative;
+  overflow: hidden;
+  height: 118px;
+}
+/* the Boards-style bars stretch to the band's height */
+.band svg:first-child {
+  height: 100%;
+}
+
+@media (max-width: 1024px) {
+  .notes {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .note:nth-child(3) {
+    border-left: 0;
+  }
+  .note:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+  .band:nth-child(n + 3) {
+    border-top: 1px solid var(--bg);
+  }
+}
+
+@media (max-width: 760px) {
+  .head {
+    padding: 40px 20px 32px;
+    height: auto;
+  }
+  .note {
+    height: auto;
+    min-height: 150px;
+  }
+  .band {
+    height: 80px;
+  }
+}

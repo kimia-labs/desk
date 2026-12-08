@@ -5,7 +5,6 @@ import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { playFill } from "@/lib/sound";
@@ -15,12 +14,11 @@ import { isTyping } from "@/lib/hotkeys";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { BETA_CODE, PACIFICA_DEPOSIT_BLOCKED, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
 import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
   DEFAULT_SLIPPAGE_BPS,
-  LEVERAGES,
   PREDICT_MIN_USD,
   TAKER_FEE,
   decimal,
@@ -45,7 +43,7 @@ import { useAccount, usePositions } from "@/store/account";
 import { useBoards, useWidgetLink, type LinkColor } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
 import { useSettings } from "@/store/settings";
-import { useUi } from "@/store/ui";
+import { openFunds, useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
 import { AdvancedFields, LadderPreview } from "./AdvancedFields";
 import { AmountField, CheckField } from "./fields";
@@ -70,6 +68,7 @@ import {
 } from "./orderTypes";
 import type { DesignerInputs } from "./designerDraft";
 import { RiskSizing } from "./RiskSizing";
+import { LeverageField } from "./LeverageField";
 import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, type TpslLegs } from "./TpslSection";
 import { TypeMenu } from "./TypeMenu";
 import { useDesignerDraft } from "./useDesignerDraft";
@@ -128,6 +127,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const now = useNow();
 
   const [isLong, setIsLong] = useState(true);
+  /** Thumb position while dragging: the size is floored to the lot, so the derived % lags and jumps. */
+  const [dragPct, setDragPct] = useState<number | null>(null);
   const [orderType, setOrderType] = useState<TicketType>("market");
   const [draft, setDraft] = useState<AdvancedDraft>(DEFAULT_DRAFT);
   const patchDraft = (patch: Partial<AdvancedDraft>) => setDraft((d) => ({ ...d, ...patch }));
@@ -565,7 +566,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
 
   /** Derived base size: floored to the lot so it can be sent as is. */
   const toBase = (n: number) => (market.lot ? String(floorToStep(n, market.lot)) : trim(n));
-  const sizePct = available > 0 ?Math.min(100, (quote.cost / available) * 100) : 0;
+  const sizePct = available > 0 ? Math.min(100, (quote.cost / available) * 100) : 0;
+  // nothing to size against: a slider that snaps back to 0 reads as broken
+  const canSlide = available > 0 && quote.price > 0;
   const setSizePct = (pct: number) => {
     if (quote.price <= 0) return;
     const notional = (available * pct) / 100 / (1 / leverage + TAKER_FEE);
@@ -683,8 +686,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           {/* mouse aid: kept out of Tab order */}
           <Slider
             aria-label="Size as % of available margin"
-            value={[sizePct]}
-            onValueChange={([pct]) => setSizePct(pct)}
+            value={[dragPct ?? sizePct]}
+            disabled={!canSlide}
+            onValueChange={([pct]) => {
+              setDragPct(pct);
+              setSizePct(pct);
+            }}
+            onValueCommit={() => setDragPct(null)}
             max={100}
             step={1}
             thumbTabIndex={-1}
@@ -698,18 +706,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 <Label htmlFor={`${id}-lev`} className="text-[12px] font-normal text-muted-foreground">
                   Leverage
                 </Label>
-                <Select value={String(leverage)} onValueChange={(v) => setLeverage(Number(v))}>
-                  <SelectTrigger id={`${id}-lev`} size="sm" className="font-mono">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {LEVERAGES.map((l) => (
-                      <SelectItem key={l} value={String(l)} className="font-mono">
-                        {l}x
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <LeverageField id={`${id}-lev`} value={leverage} max={market.maxLeverage} symbol={market.symbol} onChange={setLeverage} />
               </div>
             )}
             <div className="flex items-center gap-3">
@@ -753,7 +750,12 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             Connect wallet
           </Button>
         ) : (
-          <SubmitButton reason={reason} flight={flight} isLong={isLong} label={quote.label} onSubmit={submit} />
+          <>
+            {wallet.kind === "key" && availableUsd !== undefined && available <= 0 && market.venue !== "jupiter_predict" && (
+              <FundVenueCta venue={market.venue} />
+            )}
+            <SubmitButton reason={reason} flight={flight} isLong={isLong} label={quote.label} onSubmit={submit} />
+          </>
         )}
       </div>
 
@@ -902,14 +904,30 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
   if (venue === "pacifica") {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled title={PACIFICA_DEPOSIT_BLOCKED}>
+        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" onClick={() => openFunds("pacifica", "deposit")}>
           Deposit to Pacifica
         </Button>
-        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first. {PACIFICA_DEPOSIT_BLOCKED}.</p>
+        <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first (min 10 USDC).</p>
       </div>
     );
   }
   return <p className="text-center text-[12px] text-muted-foreground">{VENUE_LABEL[venue]} account isn't set up yet.</p>;
+}
+
+/** Venue has nothing to trade with: move wallet funds in without leaving the ticket. */
+function FundVenueCta({ venue }: { venue: "phoenix" | "pacifica" }) {
+  const walletUsdc = useAccount((s) => s.walletBalances?.usdc);
+  return (
+    <div className="flex items-center gap-2 rounded-control bg-panel-2 px-3 py-2 text-[12px]">
+      <span className="min-w-0 flex-1 text-muted-foreground">
+        No funds on {VENUE_LABEL[venue]}.
+        {walletUsdc !== undefined && walletUsdc > 0 && <> Wallet has {formatUsd(walletUsdc)} USDC.</>}
+      </span>
+      <Button size="sm" variant="secondary" onClick={() => openFunds(venue, "deposit")}>
+        Deposit
+      </Button>
+    </div>
+  );
 }
 
 /**

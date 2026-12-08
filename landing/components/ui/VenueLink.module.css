@@ -1,0 +1,14 @@
+.venue {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+  color: inherit;
+  text-decoration: none;
+}
+a.venue:hover {
+  opacity: 0.75;
+}
+.venue img {
+  border-radius: 6px;
+}

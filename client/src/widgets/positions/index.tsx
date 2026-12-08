@@ -66,7 +66,7 @@ function Positions({ groupByVenue }: Config) {
 
   return (
     <div className="h-full overflow-auto p-3 text-[12px]">
-      <PanicButtons />
+      <PanicButtons label={perps.length > 0 ? "Perps" : undefined} />
       {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
       {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
       {orders.length > 0 && <OrdersTable orders={orders} className="mt-4" />}
@@ -75,10 +75,12 @@ function Positions({ groupByVenue }: Config) {
   );
 }
 
-/** All venues: Positions spans every market. */
-function PanicButtons() {
+/** All venues: Positions spans every market. Shares its row with the first table's title. */
+function PanicButtons({ label }: { label?: string }) {
   return (
-    <div className="mb-2 flex justify-end gap-1.5">
+    <div className="flex items-center gap-1.5 pb-1">
+      {label && <span className="mr-auto px-2 text-muted-foreground">{label}</span>}
+      <span className="ml-auto" />
       <Button size="xs" variant="ghost" aria-label="Cancel all orders (⌘⇧X)" onClick={() => requestPanic("cancel")}>
         Cancel all
       </Button>
@@ -100,13 +102,16 @@ function Pill({ positive, children }: { positive: boolean; children: ReactNode }
 function Pnl({ value, pct }: { value: number; pct?: number }) {
   return (
     <span className={cn(num, value >= 0 ? "text-pos" : "text-neg")}>
-      {formatSignedUsd(value)}
+      {/* tiny positions: "-$0.00" hides both the sign's meaning and the amount */}
+      {formatSignedUsd(value, value !== 0 && Math.abs(value) < 0.01 ? 4 : 2)}
       {pct !== undefined && <span className="ml-1 opacity-80">{formatPct(pct)}</span>}
     </span>
   );
 }
 
-const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
+const th = "px-2 py-1.5 text-left font-normal whitespace-nowrap text-muted-foreground";
+/** Last column soaks up spare width so actions sit next to the data, not at the far edge. */
+const actionsCol = "w-full";
 const td = "px-2 py-1.5 whitespace-nowrap";
 const num = "font-mono tabular-nums";
 
@@ -161,8 +166,7 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
   const totalPnl = rows.reduce((s, r) => s + r.uPnl, 0);
   const totalMargin = rows.reduce((s, r) => s + r.margin, 0);
   return (
-    <table className="w-full">
-      <caption className="pb-1 text-left text-muted-foreground">Perps</caption>
+    <table className="w-full" aria-label="Perps">
       <thead className="border-b border-line">
         <tr>
           {PERP_COLUMNS.map((column) => (
@@ -170,7 +174,7 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
               {column}
             </th>
           ))}
-          <th className={th}>
+          <th className={cn(th, actionsCol)}>
             <span className="sr-only">Actions</span>
           </th>
         </tr>
@@ -209,12 +213,21 @@ function PerpTable({ rows, groupByVenue, onClose }: { rows: Row[]; groupByVenue:
                 <td className={td}>
                   <TpslCell position={r} leg="stopLoss" />
                 </td>
-                <td className={cn(td, num)}>{r.liqPx ? formatNumber(r.liqPx, priceDecimals(r)) : "—"}</td>
-                <td className={td}>
-                  <LiqDistance value={liqDistance(r)} />
-                </td>
+                {r.liqPx ? (
+                  <>
+                    <td className={cn(td, num)}>{formatNumber(r.liqPx, priceDecimals(r))}</td>
+                    <td className={td}>
+                      <LiqDistance value={liqDistance(r)} />
+                    </td>
+                  </>
+                ) : (
+                  // venues omit it when unreachable: collateral covers the position at any price
+                  <td colSpan={2} className={cn(td, "text-muted-foreground")} title="Your collateral covers this position at any price">
+                    None
+                  </td>
+                )}
                 <td className={cn(td, num)}>{formatUsd(r.margin)}</td>
-                <td className={cn(td, "text-right")}>
+                <td className={td}>
                   <PerpActions position={r}>
                     <CloseButton row={r} onClose={onClose} />
                   </PerpActions>
@@ -259,7 +272,7 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
           <th className={th}>Mark</th>
           <th className={th}>Value</th>
           <th className={th}>uPnL</th>
-          <th className={th}>
+          <th className={cn(th, actionsCol)}>
             <span className="sr-only">Actions</span>
           </th>
         </tr>
@@ -280,7 +293,7 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
             <td className={td}>
               <Pnl value={r.uPnl} pct={pnlPct(r)} />
             </td>
-            <td className={cn(td, "text-right")}>
+            <td className={td}>
               {r.claimable ? r.positionPubkey && <ClaimButton row={r} /> : <CloseButton row={r} onClose={onClose} />}
             </td>
           </tr>
