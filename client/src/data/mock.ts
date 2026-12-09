@@ -11,6 +11,7 @@ import type {
   OpenOrder,
   OrderRequest,
   OrderResult,
+  OrderSide,
   Position,
   SecurityMode,
   StreamEvent,
@@ -24,7 +25,7 @@ import { VENUE_LABEL } from "@/model";
 import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
 import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
 import type { OrderKind, TpSl } from "@/model";
-import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome } from "@/gen";
+import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome, PairLeg, PairState } from "@/gen";
 import { mockBacktests } from "./mockBacktest";
 import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
 
@@ -567,6 +568,14 @@ function stepAlgo(a: MockAlgo, now: number) {
 
 const algoOf = (id: string) => algos.get(id) ?? fail("rejected", "No such algo");
 
+const pairs = new Map<string, PairState>();
+
+function putPair(p: PairState) {
+  pairs.set(p.id, p);
+  emit?.({ type: "pair", data: p });
+  return p;
+}
+
 // ---- stream ----
 
 let emit: ((e: StreamEvent) => void) | null = null;
@@ -853,6 +862,47 @@ export const mockSource: DataSource = {
   },
   async algoList() {
     return [...algos.values()].map((a) => a.state);
+  },
+
+  async pairOpen(spec) {
+    requireSigner();
+    const [long, short] = [spec.long, spec.short].map((l) => marketOf(l.venue, l.symbol) ?? fail("rejected", `${l.venue} has no ${l.symbol}`));
+    if (long.venue === short.venue) fail("rejected", "long and short must be on different venues");
+    for (const m of [long, short]) {
+      if (m.isolatedOnly) fail("rejected", `${VENUE_LABEL[m.venue]} ${m.symbol} is isolated-margin only`);
+      if (spec.leverage < 1 || spec.leverage > (m.maxLeverage ?? 1)) fail("rejected", `leverage ${spec.leverage}x: ${VENUE_LABEL[m.venue]} allows 1–${m.maxLeverage}x`);
+    }
+    const now = Date.now();
+    const leg = (l: typeof spec.long) => ({ venue: l.venue, symbol: l.symbol, size: "0", entry: null, fundingUsd: 0, fundingEstimated: l.venue === "phoenix" });
+    const pair: PairState = { id: crypto.randomUUID(), long: leg(spec.long), short: leg(spec.short), leverage: spec.leverage, maxSlippageBps: spec.maxSlippageBps, status: "opening", message: null, orders: 2, openedAt: now, updatedAt: now, fundingHour: now };
+    putPair(pair);
+    const send = (m: Market, side: OrderSide) =>
+      mockSource
+        .placeOrder(m.venue, { clientId: crypto.randomUUID(), symbol: m.symbol, side, kind: { type: "market", slippageBps: spec.maxSlippageBps }, size: { unit: "base", value: spec.size }, reduceOnly: false, leverage: spec.leverage })
+        .then((r) => ({ size: r.filledSize, entry: r.avgPrice ?? null, error: null as string | null }), (e) => ({ size: 0, entry: null, error: toErrorDto(e).message }));
+    const [a, b] = await Promise.all([send(long, "buy"), send(short, "sell")]);
+    const filled = (l: PairLeg, r: typeof a) => ({ ...l, size: String(r.size), entry: r.entry });
+    const error = a.error ?? b.error;
+    // ponytail: mock skips retry/trim; a one-sided fill shows up as unhedged
+    const status: PairState["status"] = a.size === b.size ? (a.size > 0 ? "open" : "failed") : "unhedged";
+    return putPair({ ...pair, long: filled(pair.long, a), short: filled(pair.short, b), status, message: error, orders: 2, updatedAt: Date.now() });
+  },
+  async pairClose(id) {
+    requireSigner();
+    const pair = pairs.get(id) ?? fail("rejected", "No such pair");
+    if (pair.status !== "open" && pair.status !== "unhedged") fail("rejected", `pair is ${pair.status}, nothing to close`);
+    putPair({ ...pair, status: "closing", message: null, updatedAt: Date.now() });
+    const close = async (l: PairLeg, side: OrderSide) => {
+      if (Number(l.size) <= 0) return l;
+      const req: OrderRequest = { clientId: crypto.randomUUID(), symbol: l.symbol, side, kind: { type: "market", slippageBps: pair.maxSlippageBps }, size: { unit: "base", value: l.size }, reduceOnly: true };
+      return mockSource.placeOrder(l.venue, req).then(() => ({ ...l, size: "0" }), () => l);
+    };
+    const [long, short] = await Promise.all([close(pair.long, "sell"), close(pair.short, "buy")]);
+    const flat = long.size === "0" && short.size === "0";
+    return putPair({ ...pair, long, short, status: flat ? "closed" : "unhedged", message: flat ? null : "close failed on one leg", updatedAt: Date.now() });
+  },
+  async pairs() {
+    return [...pairs.values()].sort((a, b) => b.openedAt - a.openedAt);
   },
 
   async walletStatus() {

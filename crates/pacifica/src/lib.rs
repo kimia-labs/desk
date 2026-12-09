@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_model::candles::{fill_gaps, interval_secs};
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Fill, FundingRate, Market, OrderKind, OrderRequest,
-    OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker,
-    TpSl, Venue, VenueAccount, VenueId,
+    Book, Candle, Decimal, Error, Event, Fill, FundingPayment, FundingRate, Market, OrderKind,
+    OrderRequest, OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer,
+    Subscription, Ticker, TpSl, Venue, VenueAccount, VenueId,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -667,6 +667,19 @@ impl Venue for Pacifica {
         Ok(out)
     }
 
+    // ponytail: first page only (newest FUNDING_PAGE rows across all symbols); page by
+    // `next_cursor` if pairs held for weeks across many coins come up short.
+    async fn funding_payments(&self, owner: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
+        let q = [
+            ("account", owner.to_string()),
+            ("limit", FUNDING_PAGE.to_string()),
+        ];
+        match self.rest.get("/funding/history", &q).await {
+            Err(Error::NotOnboarded) => Ok(vec![]),
+            r => parse::funding_payments(&r?, since),
+        }
+    }
+
     async fn run(
         &self,
         subs: watch::Receiver<Vec<Subscription>>,
@@ -835,6 +848,7 @@ mod tests {
             max_leverage: 20,
             min_order_usd: d("10"),
             max_order_usd: d("1000000"),
+            isolated_only: false,
         }
     }
 

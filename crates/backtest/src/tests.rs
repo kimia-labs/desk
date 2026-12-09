@@ -135,6 +135,7 @@ fn market(symbol: &str) -> Market {
         max_leverage: Some(50),
         event_id: None,
         isolated_only: false,
+        min_notional_usd: None,
         costs: Some(Costs {
             taker_fee: 0.0004,
             maker_fee: 0.00015,

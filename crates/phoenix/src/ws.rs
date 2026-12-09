@@ -577,6 +577,7 @@ fn handle(
             .map(|s| {
                 let mut t = live.on_stats(&s.symbol, s.to_ticker());
                 px.hilo.fill(&s.symbol, &mut t);
+                px.fill_next_funding(&s.symbol, &mut t);
                 Event::Ticker(t)
             })
             .collect(),
@@ -980,6 +981,24 @@ mod tests {
             parse(r#"{"channel":"exchange"}"#),
             Some(WsMsg::Other)
         ));
+    }
+
+    /// Sign pinned by live probe 2026-12-08: across 115 markets the rate follows the premium
+    /// (26/27 strong cases agree), so positive = longs pay, same as Pacifica.
+    #[test]
+    fn funding_sign_follows_premium() {
+        for (rate, mark, oracle) in [(0.006996, 285.86, 285.01), (-0.008521, 82.15, 82.28)] {
+            let s = format!(
+                r#"{{"channel":"marketStatsV2","stats":[{{"symbol":"X","timestamp":1,"markPrice":{mark},"oraclePrice":{oracle},"prevDayMarkPrice":1,"dayVolumeUsd":1,"currentFundingRate":{rate},"eightHourFundingRate":{}}}]}}"#,
+                rate * 8.0
+            );
+            let Some(WsMsg::Stats { stats }) = parse(&s) else {
+                panic!()
+            };
+            let t = stats[0].to_ticker();
+            let premium = t.mark.unwrap() - t.index_price.unwrap();
+            assert_eq!(t.funding_long.unwrap() > 0.0, premium > 0.0, "{s}");
+        }
     }
 
     #[test]

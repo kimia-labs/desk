@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use desk_engine::algo::{AlgoSpec, AlgoState, Exec, MarketRules, Runner};
+use desk_engine::pair::{self, LegExec, PairExec, PairLegSpec, PairSpec, PairState, PairStatus};
 use desk_engine::{Accounts, merge_books, run_venue};
 use desk_model::{
     Book, Candle, Decimal, Desk, Error, Event, Fill, FundingRate, Market, OrderRequest,
@@ -93,6 +94,9 @@ pub const DEFAULT_DEPTH: usize = 50;
 const SECURITY_FILE: &str = "security.json";
 /// Running and paused algos; restored as paused on launch.
 const ALGOS_FILE: &str = "algos.json";
+/// Every funding-arb pair, so the desk regroups legs after a restart.
+const PAIRS_FILE: &str = "pairs.json";
+const PAIR_FUNDING_EVERY: Duration = Duration::from_secs(60);
 const WALLET_DISCONNECTED_FILE: &str = "wallet-disconnected";
 const WALLET_REREAD_AFTER: Duration = Duration::from_secs(300);
 /// Tauri evals Channel JSON under 8 KiB directly; bigger goes via a fetch that can be lost.
@@ -142,6 +146,7 @@ pub struct App {
     algos: Runner,
     /// Algo state changes; taken by `start`.
     algo_changes: Mutex<Option<mpsc::UnboundedReceiver<AlgoState>>>,
+    pairs: Mutex<HashMap<String, PairState>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -253,6 +258,28 @@ fn load_algos(dir: &Path) -> Vec<AlgoState> {
     })
 }
 
+/// Saved pairs. One caught mid-open or mid-close by a crash comes back `Unhedged`: its orders'
+/// fate is unknown, so the user checks positions.
+fn load_pairs(dir: &Path) -> HashMap<String, PairState> {
+    let Ok(raw) = std::fs::read(dir.join(PAIRS_FILE)) else {
+        return HashMap::new();
+    };
+    let saved: Vec<PairState> = serde_json::from_slice(&raw).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "pairs.json unreadable; saved pairs dropped");
+        vec![]
+    });
+    saved
+        .into_iter()
+        .map(|mut p| {
+            if matches!(p.status, PairStatus::Opening | PairStatus::Closing) {
+                p.status = PairStatus::Unhedged;
+                p.message = Some("app closed mid-order: check both positions, then close".into());
+            }
+            (p.id.clone(), p)
+        })
+        .collect()
+}
+
 pub(crate) fn unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -310,6 +337,7 @@ impl App {
             equity,
             algos,
             algo_changes: Mutex::new(Some(algo_changes)),
+            pairs: Mutex::new(load_pairs(&data_dir)),
             accounts: Mutex::new(Accounts::new(&ids, no_key_status(&wallet))),
             routes: ids.iter().map(|&v| (v, watch::channel(vec![]).0)).collect(),
             restarts: ids.iter().map(|&v| (v, Arc::default())).collect(),
@@ -354,6 +382,14 @@ impl App {
                 }
             });
         }
+        let app = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PAIR_FUNDING_EVERY);
+            loop {
+                tick.tick().await;
+                app.accrue_pair_funding().await;
+            }
+        });
     }
 
     /// Persist, follow the books running algos need, and tell the UI.
@@ -780,15 +816,18 @@ impl App {
     /// Market rules plus a signer owned by the algo's task, dropped when it ends or pauses.
     /// The signer follows the Touch ID mode like any trade (see `Keystore`): it unlocks nothing
     /// beyond what one manual order would.
-    async fn algo_exec(&self, venue: VenueId, symbol: &str) -> Result<Exec> {
-        let v = self.venue(venue)?.clone();
-        let market = v
+    async fn market(&self, venue: VenueId, symbol: &str) -> Result<Market> {
+        self.venue(venue)?
             .markets()
             .await?
             .into_iter()
             .find(|m| m.symbol == symbol)
-            .ok_or_else(|| Error::Other(format!("{} has no market {symbol}", venue.as_str())))?;
-        let rules = MarketRules::from_market(&market)?;
+            .ok_or_else(|| Error::Other(format!("{} has no market {symbol}", venue.as_str())))
+    }
+
+    async fn algo_exec(&self, venue: VenueId, symbol: &str) -> Result<Exec> {
+        let v = self.venue(venue)?.clone();
+        let rules = MarketRules::from_market(&self.market(venue, symbol).await?)?;
         let owner = self.owner()?;
         let signer: Arc<dyn Signer> = Arc::new(self.signer(self.trade_key(venue)).await?);
         Ok(Exec {
@@ -824,6 +863,124 @@ impl App {
 
     pub fn algo_list(&self) -> Vec<AlgoState> {
         self.algos.list()
+    }
+
+    async fn leg_exec(&self, leg: &PairLegSpec) -> Result<LegExec> {
+        Ok(LegExec {
+            venue: self.venue(leg.venue)?.clone(),
+            signer: Arc::new(self.signer(self.trade_key(leg.venue)).await?),
+            market: self.market(leg.venue, &leg.symbol).await?,
+        })
+    }
+
+    /// Both venues' markets and signers (one unlock covers both in session mode).
+    async fn pair_exec(&self, long: &PairLegSpec, short: &PairLegSpec) -> Result<PairExec> {
+        Ok(PairExec {
+            long: self.leg_exec(long).await?,
+            short: self.leg_exec(short).await?,
+            owner: self.owner()?,
+        })
+    }
+
+    fn on_pair(&self, p: &PairState) {
+        let all: Vec<PairState> = {
+            let mut pairs = lock(&self.pairs);
+            pairs.insert(p.id.clone(), p.clone());
+            pairs.values().cloned().collect()
+        };
+        // ponytail: rewrites the file per change (a few per open/close, one per hour each).
+        let res = serde_json::to_vec(&all)
+            .map_err(|e| e.to_string())
+            .and_then(|j| {
+                std::fs::write(self.data_dir.join(PAIRS_FILE), j).map_err(|e| e.to_string())
+            });
+        if let Err(e) = res {
+            tracing::warn!(error = %e, "pairs not saved");
+        }
+        self.emit(StreamEvent::Pair(p.clone()));
+    }
+
+    /// Checks both venues, then sends both legs at once. Returns the settled pair (also
+    /// streamed as `pair` events while it runs).
+    pub async fn pair_open(&self, spec: PairSpec) -> Result<PairState> {
+        let x = self.pair_exec(&spec.long, &spec.short).await?;
+        let size = pair::prepare(&spec, &x).await?;
+        Ok(pair::open(pair::new_id(), &spec, size, &x, &|p| self.on_pair(p)).await)
+    }
+
+    /// Close both legs reduce-only. Open or Unhedged pairs only; one close at a time.
+    pub async fn pair_close(&self, id: &str) -> Result<PairState> {
+        let p = lock(&self.pairs)
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::Other(format!("no pair {id}")))?;
+        if !p.status.is_held() {
+            return Err(Error::Rejected {
+                code: "pair".into(),
+                message: format!("pair is {:?}, nothing to close", p.status),
+            });
+        }
+        let x = self
+            .pair_exec(
+                &PairLegSpec {
+                    venue: p.long.venue,
+                    symbol: p.long.symbol.clone(),
+                },
+                &PairLegSpec {
+                    venue: p.short.venue,
+                    symbol: p.short.symbol.clone(),
+                },
+            )
+            .await?;
+        // Claim it under the lock so a second click can't close it twice.
+        {
+            let mut pairs = lock(&self.pairs);
+            match pairs.get_mut(id) {
+                Some(cur) if cur.status == p.status => cur.status = PairStatus::Closing,
+                _ => {
+                    return Err(Error::Rejected {
+                        code: "pair".into(),
+                        message: "pair changed meanwhile; try again".into(),
+                    });
+                }
+            }
+        }
+        Ok(pair::close(p, &x, &|p| self.on_pair(p)).await)
+    }
+
+    /// Newest first.
+    pub fn pairs(&self) -> Vec<PairState> {
+        let mut v: Vec<PairState> = lock(&self.pairs).values().cloned().collect();
+        v.sort_by(|a, b| b.opened_at.cmp(&a.opened_at).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    /// Funding for held pairs, once per hour boundary (cheap no-op otherwise).
+    pub(crate) async fn accrue_pair_funding(&self) {
+        let Some(owner) = self.wallet().pubkey else {
+            return;
+        };
+        let now = unix_ms();
+        let held: Vec<PairState> = lock(&self.pairs)
+            .values()
+            .filter(|p| p.status.is_held() && p.funding_hour + 3_600_000 <= now)
+            .cloned()
+            .collect();
+        for mut p in held {
+            let (Ok(long), Ok(short)) = (self.venue(p.long.venue), self.venue(p.short.venue))
+            else {
+                continue;
+            };
+            if pair::accrue_funding(&mut p, long.as_ref(), short.as_ref(), &owner, now).await {
+                // A close may have started meanwhile: only write back over a held pair.
+                let still_held = lock(&self.pairs)
+                    .get(&p.id)
+                    .is_some_and(|cur| cur.status == p.status);
+                if still_held {
+                    self.on_pair(&p);
+                }
+            }
+        }
     }
 
     pub async fn cancel_order(

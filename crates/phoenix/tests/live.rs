@@ -18,6 +18,41 @@ fn px() -> Phoenix {
     Phoenix::new(cfg)
 }
 
+/// Funding sign: where the premium (mark − index) and the rate are both clearly non-zero, the
+/// rate must follow the premium (positive = longs pay). Also: next settlement within the hour.
+#[tokio::test]
+#[ignore = "live mainnet"]
+async fn live_funding_sign_and_next_settlement() {
+    let ts = px().tickers().await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let (mut agree, mut strong) = (0, 0);
+    for t in &ts {
+        let (Some(rate), Some(mark), Some(index)) = (t.funding_long, t.mark, t.index_price) else {
+            continue;
+        };
+        let premium = mark / index - 1.0;
+        // 0.004%/h and 0.02%: above the ~0.00125%/h base rate and one-tick noise
+        if rate.abs() > 0.00004 && premium.abs() > 0.0002 {
+            strong += 1;
+            agree += usize::from((rate > 0.0) == (premium > 0.0));
+        }
+        let next = t.next_funding_at.expect("next_funding_at");
+        assert!(
+            next > now && next <= now + 3_600_000,
+            "{}: {next}",
+            t.market_id
+        );
+    }
+    println!(
+        "{agree}/{strong} strong cases follow the premium over {} markets",
+        ts.len()
+    );
+    assert!(strong >= 5 && agree * 10 >= strong * 8, "{agree}/{strong}");
+}
+
 #[tokio::test]
 #[ignore = "live mainnet"]
 async fn live_markets_book_candles() {

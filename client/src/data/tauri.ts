@@ -44,6 +44,9 @@ export const tauriSource: DataSource = {
   algoResume: (id) => call("algo_resume", { id }),
   algoCancel: (id) => call("algo_cancel", { id }),
   algoList: () => call("algo_list"),
+  pairOpen: (spec) => call("pair_open", { spec }),
+  pairClose: (id) => call("pair_close", { id }),
+  pairs: () => call("pairs"),
 
   walletStatus: () => call("wallet_status"),
   walletCreate: (password, touchId) => call("wallet_create", { password, touchId }),

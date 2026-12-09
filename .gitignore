@@ -5,3 +5,5 @@ infra/**/.terraform/
 *.tfvars
 .DS_Store
 __pycache__/
+
+.env

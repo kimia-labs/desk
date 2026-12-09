@@ -10,6 +10,7 @@ import { startData } from "@/data/connect";
 import { attachSession } from "@/store/session";
 import { toErrorDto, type DataSourceKind } from "@/data/source";
 import { useBoards } from "@/store/boards";
+import { usePairWatch } from "@/store/pairs";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { TopNav } from "@/shell/TopNav";
@@ -40,6 +41,7 @@ export default function App() {
   const requestCloseBoard = useCallback((id: string) => setClosingBoardId(id), []);
   useShortcuts(requestCloseBoard);
   useSessionActivity();
+  usePairWatch();
 
   useEffect(() => {
     let stop: (() => void) | undefined;

@@ -35,6 +35,8 @@ import type {
   EquityPoint,
   FundingRate,
   OrderOutcome,
+  PairSpec,
+  PairState,
   RunSpec,
   RunSummary,
   SessionStatus,
@@ -103,6 +105,13 @@ export interface DataSource {
   algoResume(id: string): Promise<AlgoState>;
   algoCancel(id: string): Promise<void>;
   algoList(): Promise<AlgoState[]>;
+  // funding-arb pairs (run in Rust; progress streams as `pair` events)
+  /** Checks both venues first (nothing sent on a failed check), then both legs at once. */
+  pairOpen(spec: PairSpec): Promise<PairState>;
+  /** Both legs reduce-only; open or unhedged pairs. */
+  pairClose(id: string): Promise<PairState>;
+  /** Every pair, newest first (closed and failed too). */
+  pairs(): Promise<PairState[]>;
   // wallet
   walletStatus(): Promise<WalletStatus>;
   /**

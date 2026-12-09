@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Costs, Decimal, Error, Fill, FundingRate, Level, Market, MarketKind, OpenOrder,
-    OpenOrderType, OrderResult, OrderSide, OrderStatus, Position, Result, Side, Ticker, Trade,
-    VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Costs, Decimal, Error, Fill, FundingPayment, FundingRate, Level, Market,
+    MarketKind, OpenOrder, OpenOrderType, OrderResult, OrderSide, OrderStatus, Position, Result,
+    Side, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -53,6 +53,7 @@ pub(crate) struct MarketMeta {
     pub max_leverage: u32,
     pub min_order_usd: Decimal,
     pub max_order_usd: Decimal,
+    pub isolated_only: bool,
 }
 
 /// `/info` → perps only (`instrument_type == "perpetual"`; spot rows like `SOL-USDC` dropped).
@@ -83,6 +84,7 @@ fn market_row(r: &Value) -> Option<MarketMeta> {
         max_leverage: r.get("max_leverage")?.as_u64()? as u32,
         min_order_usd: dec(r, "min_order_size").unwrap_or(Decimal::TEN),
         max_order_usd: dec(r, "max_order_size").unwrap_or(Decimal::MAX),
+        isolated_only: r.get("isolated_only").and_then(Value::as_bool) == Some(true),
     })
 }
 
@@ -120,7 +122,8 @@ impl MarketMeta {
             min_size: self.lot.to_f64(),
             max_leverage: Some(self.max_leverage),
             event_id: None,
-            isolated_only: false,
+            isolated_only: self.isolated_only,
+            min_notional_usd: self.min_order_usd.to_f64(),
             costs: None,
         }
     }
@@ -132,7 +135,9 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
     let symbol = str_of(r, "symbol")?;
     let mark = num(r, "mark")?;
     let yesterday = num(r, "yesterday_price").unwrap_or(-1.0);
-    let funding = num(r, "funding");
+    // `funding` is the rate settled last hour; `next_funding` is the one accruing now (what
+    // Phoenix's current rate means too).
+    let funding = num(r, "next_funding").or_else(|| num(r, "funding"));
     let ts = r.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
     Some(Ticker {
         market_id: Market::make_id(V, symbol),
@@ -584,11 +589,13 @@ pub(crate) fn history_order(data: &Value, client_id: &str) -> Option<OrderResult
 
 /// REST `/trades/history` rows. `entry_price` is the fill price; `price` is the current mark.
 /// REST `/funding_rate/history` rows (newest first) → rates in `[from, to]`, oldest first.
+/// The rate settled at `created_at` is the row's `next_funding_rate`; its `funding_rate` is
+/// the previous hour's (live payouts 2026-12-08 match `next_funding_rate`).
 pub(crate) fn funding_history(data: &Value, from: i64, to: i64) -> Result<Vec<FundingRate>> {
     let mut out = vec![];
     for r in arr(data)? {
         let time = r.get("created_at").and_then(Value::as_i64);
-        let (Some(time), Some(rate)) = (time, num(r, "funding_rate")) else {
+        let (Some(time), Some(rate)) = (time, num(r, "next_funding_rate")) else {
             return Err(Error::Decode(format!("funding rate: {}", short(r))));
         };
         if (from..=to).contains(&time) {
@@ -596,6 +603,29 @@ pub(crate) fn funding_history(data: &Value, from: i64, to: i64) -> Result<Vec<Fu
         }
     }
     out.sort_by_key(|f| f.time);
+    Ok(out)
+}
+
+/// `/funding/history?account=` rows at or after `since` (unix ms). `payout` is signed USD
+/// (positive = received), `amount` the position size it was paid on.
+pub(crate) fn funding_payments(data: &Value, since: i64) -> Result<Vec<FundingPayment>> {
+    let mut out = vec![];
+    for r in arr(data)? {
+        let at = r.get("created_at").and_then(Value::as_i64);
+        let (Some(at), Some(symbol), Some(payout_usd), Some(size)) =
+            (at, str_of(r, "symbol"), num(r, "payout"), num(r, "amount"))
+        else {
+            return Err(Error::Decode(format!("funding payment: {}", short(r))));
+        };
+        if at >= since {
+            out.push(FundingPayment {
+                symbol: symbol.to_string(),
+                payout_usd,
+                position_size: size.abs(),
+                at,
+            });
+        }
+    }
     Ok(out)
 }
 
@@ -694,23 +724,24 @@ mod tests {
 
     #[test]
     fn parses_funding_history_in_range_oldest_first() {
-        // Shape captured live (newest first).
+        // HYPE rows captured live (newest first). The account payout at 1796734808494 used
+        // -0.00001124: the newest row's next_funding_rate.
         let d = json!([
-            {"oracle_price":"59.49","funding_rate":"0.0000125","next_funding_rate":"0.00000617","created_at":3000},
-            {"oracle_price":"59.87","funding_rate":"-0.00000567","next_funding_rate":"0.0000125","created_at":2000},
-            {"oracle_price":"59.90","funding_rate":"0.0000125","next_funding_rate":"0.00000567","created_at":1000}
+            {"oracle_price":"59.493848","funding_rate":"-0.00001351","next_funding_rate":"-0.00001124","created_at":1796734803594i64},
+            {"oracle_price":"60.036122","funding_rate":"0.0000011","next_funding_rate":"-0.00001351","created_at":1796731203594i64},
+            {"oracle_price":"59.778476","funding_rate":"0.00000714","next_funding_rate":"0.0000011","created_at":1796727603593i64}
         ]);
-        let f = funding_history(&d, 2000, 3000).unwrap();
+        let f = funding_history(&d, 1796731203594, 1796734803594).unwrap();
         assert_eq!(
             f,
             [
                 FundingRate {
-                    time: 2000,
-                    rate: -0.00000567
+                    time: 1796731203594,
+                    rate: -0.00001351
                 },
                 FundingRate {
-                    time: 3000,
-                    rate: 0.0000125
+                    time: 1796734803594,
+                    rate: -0.00001124
                 }
             ]
         );
@@ -718,13 +749,33 @@ mod tests {
     }
 
     #[test]
+    fn parses_funding_payments_since() {
+        // Live rows: short (ask) received at a positive rate, paid at a negative one.
+        let d = json!([
+            {"history_id":66118081,"symbol":"ZEC","side":"ask","amount":"34.3","payout":"0.323955","rate":"0.0000125","created_at":1796734819294i64},
+            {"history_id":66115926,"symbol":"HYPE","side":"ask","amount":"1178.55","payout":"-0.787719","rate":"-0.00001124","created_at":1796734808494i64}
+        ]);
+        let p = funding_payments(&d, 1796734808494).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[1].symbol, "HYPE");
+        assert_eq!(p[1].payout_usd, -0.787719);
+        assert_eq!(p[1].position_size, 1178.55);
+        assert_eq!(funding_payments(&d, 1796734819294).unwrap().len(), 1);
+        assert!(funding_payments(&json!([{"symbol":"X"}]), 0).is_err());
+    }
+
+    #[test]
     fn parses_ticker_and_oi() {
-        let r = json!({"funding":"0.0000125","mark":"110","mid":"110","next_funding":"0.0000125","open_interest":"2","oracle":"110","symbol":"SOL","timestamp":1796652765234i64,"volume_24h":"5705.5","yesterday_price":"100"});
+        let r = json!({"funding":"0.0000125","mark":"110","mid":"110","next_funding":"0.000008","open_interest":"2","oracle":"110","symbol":"SOL","timestamp":1796652765234i64,"volume_24h":"5705.5","yesterday_price":"100"});
         let t = ticker(&r).unwrap();
         assert_eq!(t.market_id, "pacifica:SOL");
         assert!((t.change24h - 0.1).abs() < 1e-12);
-        assert_eq!(t.funding_long, Some(0.0000125));
-        assert_eq!(t.funding_short, Some(-0.0000125));
+        assert_eq!(
+            t.funding_long,
+            Some(0.000008),
+            "next_funding, not last settled"
+        );
+        assert_eq!(t.funding_short, Some(-0.000008));
         assert_eq!(t.updated_at, 1796652765234);
         assert_eq!(t.index_price, Some(110.0));
         assert_eq!(

@@ -17,6 +17,9 @@ import { source, toErrorDto } from "@/data/source";
 import { requestPanic } from "@/shell/PanicMenu";
 import { useAccount, usePositions } from "@/store/account";
 import { VENUES as ALL_VENUES, marketById } from "@/store/market";
+import { isHeld } from "@/lib/pairs";
+import { usePairs } from "@/store/pairs";
+import { PairsSection } from "@/widgets/positions/PairsSection";
 import { PerpActions } from "@/widgets/positions/PerpActions";
 import { liqDistance, roe } from "@/widgets/positions/positionMath";
 import { TpslCell } from "@/widgets/positions/TpslCell";
@@ -54,12 +57,14 @@ function Positions({ groupByVenue }: Config) {
   const positions = usePositions();
   const desk = useAccount((s) => s.desk);
   const orders = desk?.venues.flatMap((v) => v.openOrders) ?? [];
+  const allPairs = usePairs((s) => s.pairs);
+  const pairs = allPairs?.filter(isHeld) ?? [];
   const [closing, setClosing] = useState<string | null>(null);
 
   const rows: Row[] = positions.map((p) => ({ ...p, key: rowKey(p) }));
   const close = (r: Row) => setClosing(r.key);
   const closingRow = rows.find((r) => r.key === closing) ?? null;
-  if (rows.length === 0 && orders.length === 0) return <WidgetEmpty message="No positions" action={OPEN_TICKET_ACTION} />;
+  if (rows.length === 0 && orders.length === 0 && pairs.length === 0) return <WidgetEmpty message="No positions" action={OPEN_TICKET_ACTION} />;
 
   const perps = rows.filter((r) => r.kind !== "prediction");
   const predictions = rows.filter((r) => r.kind === "prediction");
@@ -67,6 +72,7 @@ function Positions({ groupByVenue }: Config) {
   return (
     <div className="h-full overflow-auto p-3 text-[12px]">
       <PanicButtons label={perps.length > 0 ? "Perps" : undefined} />
+      {pairs.length > 0 && <PairsSection pairs={pairs} />}
       {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
       {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
       {orders.length > 0 && <OrdersTable orders={orders} className="mt-4" />}
