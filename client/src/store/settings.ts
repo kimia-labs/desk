@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { DEFAULT_HOTKEYS, type Hotkeys } from "@/lib/hotkeys";
 import { persistStorage } from "@/lib/persist";
-import { DEFAULT_SERVER_URL, type DataSourceKind } from "@/data/source";
+import type { DataSourceKind } from "@/data/source";
 
 /** "every" = Touch ID per trade; otherwise unlock window in minutes. Wallet & Signing.md.
  *  Cache of the source's SecurityMode (Rust persists it); Settings → Security syncs both. */
@@ -32,7 +32,7 @@ type SettingsStore = {
   onboarded: boolean;
   /** Which DataSource drives the app (read at startup; switching reloads) */
   dataSource: DataSourceKind;
-  /** desk-server base URL, used when dataSource is "server" */
+  /** desk-server base URL, used when dataSource is "server". Empty = build default (serverUrlOr). */
   serverUrl: string;
   set: (patch: Partial<Omit<SettingsStore, "set">>) => void;
 };
@@ -52,7 +52,7 @@ export const useSettings = create<SettingsStore>()(
       hotkeys: DEFAULT_HOTKEYS,
       onboarded: false,
       dataSource: IN_TAURI ? "server" : "mock",
-      serverUrl: DEFAULT_SERVER_URL,
+      serverUrl: "",
       set: (patch) => set(patch),
     }),
     {
@@ -61,16 +61,20 @@ export const useSettings = create<SettingsStore>()(
       // v1: confirmOrders default flipped to false (large-order guard replaces it). v2: sizePresets. v3: hotkeys.
       // v4: older builds saved "mock" after any failed start; the desktop app goes back to Rust.
       // v5: market data via desk-server by default; "rust" (direct) moves to "server".
-      version: 5,
-      migrate: (state, version) => {
-        const s = state as Partial<SettingsStore>;
-        const v1 = version < 1 ? { ...s, confirmOrders: false } : s;
-        const v2 = version < 2 ? { ...v1, sizePresets: DEFAULT_SIZE_PRESETS } : v1;
-        const v3 = version < 3 ? { ...v2, hotkeys: DEFAULT_HOTKEYS } : v2;
-        const v4 = version < 4 && IN_TAURI ? { ...v3, dataSource: "rust" as const } : v3;
-        const v5 = version < 5 && v4.dataSource === "rust" ? { ...v4, dataSource: "server" as const } : v4;
-        return { serverUrl: DEFAULT_SERVER_URL, ...v5 } as SettingsStore;
-      },
+      // v6: serverUrl "" = build default; the old saved default resets to it.
+      version: 6,
+      migrate: migrateSettings,
     },
   ),
 );
+
+export function migrateSettings(state: unknown, version: number): SettingsStore {
+  const s = state as Partial<SettingsStore>;
+  const v1 = version < 1 ? { ...s, confirmOrders: false } : s;
+  const v2 = version < 2 ? { ...v1, sizePresets: DEFAULT_SIZE_PRESETS } : v1;
+  const v3 = version < 3 ? { ...v2, hotkeys: DEFAULT_HOTKEYS } : v2;
+  const v4 = version < 4 && IN_TAURI ? { ...v3, dataSource: "rust" as const } : v3;
+  const v5 = version < 5 && v4.dataSource === "rust" ? { ...v4, dataSource: "server" as const } : v4;
+  const v6 = version < 6 && v5.serverUrl === "http://localhost:8080" ? { ...v5, serverUrl: "" } : v5;
+  return { serverUrl: "", ...v6 } as SettingsStore;
+}

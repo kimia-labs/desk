@@ -5,6 +5,9 @@ mod dto;
 mod equity;
 #[cfg(target_os = "macos")]
 mod lifecycle;
+mod lp;
+mod server_venue;
+mod spot;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -23,6 +26,14 @@ use desk_phoenix::Phoenix;
 use tauri::{Emitter, Manager};
 
 use app::{App, Setup};
+
+/// Commands whose slice hasn't landed yet.
+fn not_built() -> desk_model::Error {
+    desk_model::Error::Rejected {
+        code: "not_built".into(),
+        message: "lands with its slice".into(),
+    }
+}
 
 const PUBLIC_RPC: &str = "https://api.mainnet-beta.solana.com";
 
@@ -270,6 +281,10 @@ pub fn run() {
             commands::pacifica_deposit,
             commands::jupiter_claim,
             commands::prediction_quote,
+            commands::spot_quote,
+            commands::spot_swap,
+            commands::lp_positions,
+            commands::set_server_url,
             commands::backtest_run,
             commands::backtest_cancel,
             commands::backtest_runs,

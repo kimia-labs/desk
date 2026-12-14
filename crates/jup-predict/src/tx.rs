@@ -10,16 +10,25 @@ use desk_model::{Error, Pubkey, Result, SignPurpose, Signature, Signer};
 pub const COSIGNER: &str = "AJooF3xRkSx1PUC5Y9dNZHy9LMHcx5xKhPxj4iW4jepf";
 pub const PREDICTION_PROGRAM: &str = "3ZZuTbwC6aJbvteyVxXUS7gtFYdf7AuXeitx6VyvjvUp";
 
-/// Programs a Jupiter Prediction tx may invoke (research checklist step 7). Anything else → reject.
-const ALLOWED_PROGRAMS: &[&str] = &[
-    PREDICTION_PROGRAM,
-    "ComputeBudget111111111111111111111111111111",
-    SYSTEM_PROGRAM,
-    "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
-    TOKEN_PROGRAM,
-    TOKEN_2022_PROGRAM,
-    "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
-];
+/// Who may sign besides the fee payer (= user) and which programs a tx may invoke.
+pub struct VerifyPolicy {
+    pub cosigners: &'static [&'static str],
+    pub programs: &'static [&'static str],
+}
+
+/// Jupiter Prediction order/claim txs (research checklist step 7).
+pub const PREDICT_POLICY: VerifyPolicy = VerifyPolicy {
+    cosigners: &[COSIGNER],
+    programs: &[
+        PREDICTION_PROGRAM,
+        "ComputeBudget111111111111111111111111111111",
+        SYSTEM_PROGRAM,
+        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+        TOKEN_PROGRAM,
+        TOKEN_2022_PROGRAM,
+        "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+    ],
+};
 
 pub(crate) const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
 pub(crate) const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -57,10 +66,20 @@ pub struct Tx {
 #[derive(Debug)]
 pub(crate) struct MessageInfo {
     pub num_signers: usize,
-    /// Static account keys (v0 lookup-table keys excluded; programs can't come from ALTs).
+    /// Static account keys (lookup-table keys excluded).
     pub keys: Vec<[u8; 32]>,
-    /// (program id, instruction data) per top-level instruction.
-    pub ixs: Vec<([u8; 32], Vec<u8>)>,
+    /// (program index into static ++ loaded keys, instruction data) per top-level instruction.
+    pub ixs: Vec<(usize, Vec<u8>)>,
+    pub lookups: Vec<Lookup>,
+}
+
+/// A v0 address lookup table reference. The runtime loads all `writable` entries of every
+/// table, then all `readonly` ones, after the static keys.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lookup {
+    pub table: [u8; 32],
+    pub writable: Vec<u8>,
+    pub readonly: Vec<u8>,
 }
 
 fn bad(what: &str) -> Error {
@@ -134,7 +153,8 @@ impl Tx {
     pub(crate) fn info(&self) -> Result<MessageInfo> {
         let m = &self.message;
         let mut pos = 0;
-        if m.first().is_some_and(|b| b & 0x80 != 0) {
+        let v0 = m.first().is_some_and(|b| b & 0x80 != 0);
+        if v0 {
             if m[0] != 0x80 {
                 return Err(bad("unsupported message version"));
             }
@@ -150,25 +170,41 @@ impl Tx {
         let nix = shortvec(m, &mut pos)?;
         let mut ixs = vec![];
         for _ in 0..nix {
-            let idx = take(m, &mut pos, 1)?[0] as usize;
-            let program = *keys
-                .get(idx)
-                .ok_or_else(|| bad("program id not in static keys"))?;
+            let program = take(m, &mut pos, 1)?[0] as usize;
             let na = shortvec(m, &mut pos)?;
             take(m, &mut pos, na)?;
             let nd = shortvec(m, &mut pos)?;
             ixs.push((program, take(m, &mut pos, nd)?.to_vec()));
         }
+        let mut lookups = vec![];
+        for _ in 0..if v0 { shortvec(m, &mut pos)? } else { 0 } {
+            let table = take(m, &mut pos, 32)?.try_into().unwrap();
+            let nw = shortvec(m, &mut pos)?;
+            let writable = take(m, &mut pos, nw)?.to_vec();
+            let nr = shortvec(m, &mut pos)?;
+            let readonly = take(m, &mut pos, nr)?.to_vec();
+            lookups.push(Lookup {
+                table,
+                writable,
+                readonly,
+            });
+        }
         Ok(MessageInfo {
             num_signers,
             keys,
             ixs,
+            lookups,
         })
     }
 
-    /// Reject anything that isn't a Jupiter Prediction tx for `user`: fee payer (slot 0) = user,
-    /// every other signer = Jupiter co-signer, invoked programs ⊆ allow-list.
-    pub fn verify(&self, user: &Pubkey) -> Result<()> {
+    /// Lookup tables to resolve (RPC `getAddressLookupTable`) into `verify`'s `loaded` keys.
+    pub fn lookups(&self) -> Result<Vec<Lookup>> {
+        Ok(self.info()?.lookups)
+    }
+
+    /// Fee payer = `user`, other signers ⊆ `policy.cosigners`, programs ⊆ `policy.programs`.
+    /// `loaded`: lookup-table keys in runtime order; empty = programs must be static keys.
+    pub fn verify(&self, user: &Pubkey, policy: &VerifyPolicy, loaded: &[[u8; 32]]) -> Result<()> {
         let info = self.info()?;
         let reject = |m: String| {
             Err(Error::Rejected {
@@ -192,15 +228,26 @@ impl Tx {
                 Pubkey(info.keys[0])
             ));
         }
-        let cosigner = Pubkey::from_base58(COSIGNER)?;
         for k in &info.keys[1..info.num_signers] {
-            if *k != cosigner.0 {
-                return reject(format!("unexpected signer {}", Pubkey(*k)));
+            let k = Pubkey(*k).to_string();
+            if !policy.cosigners.contains(&k.as_str()) {
+                return reject(format!("unexpected signer {k}"));
             }
         }
-        for (p, data) in &info.ixs {
+        let wanted: usize = info
+            .lookups
+            .iter()
+            .map(|l| l.writable.len() + l.readonly.len())
+            .sum();
+        if !loaded.is_empty() && loaded.len() != wanted {
+            return reject(format!("{} loaded keys, tx loads {wanted}", loaded.len()));
+        }
+        for (idx, data) in &info.ixs {
+            let Some(p) = info.keys.iter().chain(loaded).nth(*idx) else {
+                return reject(format!("program index {idx} not resolved"));
+            };
             let p = Pubkey(*p).to_string();
-            if !ALLOWED_PROGRAMS.contains(&p.as_str()) {
+            if !policy.programs.contains(&p.as_str()) {
                 return reject(format!("unexpected program {p}"));
             }
             if let Some(what) = forbidden_ix(&p, data) {
@@ -317,7 +364,11 @@ pub(crate) mod tests {
         let info = tx.info().unwrap();
         assert_eq!(info.num_signers, 2);
         assert_eq!(info.ixs.len(), 3);
-        assert_eq!(Pubkey(info.ixs[2].0).to_string(), PREDICTION_PROGRAM);
+        assert_eq!(
+            Pubkey(info.keys[info.ixs[2].0]).to_string(),
+            PREDICTION_PROGRAM
+        );
+        assert_eq!(info.lookups[0].table, [9; 32]);
         assert_eq!(info.ixs[2].1, vec![0xde, 0xad, 0xbe]);
         assert!(Tx::from_bytes(&[2, 0, 0]).is_err());
     }
@@ -325,19 +376,25 @@ pub(crate) mod tests {
     #[test]
     fn verify_rules() {
         let user = FakeSigner::new(1).pubkey();
-        build_tx(user.0, None).verify(&user).unwrap();
+        build_tx(user.0, None)
+            .verify(&user, &PREDICT_POLICY, &[])
+            .unwrap();
         // wrong fee payer
         let other = FakeSigner::new(2).pubkey();
-        assert!(build_tx(other.0, None).verify(&user).is_err());
+        assert!(
+            build_tx(other.0, None)
+                .verify(&user, &PREDICT_POLICY, &[])
+                .is_err()
+        );
         // unknown program
         let evil = build_tx(user.0, Some([5; 32]));
-        let e = evil.verify(&user).unwrap_err();
+        let e = evil.verify(&user, &PREDICT_POLICY, &[]).unwrap_err();
         assert!(e.to_string().contains("unexpected program"), "{e}");
         // co-signer swapped for an unknown signer
         let mut t = build_tx(user.0, None);
         t.message[5 + 32..5 + 64].copy_from_slice(&[4; 32]);
         assert!(
-            t.verify(&user)
+            t.verify(&user, &PREDICT_POLICY, &[])
                 .unwrap_err()
                 .to_string()
                 .contains("unexpected signer")
@@ -345,7 +402,7 @@ pub(crate) mod tests {
         // slot count mismatch
         let mut t = build_tx(user.0, None);
         t.signatures.pop();
-        assert!(t.verify(&user).is_err());
+        assert!(t.verify(&user, &PREDICT_POLICY, &[]).is_err());
     }
 
     #[test]
@@ -353,7 +410,9 @@ pub(crate) mod tests {
         let user = FakeSigner::new(1).pubkey();
         let reject = |prog: &str, data: Vec<u8>| {
             let t = build_tx_ixs(user.0, vec![(pk(prog), data)]);
-            t.verify(&user).unwrap_err().to_string()
+            t.verify(&user, &PREDICT_POLICY, &[])
+                .unwrap_err()
+                .to_string()
         };
         assert!(reject(SYSTEM_PROGRAM, vec![1, 0, 0, 0, 9]).contains("System Assign"));
         assert!(reject(SYSTEM_PROGRAM, vec![10, 0, 0, 0]).contains("AssignWithSeed"));
@@ -371,7 +430,44 @@ pub(crate) mod tests {
                 (pk(TOKEN_PROGRAM), vec![12, 1]),
             ],
         );
-        ok.verify(&user).unwrap();
+        ok.verify(&user, &PREDICT_POLICY, &[]).unwrap();
+    }
+
+    #[test]
+    fn verify_resolves_lookup_table_programs() {
+        const SWAP: VerifyPolicy = VerifyPolicy {
+            cosigners: &[],
+            programs: &["JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"],
+        };
+        let user = FakeSigner::new(1).pubkey();
+        // one signer, one ix whose program (index 1) is the table's first loaded key
+        let mut m = vec![0x80, 1, 0, 0, 1];
+        m.extend_from_slice(&user.0);
+        m.extend_from_slice(&[7; 32]);
+        m.extend_from_slice(&[1, 1, 0, 0]);
+        m.push(1);
+        m.extend_from_slice(&[9; 32]);
+        m.extend_from_slice(&[1, 0, 1, 3]);
+        let tx = Tx {
+            signatures: vec![[0; 64]],
+            message: m,
+        };
+        let err = |loaded: &[[u8; 32]]| tx.verify(&user, &SWAP, loaded).unwrap_err().to_string();
+        let jup = pk(SWAP.programs[0]);
+        tx.verify(&user, &SWAP, &[jup, [3; 32]]).unwrap();
+        assert!(err(&[]).contains("not resolved"));
+        assert!(err(&[[5; 32], jup]).contains("unexpected program"));
+        assert!(err(&[jup]).contains("loaded keys"));
+        assert_eq!(tx.lookups().unwrap()[0].readonly, vec![3]);
+        // a co-signed predict tx has a signer the swap policy doesn't pin
+        let predict = build_tx(user.0, None);
+        assert!(
+            predict
+                .verify(&user, &SWAP, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("unexpected signer")
+        );
     }
 
     #[tokio::test]
