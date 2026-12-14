@@ -6,6 +6,7 @@ import { usePoll } from "@/lib/usePoll";
 import { cn } from "@/lib/utils";
 import type { LpPosition } from "@/model";
 import { useAccount } from "@/store/account";
+import { useSettings } from "@/store/settings";
 import type { WidgetModule } from "@/widgets/types";
 
 // RPC reads, not CoinGecko credits; a minute keeps fees fresh enough.
@@ -14,7 +15,7 @@ export const NOT_READ = "Orca only. Raydium CLMM and Meteora DLMM are not read."
 
 const th = "px-3 py-1 font-normal";
 const num = "px-3 py-1 text-right font-mono tabular-nums";
-const usd = (v?: number) => (v === undefined ? "—" : formatUsd(v));
+const MASK = "••••";
 
 /** Orca positions of the connected wallet; shared with the portfolio LP section. */
 export function LpPositions() {
@@ -46,6 +47,8 @@ export function LpPositions() {
 }
 
 function Row({ p }: { p: LpPosition }) {
+  const hide = useSettings((s) => s.hideBalances);
+  const usd = (v?: number) => (v === undefined ? "—" : hide ? MASK : formatUsd(v));
   const il = p.valueUsd !== undefined && p.depositedUsd !== undefined ? p.valueUsd - p.depositedUsd : undefined;
   const range = p.lowerPx !== undefined && p.upperPx !== undefined ? `${formatNumber(p.lowerPx, 4)}–${formatNumber(p.upperPx, 4)}` : "—";
   return (
@@ -59,7 +62,7 @@ function Row({ p }: { p: LpPosition }) {
       </td>
       <td className={num}>{usd(p.valueUsd)}</td>
       <td className={num}>{usd(p.feesUsd)}</td>
-      <td className={cn(num, il === undefined ? "text-muted-foreground" : il >= 0 ? "text-pos" : "text-neg")}>{il === undefined ? "IL n/a" : formatSignedUsd(il)}</td>
+      <td className={cn(num, il === undefined ? "text-muted-foreground" : il >= 0 ? "text-pos" : "text-neg")}>{il === undefined ? "IL n/a" : hide ? MASK : formatSignedUsd(il)}</td>
     </tr>
   );
 }
