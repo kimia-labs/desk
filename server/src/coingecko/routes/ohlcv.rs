@@ -89,7 +89,9 @@ fn tokens(rows: &[Row]) -> Vec<CohortPool> {
         };
         token.pool = pool.clone();
         token.dex = dex.clone();
-        token.graduated_at = token.curve_pool.is_some().then_some(*at);
+        if token.curve_pool.is_some() {
+            token.graduated_at.get_or_insert(*at);
+        }
     }
     out
 }
@@ -119,6 +121,7 @@ mod tests {
             row("curveB", "mintB", "launchpad_new", "pump-fun", 150),
             row("swapA", "mintA", "dex_new", "pumpswap", 200),
             row("dexC", "mintC", "dex_new", "raydium", 300),
+            row("rayA", "mintA", "dex_new", "raydium", 400),
         ];
         let got = tokens(&rows);
         let summary: Vec<_> = got
@@ -137,7 +140,7 @@ mod tests {
         assert_eq!(
             summary,
             [
-                ("mintA", Some("curveA"), "swapA", "pumpswap", 100, Some(200)),
+                ("mintA", Some("curveA"), "rayA", "raydium", 100, Some(200)),
                 ("mintB", Some("curveB"), "curveB", "pump-fun", 150, None),
                 ("mintC", None, "dexC", "raydium", 300, None),
             ]
