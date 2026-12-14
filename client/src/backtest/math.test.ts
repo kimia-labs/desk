@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import type { BtStats, BtTrade, RunSpec } from "@/gen";
+import type { BtStats, BtTrade, Market, RunSpec } from "@/gen";
 import {
   barCount,
   dotGrid,
@@ -7,7 +7,9 @@ import {
   equityMarkers,
   equityPlot,
   insight,
+  marketShort,
   outcomeCounts,
+  pickable,
   presetRange,
   rangeLabel,
   specOf,
@@ -103,4 +105,15 @@ test("labels and ranges", () => {
   const r = presetRange("30d", Date.UTC(2026, 0, 31, 10, 30));
   expect(r.to).toBe(Date.UTC(2026, 0, 31, 10) / 1000);
   expect(r.to - r.from).toBe(30 * 86_400);
+});
+
+test("pickable: perps and spot tokens, minus the chosen ones", () => {
+  const m = (id: string, kind: Market["kind"]) => ({ id, kind }) as Market;
+  const markets = [m("pacifica:BTC", "perp"), m("solana:M1", "spot"), m("jupiter_predict:X", "prediction"), m("pacifica:SOL", "perp")];
+  expect(pickable(markets, ["pacifica:SOL"]).map((x) => x.id)).toEqual(["pacifica:BTC", "solana:M1"]);
+});
+
+test("marketShort: perps by coin, spot by shortened mint", () => {
+  expect(marketShort("pacifica:BTC")).toBe("BTC-PERP");
+  expect(marketShort("solana:9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump")).toBe("9BB6…pump-SPOT");
 });

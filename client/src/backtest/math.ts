@@ -1,5 +1,5 @@
-import type { BtPoint, BtStats, BtTrade, RunSpec } from "@/gen";
-import { formatNumber, formatSignedUsd, formatUsd } from "@/lib/format";
+import type { BtPoint, BtStats, BtTrade, Market, RunSpec } from "@/gen";
+import { formatNumber, formatSignedUsd, formatUsd, shortKey } from "@/lib/format";
 
 // Pure helpers for the Backtest window: run form ranges, labels, equity geometry, trade outcomes.
 
@@ -49,8 +49,15 @@ export function specOf(form: RunForm, strategy: string | null, nowMs: number): R
   return { strategy, markets: form.markets, interval: form.interval, ...range, capital, slippageBps };
 }
 
-/** "pacifica:BTC" → "BTC-PERP". */
-export const marketShort = (id: string) => `${id.slice(id.indexOf(":") + 1)}-PERP`;
+/** "pacifica:BTC" → "BTC-PERP", "solana:{mint}" → "9BB6…pump-SPOT". */
+export function marketShort(id: string) {
+  const symbol = id.slice(id.indexOf(":") + 1);
+  return id.startsWith("solana:") ? `${shortKey(symbol)}-SPOT` : `${symbol}-PERP`;
+}
+
+/** Markets the Run bar offers: perps and spot tokens not picked yet. */
+export const pickable = (markets: Market[], chosen: string[]) =>
+  markets.filter((m) => (m.kind === "perp" || m.kind === "spot") && !chosen.includes(m.id));
 
 /** "90d", "1y" or "2.5y" for a range in unix s. */
 export function rangeLabel(from: number, to: number) {

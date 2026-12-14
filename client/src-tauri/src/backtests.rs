@@ -9,14 +9,17 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use desk_backtest::lsp::{Lsp, LspPaths};
 use desk_backtest::{BacktestEvent, Backtester, Feed, Job, RunSpec, Runtime, Store, data};
-use desk_model::{Error, Market, MarketKind, Result, Venue, VenueId};
+use desk_model::{Costs, Error, Market, MarketKind, Result, Venue, VenueId};
 use tokio::sync::watch;
 
 use crate::app::App;
+use crate::server_venue::ServerSpot;
 
 /// Wall-clock cap for one run (data already fetched before the clock matters most).
 const RUN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_RUNNING: usize = 2;
+/// Spot fee when the pool publishes none.
+const SPOT_FEE: f64 = 0.0025;
 /// Dev override for the bundled interpreter.
 const PYTHON_ENV: &str = "DESK_PYTHON";
 
@@ -216,13 +219,14 @@ fn modified_ms(path: &Path) -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Each market id → its venue and perp market, in order.
+/// Each market id → its venue and perp or spot market, in order.
 async fn resolve(app: &App, ids: &[String]) -> Result<Vec<(Arc<dyn Venue>, Market)>> {
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let (venue, symbol) = parse_market_id(id)?;
         if venue == VenueId::Solana {
-            return Err(rejected("spot backtests: slice 7"));
+            out.push(spot(symbol).await?);
+            continue;
         }
         let venue = app.venue(venue)?.clone();
         let market = venue
@@ -234,6 +238,19 @@ async fn resolve(app: &App, ids: &[String]) -> Result<Vec<(Arc<dyn Venue>, Marke
         out.push((venue, market));
     }
     Ok(out)
+}
+
+/// Token by mint, priced at its primary pool's fee (else `SPOT_FEE`); spot never liquidates.
+async fn spot(mint: &str) -> Result<(Arc<dyn Venue>, Market)> {
+    let venue = ServerSpot::current()?;
+    let mut market = venue.token(mint).await?;
+    let fee = venue.pool_fee(&market).await?.unwrap_or(SPOT_FEE);
+    market.costs = Some(Costs {
+        taker_fee: fee,
+        maker_fee: fee,
+        maint_margin: 0.0,
+    });
+    Ok((Arc::new(venue), market))
 }
 
 fn parse_market_id(id: &str) -> Result<(VenueId, &str)> {

@@ -12,7 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { VENUE_LABEL } from "@/model";
 import { marketById, useMarket } from "@/store/market";
 import { cn } from "@/lib/utils";
-import { INTERVALS, RANGE_PRESETS, marketShort, type BtInterval, type RangePreset } from "../math";
+import { INTERVALS, RANGE_PRESETS, marketShort, pickable, type BtInterval, type RangePreset } from "../math";
 import { Pills } from "../Pills";
 import { cancel, run, setForm, useBacktest } from "../useBacktest";
 
@@ -142,7 +142,7 @@ function AddMarket() {
   const [open, setOpen] = useState(false);
   const markets = useMarket((s) => s.markets);
   const chosen = useBacktest((s) => s.form.markets);
-  const options = markets.filter((m) => m.kind === "perp" && !chosen.includes(m.id));
+  const options = pickable(markets, chosen);
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
@@ -152,7 +152,7 @@ function AddMarket() {
       </PopoverTrigger>
       <PopoverContent align="start" className="w-64 p-0">
         <Command>
-          <CommandInput placeholder="Search perps" />
+          <CommandInput placeholder="Search markets" />
           <CommandList>
             <CommandEmpty>{markets.length ? "No match" : "No markets loaded"}</CommandEmpty>
             {options.map((m) => (
