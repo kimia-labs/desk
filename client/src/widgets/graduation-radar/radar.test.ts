@@ -17,6 +17,12 @@ test("near is >= 80% by pct; fresh is graduated within the hour, newest first", 
   expect(fresh.map((r) => r.pool.baseMint)).toEqual(["f", "d"]);
 });
 
+test("completed without a timestamp is not near", () => {
+  const done = row("g", 100);
+  done.pool.launchpad = { graduationPct: 100, completed: true };
+  expect(radar([done], [], NOW).near).toEqual([]);
+});
+
 test("live G4 graduation moves a token from near to fresh", () => {
   const rows = [row("a", 95), row("b", 90)];
   const live = [grad("a", NOW - 5), { ...grad("b", NOW), kind: "launchpad_new" as const }];

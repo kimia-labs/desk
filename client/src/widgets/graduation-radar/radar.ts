@@ -11,7 +11,7 @@ export function radar(rows: GraduationRow[], live: LaunchEvent[], nowSecs: numbe
     return at !== undefined && r.completedAt === undefined ? { ...r, completedAt: at } : r;
   });
   return {
-    near: merged.filter((r) => r.completedAt === undefined && r.graduationPct >= NEAR_PCT).sort((a, b) => b.graduationPct - a.graduationPct),
+    near: merged.filter((r) => r.completedAt === undefined && !r.pool.launchpad?.completed && r.graduationPct >= NEAR_PCT).sort((a, b) => b.graduationPct - a.graduationPct),
     fresh: merged.filter((r) => r.completedAt !== undefined && r.completedAt >= nowSecs - FRESH_SECS).sort((a, b) => b.completedAt! - a.completedAt!),
   };
 }
