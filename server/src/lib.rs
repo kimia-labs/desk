@@ -49,6 +49,13 @@ impl Server {
         let hub = hub::Hub::new(&ids);
         let history = Arc::new(history);
         ingest::start(&venues, hub.clone(), history.clone());
+        if let Some(cg) = &cg {
+            tokio::spawn(coingecko::launches::run(
+                cg.clone(),
+                hub.clone(),
+                history.clone(),
+            ));
+        }
         tokio::spawn(flush_history(history.clone()));
         let (shutdown, stopping) = watch::channel(false);
         let state = gateway::State::new(hub, &venues, history.clone(), cg, cfg, stopping);

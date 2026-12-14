@@ -45,6 +45,12 @@ pub async fn pools(cg: &CgClient, addresses: &[&str], class: Class) -> Result<Ve
     fetch(cg, &path, &[include()], class).await
 }
 
+/// The network's 20 newest pools, newest first.
+pub async fn new_pools(cg: &CgClient, class: Class) -> Result<Vec<PoolInfo>> {
+    let path = ["onchain", "networks", NETWORK, "new_pools"];
+    fetch(cg, &path, &[include()], class).await
+}
+
 pub async fn megafilter(
     cg: &CgClient,
     query: &[(&str, String)],

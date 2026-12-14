@@ -69,10 +69,6 @@ impl Hub {
     }
 
     /// The held CoinGecko-only topics (pool stats, launches), for the CoinGecko stream.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "coingecko stream, increment 16")
-    )]
     pub fn cg_upstream(&self) -> watch::Receiver<Vec<Topic>> {
         self.cg_route.subscribe()
     }
@@ -170,10 +166,6 @@ impl Hub {
     }
 
     /// Route one event that does not come from a venue (CoinGecko pool stats, launches).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "coingecko stream, increment 16")
-    )]
     pub fn publish_stream(&self, event: StreamEvent) {
         let Some(topic) = Topic::of_event(&event, &self.venues) else {
             return;

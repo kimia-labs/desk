@@ -9,6 +9,7 @@ mod client;
 mod dto;
 #[cfg(test)]
 pub(crate) mod fake;
+pub(crate) mod launches;
 mod limit;
 mod pools;
 mod routes;
