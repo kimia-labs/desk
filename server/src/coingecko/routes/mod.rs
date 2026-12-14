@@ -136,11 +136,7 @@ mod tests {
     #[tokio::test]
     async fn every_slice_route_answers_501() {
         let url = serve(None).await;
-        let paths = [
-            format!("/v1/cg/pools/{MINT}/ohlcv"),
-            "/v1/cg/insights".into(),
-        ];
-        for path in paths {
+        for path in ["/v1/cg/insights"] {
             let (status, body) = get_json(&format!("{url}{path}")).await;
             assert_eq!(
                 (status, body["code"].as_str()),

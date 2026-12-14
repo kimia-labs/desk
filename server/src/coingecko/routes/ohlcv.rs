@@ -2,23 +2,55 @@
 
 use axum::Json;
 use axum::Router;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
+use desk_model::candles::interval_secs;
 use desk_model::{CohortPool, CohortPools};
 use serde::Deserialize;
 use sqlx::PgPool;
 
-use super::{Cg, Q, Reply, error, not_built, require};
-use crate::coingecko::valid;
+use super::{Cg, Q, Reply, cached, error, on, require};
+use crate::coingecko::limit::Class;
+use crate::coingecko::{candles, valid};
 use crate::history::now_secs;
 
 /// shortcut: rows past this are dropped; page by `from` if cohorts outgrow it.
 const MAX_ROWS: i64 = 5_000;
+/// Five upstream pages; 90 d of 1h is 2160.
+const MAX_BARS: i64 = 5_000;
 
 pub fn routes(db: Option<PgPool>) -> Router<Cg> {
     Router::new()
-        .route("/v1/cg/pools/{pool}/ohlcv", get(not_built))
+        .route("/v1/cg/pools/{pool}/ohlcv", get(pool_ohlcv))
         .route("/v1/cg/cohort", get(move |q| cohort(db.clone(), q)))
+}
+
+#[derive(Deserialize)]
+pub struct OhlcvQuery {
+    interval: String,
+    from: i64,
+    to: i64,
+}
+
+/// One pool's bars in `[from, to]`, oldest first.
+async fn pool_ohlcv(State(cg): State<Cg>, Path(pool): Path<String>, q: Q<OhlcvQuery>) -> Reply {
+    let cg = on(&cg)?;
+    let q = q?.0;
+    require(valid::address(&pool), "pool")?;
+    require(q.from <= q.to, "from")?;
+    let step = interval_secs(&q.interval).unwrap_or(1);
+    require(q.to.saturating_sub(q.from) / step <= MAX_BARS, "range")?;
+    let key = format!("ohlcv:{pool}:{}:{}:{}", q.interval, q.from, q.to);
+    let fetch = candles::pool_candles(
+        &cg.client,
+        &pool,
+        &q.interval,
+        q.from,
+        q.to,
+        Class::Interactive,
+    );
+    cached(cg, key, fetch).await
 }
 
 #[derive(Deserialize)]
@@ -108,7 +140,12 @@ fn db_error(e: sqlx::Error) -> crate::gateway::ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coingecko::fake::{Fake, Reply as Upstream};
     use crate::coingecko::routes::tests::{get_json, serve};
+    use crate::coingecko::tests::cg;
+    use serde_json::json;
+
+    const POOL: &str = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
 
     fn row(pool: &str, mint: &str, kind: &str, dex: &str, at: i64) -> Row {
         (pool.into(), mint.into(), kind.into(), dex.into(), at)
@@ -145,6 +182,44 @@ mod tests {
                 ("mintC", None, "dexC", "raydium", 300, None),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn pool_candles_in_range_and_bounded() {
+        let fake = Fake::start().await;
+        let path = format!("/onchain/networks/solana/pools/{POOL}/ohlcv/hour");
+        let rows: Vec<_> = (0..3)
+            .map(|i| json!([i * 3_600, 1.0, 2.0, 0.5, 1.5, 10.0]))
+            .collect();
+        fake.reply(
+            &path,
+            [Upstream::ok(
+                json!({ "data": { "id": "x", "attributes": { "ohlcv_list": rows } } }),
+            )],
+        );
+        let url = serve(Some(cg(&fake.url))).await;
+        let (status, body) = get_json(&format!(
+            "{url}/v1/cg/pools/{POOL}/ohlcv?interval=1h&from=3600&to=7200"
+        ))
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let times: Vec<_> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["time"].as_i64())
+            .collect();
+        assert_eq!(times, [Some(3_600), Some(7_200)]);
+        for bad in [
+            format!("{POOL}/ohlcv?interval=3m&from=0&to=60"),
+            format!("{POOL}/ohlcv?interval=1s&from=0&to=86400"),
+            format!("{POOL}/ohlcv?interval=1h&from=2&to=1"),
+            "not-a-pool/ohlcv?interval=1h&from=0&to=60".into(),
+        ] {
+            let (status, _) = get_json(&format!("{url}/v1/cg/pools/{bad}")).await;
+            assert_eq!(status, 400, "{bad}");
+        }
+        assert_eq!(fake.hits(&path), 1);
     }
 
     #[tokio::test]
