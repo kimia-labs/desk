@@ -16,7 +16,6 @@ const MAX_WAIT: Duration = Duration::from_secs(20);
 const DAY_SECS: i64 = 86_400;
 /// 2026-12-31T23:59Z: the CoinGecko plan's remaining credits must last until then.
 const END: i64 = 1_798_761_540;
-#[cfg_attr(not(test), expect(dead_code, reason = "stream socket, increment 16"))]
 const WS_MESSAGE_CREDITS: f64 = 0.1;
 /// Day-budget shares, indexed by `Class`.
 const SHARES: [f64; 3] = [0.40, 0.35, 0.25];
@@ -186,7 +185,6 @@ impl Meter {
         self.spent[class as usize] += credits;
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "stream socket, increment 16"))]
     pub fn ws_message(&mut self, now: i64) {
         self.spend(Class::System, WS_MESSAGE_CREDITS, now);
     }

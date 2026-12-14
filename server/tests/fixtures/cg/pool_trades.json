@@ -1,0 +1,49 @@
+{
+ "data": [
+  {
+   "id": "solana_481375428_4PfZvEpEgjaL9g7tasPM3iA5jQs4BFQ8pakwMuLFkyFUTid1Urs4jwCfRRmqbbtpMwjzv26xthbM4hZBPhD12kZS_12_1797243992",
+   "type": "trade",
+   "attributes": {
+    "block_number": 481375428,
+    "block_timestamp": "2026-12-14T10:26:28Z",
+    "tx_hash": "4PfZvEpEgjaL9g7tasPM3iA5jQs4BFQ8pakwMuLFkyFUTid1Urs4jwCfRRmqbbtpMwjzv26xthbM4hZBPhD12kZS",
+    "tx_from_address": "6Nz4ZyQmYc9C29qbiyAAHhMjNfm7ai5Sbcs1wq7RQVxJ",
+    "kind": "sell",
+    "from_token_address": "So11111111111111111111111111111111111111112",
+    "to_token_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "from_token_amount": "0.00198",
+    "to_token_amount": "0.113393",
+    "price_from_in_usd": "57.41291188521918665315904322",
+    "price_to_in_usd": "1.0025095511427868914040115943926975158937114",
+    "price_from_in_currency_token": "1.0",
+    "price_to_in_currency_token": "0.0174613953242264",
+    "volume_in_usd": "0.1136775655327339895732549055756",
+    "is_anomalous": false
+   }
+  },
+  {
+   "id": "solana_481375370_4rFsnQ4jDwfhb4UpH4sLRuaEVfcH1cPKiXxQ87CdpeFc9RCrCpAQvQF9Hgc2QYATxoLC5UHoM8xdhSsQmBzJPQKX_20_1797243979",
+   "type": "trade",
+   "attributes": {
+    "block_number": 481375370,
+    "block_timestamp": "2026-12-14T10:26:15Z",
+    "tx_hash": "4rFsnQ4jDwfhb4UpH4sLRuaEVfcH1cPKiXxQ87CdpeFc9RCrCpAQvQF9Hgc2QYATxoLC5UHoM8xdhSsQmBzJPQKX",
+    "tx_from_address": "4nU2aDKruKWBSi4m2kfJkFcigVKhHUG21Ca7Sk9aZs2Z",
+    "kind": "buy",
+    "from_token_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "to_token_address": "So11111111111111111111111111111111111111112",
+    "from_token_amount": "25.0",
+    "to_token_amount": "0.434355519",
+    "price_from_in_usd": "0.99749349778792266875412028721632571124",
+    "price_to_in_usd": "57.412272559838399840507165699",
+    "price_from_in_currency_token": "0.01737422076",
+    "price_to_in_currency_token": "1.0",
+    "volume_in_usd": "24.937337444698066718853007180408142781",
+    "is_anomalous": false
+   }
+  }
+ ],
+ "meta": {
+  "next_cursor": "eyJidCI6IjIwMjYtMTItMTRUMTA6MTI6MDguMDAwMDAwMDAwWiIsImJuIjo0ODEzNzE0NTEsInR4IjoiMnB1b3hHS0tIMjFTQ2ppQ0plZG5SQzNBQVpxQmhpa0hiaVg1TXBIZFMzUWdEUUxrbzd4cTFFMVRlQWZtUWt6TnVzNFdZajhOS1gzclhMRWRuWXlXU01oaiIsImxpIjozOCwid2YiOjE3OTcxNTc2MDAsImZwIjoiNjhjMWMyYzA3OTZmYmY5YjkxYWIzNzRiYmM3MjdlYTcwNTY4YWE5YzA4MWFlN2Q2NGFhZTNiMmRiODE1MmZlZSIsImlhdCI6MTc5NzI0NDAwMH0"
+ }
+}

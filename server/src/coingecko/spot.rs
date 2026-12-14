@@ -18,10 +18,10 @@ use crate::cache::TtlCache;
 
 /// One `pools/multi` call per 50 markets per refresh, inside the ticker poller's budget line.
 const TICKERS_TTL: Duration = Duration::from_secs(15);
-const MULTI_MAX: usize = 50;
+pub(super) const MULTI_MAX: usize = 50;
 
 pub struct SpotVenue {
-    cg: Arc<CoinGecko>,
+    pub(super) cg: Arc<CoinGecko>,
     tickers: TtlCache<(), Vec<Ticker>>,
 }
 
@@ -131,13 +131,12 @@ impl Venue for SpotVenue {
         Err(unsupported("accounts"))
     }
 
-    /// Streams arrive with the stream planner; until then the hub has nothing to follow.
     async fn run(
         &self,
-        _: watch::Receiver<Vec<Subscription>>,
-        _: mpsc::Sender<Event>,
+        subs: watch::Receiver<Vec<Subscription>>,
+        tx: mpsc::Sender<Event>,
     ) -> Result<()> {
-        Ok(())
+        super::stream::run(self, subs, tx).await
     }
 
     async fn place_order(&self, _: &OrderRequest, _: &dyn Signer) -> Result<OrderResult> {

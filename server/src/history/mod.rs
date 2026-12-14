@@ -46,6 +46,11 @@ impl History {
         self.pool.is_some()
     }
 
+    /// For modules that own their tables (launches). `None` = history off.
+    pub fn pool(&self) -> Option<&PgPool> {
+        self.pool.as_ref()
+    }
+
     pub async fn healthy(&self) -> bool {
         match &self.pool {
             Some(pool) => sqlx::query("SELECT 1").execute(pool).await.is_ok(),

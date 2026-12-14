@@ -3,6 +3,7 @@
 mod blocks;
 mod error;
 pub(crate) use error::ApiError;
+mod guard;
 mod ip;
 mod protocol;
 mod rest;
@@ -15,7 +16,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::MatchedPath;
 use axum::http::Request;
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderName, HeaderValue, Method};
+use axum::middleware;
 use axum::routing::get;
 use desk_model::{Book, FundingRate, Market, Ticker, Venue, VenueId};
 use tokio::sync::{Semaphore, watch};
@@ -87,11 +89,23 @@ impl State {
     }
 }
 
-pub fn router(state: Arc<State>, cors_origins: &[String]) -> Router {
-    let origins: Vec<HeaderValue> = cors_origins.iter().filter_map(|o| o.parse().ok()).collect();
+pub fn router(state: Arc<State>, cfg: &Config) -> Router {
+    let origins: Vec<HeaderValue> = cfg
+        .cors_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
     let cors = CorsLayer::new()
         .allow_origin(origins)
-        .allow_methods([Method::GET]);
+        .allow_methods([Method::GET])
+        .allow_headers([
+            HeaderName::from_static(guard::CLIENT_HEADER),
+            HeaderName::from_static("x-desk-prio"),
+        ]);
+    let guard = Arc::new(guard::Guard {
+        origins: cfg.cors_origins.clone(),
+        loopback: cfg.bind.ip().is_loopback(),
+    });
     let cg = state.cg.clone();
     Router::new()
         .route("/health", get(rest::health))
@@ -104,6 +118,8 @@ pub fn router(state: Arc<State>, cors_origins: &[String]) -> Router {
         .route("/v1/history/funding", get(rest::history_funding))
         .route("/v1/stream", get(ws::upgrade))
         .merge(coingecko::router(cg))
+        .layer(middleware::from_fn_with_state(guard, guard::check))
+        // outside the guard: preflights carry no custom headers
         .layer(cors)
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state)
@@ -163,8 +179,13 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, server.app()).await });
 
+        let client = reqwest::Client::new();
         for route in ["holdings", "pnl"] {
-            let res = reqwest::get(format!("{url}/v1/cg/wallets/{WALLET}/{route}")).await;
+            let res = client
+                .get(format!("{url}/v1/cg/wallets/{WALLET}/{route}"))
+                .header(guard::CLIENT_HEADER, "desk")
+                .send()
+                .await;
             assert!(res.is_ok());
         }
         let printed = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();

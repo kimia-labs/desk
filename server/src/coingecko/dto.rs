@@ -9,6 +9,7 @@ pub type TokenDoc = Doc<Resource<TokenAttrs>>;
 pub type OhlcvDoc = Doc<Resource<OhlcvAttrs>>;
 pub type WalletBalancesDoc = Doc<Resource<WalletBalancesAttrs>>;
 pub type WalletPnlDoc = Doc<Resource<WalletPnlAttrs>>;
+pub type TradesDoc = Doc<Vec<Resource<TradeAttrs>>>;
 
 /// JSON:API envelope used by every `/onchain` endpoint.
 #[derive(Debug, Deserialize)]
@@ -77,6 +78,11 @@ pub struct PoolAttrs {
     pub volume_usd: HashMap<String, Num>,
     #[serde(default)]
     pub transactions: HashMap<String, Txns>,
+    /// Only with `include_volume_breakdown=true`.
+    #[serde(default)]
+    pub buy_volume_usd: HashMap<String, Num>,
+    #[serde(default)]
+    pub sell_volume_usd: HashMap<String, Num>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +136,25 @@ pub struct LaunchpadDetails {
 #[derive(Debug, Deserialize)]
 pub struct OhlcvAttrs {
     pub ohlcv_list: Vec<[f64; 6]>,
+}
+
+/// One pool trade; `kind` is the taker side, the base token is `to` on a buy, `from` on a sell.
+#[derive(Debug, Deserialize)]
+pub struct TradeAttrs {
+    pub tx_hash: String,
+    pub tx_from_address: String,
+    pub kind: String,
+    pub block_timestamp: String,
+    #[serde(default, deserialize_with = "de_f64_str")]
+    pub from_token_amount: Option<f64>,
+    #[serde(default, deserialize_with = "de_f64_str")]
+    pub to_token_amount: Option<f64>,
+    #[serde(default, deserialize_with = "de_f64_str")]
+    pub price_from_in_usd: Option<f64>,
+    #[serde(default, deserialize_with = "de_f64_str")]
+    pub price_to_in_usd: Option<f64>,
+    #[serde(default, deserialize_with = "de_f64_str")]
+    pub volume_in_usd: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
