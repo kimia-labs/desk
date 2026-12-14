@@ -11,6 +11,8 @@ use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
 
 use super::dto::KeyInfo;
 use super::limit::{Class, Limiter, Meter, MeterState};
@@ -35,6 +37,7 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 pub(crate) struct CgClient {
     http: reqwest::Client,
     base: String,
+    ws_url: String,
     auth: HeaderValue,
     limiter: Limiter,
     meter: Mutex<Meter>,
@@ -64,6 +67,7 @@ impl CgClient {
         Ok(Self {
             http,
             base: cfg.cg_base_url.trim_end_matches('/').to_owned(),
+            ws_url: cfg.cg_ws_url.clone(),
             auth,
             limiter: Limiter::new(cfg.cg_rpm),
             meter: Mutex::new(Meter::new(f64::from(cfg.cg_daily_credits))),
@@ -113,6 +117,29 @@ impl CgClient {
             now_secs(),
         );
         Ok(())
+    }
+
+    /// Stream socket handshake, keyed by header like REST. Fails while REST calls would.
+    pub fn socket_request(&self) -> Result<Request> {
+        self.meter
+            .lock()
+            .unwrap()
+            .check(Class::System, now_secs())?;
+        if self.auth_failed() {
+            return Err(Error::Auth(AUTH_REJECTED.into()));
+        }
+        let mut req = self
+            .ws_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| Error::Network(format!("bad CG_WS_URL: {e}")))?;
+        req.headers_mut().insert(AUTH_HEADER, self.auth.clone());
+        Ok(req)
+    }
+
+    /// Every socket data message is metered.
+    pub fn ws_message(&self) {
+        self.meter.lock().unwrap().ws_message(now_secs());
     }
 
     /// `(status, spent today, day budget)` for `/health`.
@@ -280,6 +307,7 @@ pub(crate) mod tests {
         let cfg = Config::from_lookup(|name| match name {
             "CG_API_KEY" => Some(key.into()),
             "CG_BASE_URL" => Some(base.into()),
+            "CG_WS_URL" => Some("ws://127.0.0.1:9".into()),
             "CG_RPM" => Some("1".into()),
             _ => None,
         })

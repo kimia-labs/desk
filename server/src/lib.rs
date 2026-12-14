@@ -55,6 +55,7 @@ impl Server {
                 hub.clone(),
                 history.clone(),
             ));
+            tokio::spawn(coingecko::stream::pool_stats(cg.clone(), hub.clone()));
         }
         tokio::spawn(flush_history(history.clone()));
         let (shutdown, stopping) = watch::channel(false);
