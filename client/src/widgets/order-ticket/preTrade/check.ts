@@ -89,7 +89,7 @@ async function spot(input: CheckInput, deps: CheckDeps, ms: number): Promise<Che
   const notional = size * price;
   const ladder = await Promise.all(
     SPOT_LADDER.map((k) =>
-      within(deps.source.spotQuote({ mint: market.symbol, side, size: { unit: "usd", value: (k * notional).toFixed(2) }, slippageBps: maxSlippageBps }), ms).then(
+      within(deps.source.spotQuote({ mint: market.address ?? market.symbol, side, size: { unit: "usd", value: (k * notional).toFixed(2) }, slippageBps: maxSlippageBps }), ms).then(
         (q) => ({ usd: k * notional, frac: q.costUsd / (k * notional) }),
       ),
     ),

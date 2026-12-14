@@ -87,7 +87,6 @@ export function SpotTicket({ id, market }: { id: string; market: Market }) {
         <dl className="flex flex-col gap-1">
           {[
             ["Receive", `${formatNumber(quote.outAmount, 4)} ${isBuy ? market.symbol : "USDC"}`],
-            ["All-in cost", formatUsd(quote.costUsd)],
             ["Route", quote.routeLabel || "Jupiter"],
             ["Max slippage", `${formatNumber(SLIPPAGE_BPS / 100)}%`],
           ].map(([k, v]) => (
