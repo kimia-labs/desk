@@ -8,6 +8,7 @@ import {
   PRESETS,
   assetShock,
   concentration,
+  exposureKey,
   exposures,
   fetchSeries,
   historicalVar,
@@ -49,7 +50,7 @@ export function RiskOverview() {
   const pubkey = useAccount((s) => s.wallet.pubkey);
   const wallet = usePoll(() => (pubkey ? loadWallet(pubkey) : Promise.resolve(undefined)), 300_000, [pubkey]);
   const exps = useMemo(() => exposures({ desk, ...wallet.data }), [desk, wallet.data]);
-  const keys = exps.map((e) => `${e.market.venue}:${e.market.symbol}`).sort().join(",");
+  const keys = exps.map((e) => exposureKey(e.market)).sort().join(",");
   const series = usePoll(() => fetchSeries(exps), 600_000, [keys]);
   const report = useMemo(() => series.data && historicalVar(exps, series.data, Date.now() / 1000), [exps, series.data]);
   const maxLoss = predictionMaxLoss(desk);
@@ -88,7 +89,11 @@ export function RiskOverview() {
           <Stat label="HHI" value={formatNumber(hhi, 2)} />
         </dl>
         <ExposureList rows={exps} money={money} />
-        {maxLoss > 0 && <Stat label="Predictions max loss" value={money(maxLoss)} />}
+        {maxLoss > 0 && (
+          <dl>
+            <Stat label="Predictions max loss" value={money(maxLoss)} />
+          </dl>
+        )}
       </Block>
       <StressBlock exps={exps} listed={wallet.data?.listed} money={money} />
     </div>
@@ -142,7 +147,9 @@ function StressBlock({ exps, listed, money }: { exps: Exposure[]; listed?: Set<s
           </>
         )}
       </div>
-      <Stat label="Shocked P&L" value={money(r.pnl, true)} big />
+      <dl>
+        <Stat label="Shocked P&L" value={money(r.pnl, true)} big />
+      </dl>
       {r.predictionMaxLoss > 0 && <p className="text-muted-foreground">Includes predictions max loss {money(r.predictionMaxLoss)}</p>}
       <ul className="flex flex-col gap-1">
         {r.accounts.map((a) => (
@@ -166,7 +173,7 @@ function ExposureList({ title, rows, money }: { title?: string; rows: Exposure[]
         {[...rows]
           .sort((a, b) => Math.abs(b.usd) - Math.abs(a.usd))
           .map((e) => (
-            <li key={`${e.market.venue}:${e.market.symbol}`} className="flex justify-between">
+            <li key={exposureKey(e.market)} className="flex justify-between">
               <span>
                 {e.label ?? e.market.symbol} <span className="text-muted-foreground">{e.market.venue === "merged" ? "" : VENUE_LABEL[e.market.venue]}</span>
               </span>
