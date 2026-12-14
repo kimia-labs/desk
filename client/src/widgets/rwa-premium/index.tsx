@@ -19,12 +19,12 @@ function View() {
   const phoenix = markets.filter((m) => m.venue === "phoenix" && m.kind === "perp" && Object.values(PHOENIX).includes(m.symbol));
   useSubs(phoenix.map(tickerSub));
 
-  // last 3 CoinGecko index reads per asset, for the commodity staleness check
+  // last 3 index reads per mint (rwaId repeats across issuers), for commodity staleness
   const seen = useRef(new Map<string, number[]>());
   const poll = usePoll(
     async () => {
       const rows = await source.rwa();
-      for (const q of rows) if (q.refPriceUsd !== undefined) seen.current.set(q.rwaId, [...(seen.current.get(q.rwaId) ?? []), q.refPriceUsd].slice(-3));
+      for (const q of rows) if (q.refPriceUsd !== undefined) seen.current.set(q.mint, [...(seen.current.get(q.mint) ?? []), q.refPriceUsd].slice(-3));
       return rows;
     },
     POLL_MS,
@@ -55,7 +55,7 @@ function View() {
         </thead>
         <tbody>
           {rows.map((q) => {
-            const s = status(q.assetType, now, seen.current.get(q.rwaId) ?? []);
+            const s = status(q.assetType, now, seen.current.get(q.mint) ?? []);
             return (
               <tr key={q.mint} className="border-b border-line/50">
                 <td className="truncate px-2 py-1">
