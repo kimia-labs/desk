@@ -68,7 +68,7 @@ async fn graduating(State(cg): State<Cg>, q: Q<GradQuery>) -> Reply {
 fn rows(pools: Vec<PoolInfo>, tokens: &[Resource<TokenAttrs>]) -> Vec<GraduationRow> {
     pools
         .into_iter()
-        .filter_map(|mut pool| {
+        .filter_map(|pool| {
             let token = tokens
                 .iter()
                 .find(|t| t.attributes.address == pool.base_mint)?;
