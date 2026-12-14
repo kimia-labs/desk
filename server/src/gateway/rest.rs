@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::State;
 use super::error::ApiError;
-use crate::history::interval_secs;
+use crate::history::step_for;
 use crate::hub::market_id;
 
 type S = Ext<Arc<State>>;
@@ -127,7 +127,7 @@ pub async fn book(Ext(st): S, q: Q<MarketQuery>) -> Reply<Book> {
 pub async fn candles(Ext(st): S, q: Q<CandleQuery>) -> Reply<Vec<Candle>> {
     let Query(q) = q?;
     check_symbol(&q.symbol)?;
-    let step = interval_secs(&q.interval).ok_or_else(|| ApiError::bad_request("bad interval"))?;
+    let step = interval_step(q.venue, &q.interval)?;
     if q.to < q.from || (q.to - q.from) / step > MAX_BARS {
         return Err(ApiError::bad_request(format!(
             "range must be ordered and at most {MAX_BARS} bars"
@@ -208,6 +208,10 @@ pub struct Page<T> {
     pub next: Option<i64>,
 }
 
+fn interval_step(venue: VenueId, interval: &str) -> Result<i64, ApiError> {
+    step_for(venue, interval).ok_or_else(|| ApiError::bad_request("bad interval"))
+}
+
 fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
     match limit.unwrap_or(HISTORY_PAGE) {
         n @ 1..=HISTORY_PAGE => Ok(n),
@@ -221,7 +225,7 @@ fn page_limit(limit: Option<i64>) -> Result<i64, ApiError> {
 pub async fn history_candles(Ext(st): S, q: Q<HistoryCandleQuery>) -> Reply<Page<Candle>> {
     let Query(q) = q?;
     check_symbol(&q.symbol)?;
-    let step = interval_secs(&q.interval).ok_or_else(|| ApiError::bad_request("bad interval"))?;
+    let step = interval_step(q.venue, &q.interval)?;
     let limit = page_limit(q.limit)?;
     if q.to < q.from {
         return Err(ApiError::bad_request("range must be ordered"));

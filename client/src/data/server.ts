@@ -9,6 +9,7 @@ import { toErrorDto, type DataSource } from "./source";
 
 const ON_DEVICE: Venue = "jupiter_predict";
 const onDevice = (venue: string) => venue === ON_DEVICE;
+const subOnDevice = (s: Sub) => "venue" in s && onDevice(s.venue);
 
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
@@ -57,7 +58,7 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
   let reconnectNow = () => {};
   const sendSubs = () =>
     socket?.readyState === OPEN &&
-    socket.send(JSON.stringify({ op: "set", subs: subs.filter((s) => !onDevice(s.venue)) }));
+    socket.send(JSON.stringify({ op: "set", subs: subs.filter((s) => !subOnDevice(s)) }));
 
   return {
     ...local,
@@ -83,7 +84,7 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
       // describes only the account link (the desk event carries it); their feed status comes
       // from the server.
       const closeLocal = local.openStream((e) => (e.type !== "status" || onDevice(e.data.venue)) && onEvent(e));
-      local.setSubs(subs.filter((s) => onDevice(s.venue)));
+      local.setSubs(subs.filter(subOnDevice));
 
       const connect = () => {
         const ws = openSocket(`${base.replace(/^http/, "ws")}/v1/stream`);
@@ -128,7 +129,7 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
 
     setSubs(next) {
       subs = next;
-      local.setSubs(subs.filter((s) => onDevice(s.venue)));
+      local.setSubs(subs.filter(subOnDevice));
       sendSubs();
     },
 

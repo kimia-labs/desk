@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import type { Market } from "@/model";
-import { searchMarkets } from "./market";
+import { DATA_VENUES, VENUES, searchMarkets } from "./market";
+
+test("DATA_VENUES adds the solana data venue to the trading venues", () => {
+  expect(DATA_VENUES).toEqual([...VENUES, "solana"]);
+  expect(VENUES).not.toContain("solana");
+});
 
 const market = (symbol: string): Market => ({ id: `pacifica:${symbol}`, symbol, name: `${symbol}-PERP` }) as Market;
 const symbols = (ms: Market[]) => ms.map((m) => m.symbol);

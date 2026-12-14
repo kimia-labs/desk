@@ -172,6 +172,16 @@ impl Phoenix {
             .map(ApiMarket::units)
     }
 
+    /// Fills `next_funding_at` from the cached market schedule (`statsSnapshot`).
+    pub(crate) fn fill_next_funding(&self, symbol: &str, t: &mut Ticker) {
+        t.next_funding_at = self.meta.try_lock().ok().and_then(|m| {
+            m.as_ref()?
+                .markets
+                .get(symbol)?
+                .next_funding_at(ws::now_ms())
+        });
+    }
+
     /// 24h high/low from 1h candles into `hilo`.
     pub(crate) async fn refresh_hilo(&self, symbol: String) -> Result<()> {
         let now = ws::now_ms() / 1000;
@@ -473,8 +483,8 @@ impl Phoenix {
         out
     }
 
-    /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned.
-    async fn simulate(&self, ixs: &[Instruction], payer: &Pubkey) -> Result<(u64, u64)> {
+    /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned. Read-only.
+    pub async fn simulate(&self, ixs: &[Instruction], payer: &Pubkey) -> Result<(u64, u64)> {
         let fee = self
             .rpc
             .priority_fee(&tx::writable_accounts(ixs), self.cfg.priority_fee_cap)
@@ -807,7 +817,14 @@ impl Venue for Phoenix {
 
     /// No bulk REST stats exist; one short-lived WS read of `marketStatsV2` covers all markets.
     async fn tickers(&self) -> Result<Vec<Ticker>> {
-        ws::snapshot_tickers(&self.cfg.ws_url).await
+        // Funding schedule comes from market meta; tickers without it just lack next_funding_at.
+        let _ = self.meta().await;
+        let mut v = ws::snapshot_tickers(&self.cfg.ws_url).await?;
+        for t in &mut v {
+            let symbol = t.market_id.trim_start_matches("phoenix:").to_owned();
+            self.fill_next_funding(&symbol, t);
+        }
+        Ok(v)
     }
 
     async fn book(&self, symbol: &str) -> Result<Book> {
@@ -1053,6 +1070,15 @@ mod tests {
             take_profit: None,
             stop_loss: None,
         }
+    }
+
+    #[tokio::test]
+    async fn candles_reject_1s() {
+        let e = offline().candles("SOL", "1s", 0, 60).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Rejected { code, .. } if code == "bad_interval"),
+            "{e:?}"
+        );
     }
 
     #[tokio::test]

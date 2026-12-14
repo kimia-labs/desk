@@ -37,6 +37,9 @@ fn ticker(market_id: String, last: f64) -> Ticker {
         funding_short: None,
         index_price: None,
         next_funding_at: None,
+        market_cap_usd: None,
+        fdv_usd: None,
+        liquidity_usd: None,
         updated_at: 0,
     }
 }
@@ -135,6 +138,12 @@ async fn rig_with(tweak: impl FnOnce(&mut Config)) -> Rig {
         max_sessions_per_ip: 20,
         trust_proxy: false,
         log_json: false,
+        cg_api_key: None,
+        cg_base_url: String::new(),
+        cg_ws_url: String::new(),
+        cg_rpm: 0,
+        cg_daily_credits: 0,
+        cg_funding_exchanges: vec![],
     };
     tweak(&mut cfg);
     let fake = Arc::new(Fake::default());
@@ -310,6 +319,18 @@ async fn get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         .map(|(_, b)| b.to_owned())
         .unwrap_or_default();
     (status, body)
+}
+
+#[tokio::test]
+async fn perp_1s_candles_rejected_rest() {
+    let r = rig().await;
+    for path in [
+        "/v1/candles?venue=pacifica&symbol=SOL&interval=1s&from=60&to=120",
+        "/v1/history/candles?venue=pacifica&symbol=SOL&interval=1s&from=60&to=120",
+    ] {
+        let (status, body) = get(r.addr, path).await;
+        assert_eq!(status, 400, "{path}: {body}");
+    }
 }
 
 #[tokio::test]

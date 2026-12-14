@@ -180,7 +180,7 @@ async fn run_split(
                 },
                 m = data_rx.recv(), if !data_done => match m {
                     Some(data::Msg::Feed(s)) => { feed = s; None }
-                    Some(data::Msg::Event(e)) => Some(e),
+                    Some(data::Msg::Event(e)) => Some(*e),
                     None => { data_done = true; continue }
                 },
             };

@@ -38,6 +38,17 @@ cargo run -p desk-server                          # no DB: candles go straight t
 cd server && cp .env.example .env && docker compose up --build   # server + Postgres
 ```
 
+The server reads `server/.env` (or `.env` when run from `server/`) at start; variables already
+set in the environment win. It binds `127.0.0.1:8080` unless `BIND_ADDR` says otherwise.
+
+## CoinGecko
+
+Set `CG_API_KEY` (Pro key) in `server/.env` to turn on the Solana spot data. Unset = off. The
+key stays on the server: it never appears in logs, `Debug` output, URLs or responses. Other
+`CG_*` settings (base URLs, rpm, daily credit cap, funding exchanges) are listed in
+`.env.example`. Binding a public address with the key set and no `TRUST_PROXY` logs a warning,
+since anyone reaching the port spends the key's credits.
+
 ## API
 
 | | |

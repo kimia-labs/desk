@@ -86,7 +86,9 @@ export const MARKETS: Market[] = [
         tick: p.tick,
         maxLeverage: p.maxLeverage,
         isolatedOnly: false,
-        costs: { takerFee: venue === "pacifica" ? 0.0004 : 0.0005, makerFee: 0.00015, maintMargin: 0.5 / p.maxLeverage },
+        // live base-tier taker fees; Pacifica's $10 minimum order
+        costs: { takerFee: venue === "phoenix" ? 0.00035 : 0.0004, makerFee: 0.00015, maintMargin: 0.5 / p.maxLeverage },
+        minNotionalUsd: venue === "pacifica" ? 10 : undefined,
       }),
     ),
   ),
@@ -116,7 +118,7 @@ export function seedPrice(market: Market) {
 }
 
 /** Collateral (perps) or cash (predictions) per venue; positions add uPnL / value on top. */
-export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412 };
+export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412, solana: 0 };
 
 type PositionSeed = Pick<Position, "venue" | "kind" | "symbol" | "side" | "size" | "entry" | "margin" | "liqPx" | "claimable" | "positionPubkey">;
 

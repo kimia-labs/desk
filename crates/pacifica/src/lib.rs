@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use desk_model::candles::{fill_gaps, interval_secs};
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Fill, FundingRate, Market, OrderKind, OrderRequest,
-    OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker,
-    TpSl, Venue, VenueAccount, VenueId,
+    Book, Candle, Decimal, Error, Event, Fill, FundingPayment, FundingRate, Market, OrderKind,
+    OrderRequest, OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer,
+    Subscription, Ticker, TpSl, Venue, VenueAccount, VenueId,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -611,6 +611,12 @@ impl Venue for Pacifica {
         from: i64,
         to: i64,
     ) -> Result<Vec<Candle>> {
+        if interval == "1s" {
+            return Err(Error::Rejected {
+                code: "unsupported".into(),
+                message: "Pacifica has no 1s candles".into(),
+            });
+        }
         let Some(step) = interval_secs(interval) else {
             return Err(Error::Rejected {
                 code: "local_interval".into(),
@@ -665,6 +671,19 @@ impl Venue for Pacifica {
         out.sort_by_key(|r| r.time);
         out.dedup_by_key(|r| r.time);
         Ok(out)
+    }
+
+    // ponytail: first page only (newest FUNDING_PAGE rows across all symbols); page by
+    // `next_cursor` if pairs held for weeks across many coins come up short.
+    async fn funding_payments(&self, owner: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
+        let q = [
+            ("account", owner.to_string()),
+            ("limit", FUNDING_PAGE.to_string()),
+        ];
+        match self.rest.get("/funding/history", &q).await {
+            Err(Error::NotOnboarded) => Ok(vec![]),
+            r => parse::funding_payments(&r?, since),
+        }
     }
 
     async fn run(
@@ -824,6 +843,19 @@ mod tests {
         assert_eq!((t.high24h, t.low24h), (Some(125.0), Some(90.0)));
     }
 
+    #[tokio::test]
+    async fn candles_reject_1s() {
+        let p = Pacifica::new(Config {
+            rest_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        });
+        let e = p.candles("SOL", "1s", 0, 60).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Rejected { code, .. } if code == "unsupported"),
+            "{e:?}"
+        );
+    }
+
     fn sol_meta() -> MarketMeta {
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         MarketMeta {
@@ -835,6 +867,7 @@ mod tests {
             max_leverage: 20,
             min_order_usd: d("10"),
             max_order_usd: d("1000000"),
+            isolated_only: false,
         }
     }
 

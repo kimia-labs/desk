@@ -221,6 +221,9 @@ async fn resolve(app: &App, ids: &[String]) -> Result<Vec<(Arc<dyn Venue>, Marke
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let (venue, symbol) = parse_market_id(id)?;
+        if venue == VenueId::Solana {
+            return Err(rejected("spot backtests: slice 7"));
+        }
         let venue = app.venue(venue)?.clone();
         let market = venue
             .markets()
@@ -237,11 +240,16 @@ fn parse_market_id(id: &str) -> Result<(VenueId, &str)> {
     let (venue, symbol) = id
         .split_once(':')
         .ok_or_else(|| rejected(format!("bad market id {id}")))?;
-    [VenueId::Pacifica, VenueId::Phoenix, VenueId::JupiterPredict]
-        .into_iter()
-        .find(|v| v.as_str() == venue)
-        .map(|v| (v, symbol))
-        .ok_or_else(|| rejected(format!("unknown venue in {id}")))
+    [
+        VenueId::Pacifica,
+        VenueId::Phoenix,
+        VenueId::JupiterPredict,
+        VenueId::Solana,
+    ]
+    .into_iter()
+    .find(|v| v.as_str() == venue)
+    .map(|v| (v, symbol))
+    .ok_or_else(|| rejected(format!("unknown venue in {id}")))
 }
 
 pub(crate) fn rejected(message: impl Into<String>) -> Error {

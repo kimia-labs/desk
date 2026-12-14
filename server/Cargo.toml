@@ -11,6 +11,9 @@ desk-wire = { path = "../crates/wire" }
 desk-pacifica = { path = "../crates/pacifica" }
 desk-phoenix = { path = "../crates/phoenix" }
 axum = { version = "0.8", features = ["ws"] }
+dotenvy = "0.15"
+percent-encoding = "2.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate"] }
@@ -22,6 +25,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 [dev-dependencies]
 async-trait.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "0.26"

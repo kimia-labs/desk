@@ -14,18 +14,35 @@ export const STATUS_DOT: Record<VenueStatus, string> = {
   needs_key: "bg-up",
 };
 
-export const VENUE_LOGO: Record<Venue, string> = {
+/** null = no bundled logo; shown as a letter tile. */
+export const VENUE_LOGO: Record<Venue, string | null> = {
   pacifica: pacificaLogo,
   phoenix: phoenixLogo,
   jupiter_predict: jupiterLogo,
+  solana: null,
 };
 
 export function VenueLogo({ venue, size = 14, className }: { venue: Venue; size?: number; className?: string }) {
+  const logo = VENUE_LOGO[venue];
+  const label = VENUE_LABEL[venue];
+  if (!logo) {
+    return (
+      <span
+        role="img"
+        aria-label={label}
+        title={label}
+        className={cn("flex shrink-0 items-center justify-center rounded-[4px] bg-panel-2 font-semibold text-muted-foreground", className)}
+        style={{ width: size, height: size, fontSize: Math.round(size * 0.6) }}
+      >
+        {label.charAt(0)}
+      </span>
+    );
+  }
   return (
     <img
-      src={VENUE_LOGO[venue]}
-      alt={VENUE_LABEL[venue]}
-      title={VENUE_LABEL[venue]}
+      src={logo}
+      alt={label}
+      title={label}
       width={size}
       height={size}
       className={cn("shrink-0 rounded-[4px]", className)}

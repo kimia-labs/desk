@@ -16,7 +16,7 @@ pub enum Subscription {
     Book {
         symbol: String,
     },
-    /// `interval` in Desk notation: "1m" "5m" "15m" "1h" "4h" "1d".
+    /// `interval` in Desk notation: "1m" "5m" "15m" "1h" "4h" "1d"; "1s" on spot only.
     Candles {
         symbol: String,
         interval: String,
@@ -105,6 +105,16 @@ pub trait Venue: Send + Sync {
             code: "unsupported".into(),
             message: "funding history not available on this venue".into(),
         })
+    }
+
+    /// Own funding payments at or after `since` (unix ms), any order. Venues without an account
+    /// funding history keep this default (`Rejected`, code `unsupported`).
+    async fn funding_payments(
+        &self,
+        _owner: &Pubkey,
+        _since: i64,
+    ) -> Result<Vec<crate::FundingPayment>> {
+        Err(unsupported("funding payments"))
     }
 
     /// Long-running: connects, follows `subs`, reconnects with backoff, pushes `Event`s.

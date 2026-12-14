@@ -35,6 +35,8 @@ import type {
   EquityPoint,
   FundingRate,
   OrderOutcome,
+  PairSpec,
+  PairState,
   RunSpec,
   RunSummary,
   SessionStatus,
@@ -43,7 +45,8 @@ import type {
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
 
-export type Interval ="1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+/** `1s` exists only for spot tokens (venue `solana`); perp venues reject it. */
+export type Interval = "1s" | "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
 /** server = market data from desk-server, everything else from rust. */
 export type DataSourceKind = "mock" | "rust" | "server";
 export const DEFAULT_SERVER_URL = "http://localhost:8080";
@@ -103,6 +106,13 @@ export interface DataSource {
   algoResume(id: string): Promise<AlgoState>;
   algoCancel(id: string): Promise<void>;
   algoList(): Promise<AlgoState[]>;
+  // funding-arb pairs (run in Rust; progress streams as `pair` events)
+  /** Checks both venues first (nothing sent on a failed check), then both legs at once. */
+  pairOpen(spec: PairSpec): Promise<PairState>;
+  /** Both legs reduce-only; open or unhedged pairs. */
+  pairClose(id: string): Promise<PairState>;
+  /** Every pair, newest first (closed and failed too). */
+  pairs(): Promise<PairState[]>;
   // wallet
   walletStatus(): Promise<WalletStatus>;
   /**

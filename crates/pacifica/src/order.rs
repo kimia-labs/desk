@@ -433,6 +433,7 @@ mod tests {
             max_leverage: 20,
             min_order_usd: d("10"),
             max_order_usd: d("1000000"),
+            isolated_only: false,
         }
     }
 

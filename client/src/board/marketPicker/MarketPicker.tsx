@@ -16,6 +16,7 @@ const VENUE_OPTIONS: { value: VenueFilter; label: string }[] = [
   { value: "pacifica", label: "Pacifica" },
   { value: "phoenix", label: "Phoenix" },
   { value: "jupiter_predict", label: "Jupiter" },
+  { value: "solana", label: "Solana" },
 ];
 const CATEGORIES: { value: Category; label: string }[] = [
   { value: "all", label: "All" },

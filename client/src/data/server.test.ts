@@ -150,3 +150,12 @@ test("on-device venue status passes through from rust; Retry for it skips the se
   expect(r.sockets).toHaveLength(1);
   expect(r.local.reconnect).toHaveBeenCalledWith("jupiter_predict");
 });
+
+test("launches sub is forwarded to the server, never to local", () => {
+  const r = rig();
+  r.sockets[0].open();
+  const launches: Sub = { type: "launches" };
+  r.src.setSubs([launches, JUP]);
+  expect(r.sockets[0].sent.at(-1)).toEqual({ op: "set", subs: [launches] });
+  expect(r.local.setSubs).toHaveBeenLastCalledWith([JUP]);
+});

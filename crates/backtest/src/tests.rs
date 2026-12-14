@@ -135,11 +135,17 @@ fn market(symbol: &str) -> Market {
         max_leverage: Some(50),
         event_id: None,
         isolated_only: false,
+        min_notional_usd: None,
         costs: Some(Costs {
             taker_fee: 0.0004,
             maker_fee: 0.00015,
             maint_margin: 0.01,
         }),
+        address: None,
+        pool: None,
+        image: None,
+        coin_id: None,
+        dex: None,
     }
 }
 
@@ -399,6 +405,17 @@ async fn rate_limits_wait_and_bad_input_fails_before_spawning() {
     };
     let e = data::prepare(&dir, &job, "").await.unwrap_err();
     assert_eq!(e.message, "pacifica:EMPTY: no candles in this range");
+}
+
+#[test]
+fn cohort_event_serializes() {
+    let event = BacktestEvent::Cohort { done: 1, total: 3 };
+    let want = serde_json::json!({"type": "cohort", "done": 1, "total": 3});
+    assert_eq!(serde_json::to_value(&event).unwrap(), want);
+    assert_eq!(
+        serde_json::from_value::<BacktestEvent>(want).unwrap(),
+        event
+    );
 }
 
 #[test]
