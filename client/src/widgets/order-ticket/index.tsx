@@ -74,6 +74,8 @@ import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, ty
 import { TypeMenu } from "./TypeMenu";
 import { useDesignerDraft } from "./useDesignerDraft";
 import { PredictionQuotePreview, predictionQuoteRows, usePredictionQuote } from "./predictionQuote";
+import { PreTradeCheck } from "./preTrade";
+import { SpotTicket } from "./spot";
 
 type Config = { market?: MarketRef };
 
@@ -746,6 +748,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             ))}
         {isPrediction && <p className="pt-1 text-[11px] text-faint">Fills at current ask · custodial via Jupiter</p>}
       </dl>
+      <PreTradeCheck market={market} side={isLong ? "buy" : "sell"} size={quote.size} price={quote.price} />
 
       <div className="mt-auto flex flex-col gap-2">
         {flight?.phase === "checking" && (
@@ -1038,6 +1041,7 @@ const orderTicket: WidgetModule<Config> = {
   View: ({ id, config, market }) => {
     const resolved = market.venue === "merged" ? undefined : findMarket(market);
     if (!resolved) return <WidgetEmpty message="Pick a single-venue market to trade." />;
+    if (resolved.kind === "spot") return <SpotTicket id={id} market={resolved} />;
     return <Ticket id={id} config={config} market={resolved} />;
   },
 };
