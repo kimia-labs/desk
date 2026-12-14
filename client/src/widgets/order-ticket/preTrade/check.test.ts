@@ -8,7 +8,7 @@ const lvl = (price: number, size: number) => ({ price, size, venue: "pacifica" a
 // mid 100; asks 101 ×1, 102 ×2, 105 ×10
 const BOOK: Book = { bids: [lvl(99, 1), lvl(98, 2)], asks: [lvl(101, 1), lvl(102, 2), lvl(105, 10)], updatedAt: 0 };
 const perp = { id: "pacifica:SOL", venue: "pacifica", kind: "perp", symbol: "SOL", costs: { takerFee: 0.001, makerFee: 0, maintMargin: 0.03 } } as Market;
-const spot = { id: "solana:MINT", venue: "solana", kind: "spot", symbol: "MINT", address: "MINT" } as Market;
+const spot = { id: "solana:MINT", venue: "solana", kind: "spot", symbol: "MINT", address: "MintAddr" } as Market;
 const prediction = { id: "jupiter:M1", venue: "jupiter", kind: "prediction", symbol: "M1" } as Market;
 
 // hand-made 100 USDC → SOL quote, desk shape (costUsd = inUsd − outAmount × refPx)
@@ -78,7 +78,7 @@ test("spot: cost is the quote's costUsd, max size bisects ladder quotes", async 
   const r = await preTradeCheck({ market: spot, side: "buy", size: 100 / 140.01, price: 140.01, maxSlippageBps: 50, quote: JUP_QUOTE }, { ...failing, source: { ...failing.source, spotQuote } });
   expect(r.costUsd).toBeCloseTo(JUP_QUOTE.costUsd);
   expect(asked).toHaveLength(5);
-  expect(asked.every((q) => q.mint === "MINT" && q.size.unit === "usd")).toBe(true);
+  expect(asked.every((q) => q.mint === "MintAddr" && q.size.unit === "usd")).toBe(true);
   // 0.5% at $500
   expect((r.maxSize ?? 0) * 140.01).toBeCloseTo(500, 0);
 });
