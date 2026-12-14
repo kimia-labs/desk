@@ -42,6 +42,7 @@ import { tickerSub, useSubs } from "@/data/connect";
 import { useAccount, usePositions } from "@/store/account";
 import { useBoards, useWidgetLink, type LinkColor } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
+import { noteSubmit, record } from "@/store/journal";
 import { useSettings } from "@/store/settings";
 import { openFunds, useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
@@ -372,6 +373,14 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     const order = buildOrder(crypto.randomUUID());
     const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size };
     setFlight(sent);
+    const [bid, ask] = [book?.bids[0]?.price, book?.asks[0]?.price];
+    noteSubmit(order.clientId, {
+      venue: market.venue,
+      market: { venue: market.venue, symbol: market.symbol },
+      side: isLong ? "buy" : "sell",
+      preMid: bid && ask ? (bid + ask) / 2 : undefined,
+      preMark: ticker?.mark,
+    });
     try {
       report(await source.placeOrder(market.venue, order), sent);
       settle();
@@ -442,7 +451,10 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         : orderOutcome(result, f.describe, f.requested, at);
     toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
     if (o.level !== "error") setTpsl(clearTpslLegs);
-    if (result.status === "filled" || result.status === "partially_filled") playFill();
+    if (result.status === "filled" || result.status === "partially_filled") {
+      playFill();
+      record(result);
+    }
   }
 
   function onError(err: ErrorDto) {
