@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_model::{
-    Book, Candle, Error, Event, Market, OrderRequest, OrderResult, PoolInfo, Pubkey, Result,
-    Signer, Subscription, Ticker, TokenOverview, Venue, VenueAccount, VenueId,
+    Book, Candle, CohortPools, Error, Event, Market, OrderRequest, OrderResult, PoolInfo, Pubkey,
+    Result, Signer, Subscription, Ticker, TokenOverview, Venue, VenueAccount, VenueId,
 };
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
@@ -82,6 +82,16 @@ impl ServerSpot {
         Pubkey::from_base58(pool)?;
         let p: PoolInfo = self.get(&format!("/v1/cg/pools/{pool}"), &[]).await?;
         Ok(p.fee_frac)
+    }
+
+    /// Recorded launches in `[from, to]` (unix s); empty `dexes` means every dex.
+    pub async fn cohort(&self, from: i64, to: i64, dexes: &[String]) -> Result<CohortPools> {
+        let (from, to, dexes) = (from.to_string(), to.to_string(), dexes.join(","));
+        let mut query = vec![("from", from.as_str()), ("to", to.as_str())];
+        if !dexes.is_empty() {
+            query.push(("dexes", &dexes));
+        }
+        self.get("/v1/cg/cohort", &query).await
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)]) -> Result<T> {
@@ -276,6 +286,22 @@ mod tests {
         assert_eq!(market.name, "FARTCOIN-SPOT");
         assert_eq!(spot.pool_fee(&market).await.unwrap(), Some(0.002));
         assert!(seen.await.unwrap()[1].contains(&format!("/v1/cg/pools/{pool}")));
+    }
+
+    #[tokio::test]
+    async fn cohort_asks_the_recorder_for_the_window() {
+        let body = serde_json::json!({ "recordedSince": 5, "pools": [{ "mint": MINT,
+            "pool": "P", "dex": "pump-fun", "createdAt": 10 }] });
+        let (url, seen) = fake(vec![(200, body.to_string()), (200, body.to_string())]).await;
+        let spot = ServerSpot::new(url).unwrap();
+        let c = spot.cohort(10, 20, &[]).await.unwrap();
+        assert_eq!((c.recorded_since, c.pools[0].created_at), (5, 10));
+        spot.cohort(10, 20, &["a".into(), "b".into()])
+            .await
+            .unwrap();
+        let seen = seen.await.unwrap();
+        assert!(seen[0].contains("/v1/cg/cohort?from=10&to=20 "), "{seen:?}");
+        assert!(seen[1].contains("dexes=a%2Cb"), "{seen:?}");
     }
 
     #[tokio::test]

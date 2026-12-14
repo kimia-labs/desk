@@ -15,35 +15,48 @@ import { cn } from "@/lib/utils";
 import { INTERVALS, RANGE_PRESETS, marketShort, pickable, type BtInterval, type RangePreset } from "../math";
 import { Pills } from "../Pills";
 import { cancel, run, setForm, useBacktest } from "../useBacktest";
+import { CohortRow } from "./CohortRow";
 
 const MAX_MARKETS = 8;
+const MODES = [
+  { value: "markets" as const, label: "Markets" },
+  { value: "cohort" as const, label: "Cohort" },
+];
 const RANGES = [...RANGE_PRESETS.map((r) => ({ value: r, label: r })), { value: "custom" as const, label: "Custom" }];
 const pct = (f: number) => `${+(f * 100).toPrecision(3)}%`;
 const today = () => new Date().toISOString().slice(0, 10);
 
-/** Run form: markets (first traded), interval, range, capital, slippage; Run / Cancel. */
+/** Run form: markets (first traded) or a recorded cohort, interval, range, capital, slippage; Run / Cancel. */
 export function RunBar() {
   const form = useBacktest((s) => s.form);
   const live = useBacktest((s) => s.live);
   const runOnSave = useBacktest((s) => s.runOnSave);
+  const mode = useBacktest((s) => s.mode);
   const traded = form.markets[0] ? marketById(form.markets[0]) : undefined;
 
   return (
     <section aria-label="Run settings" className="flex shrink-0 flex-col gap-2.5 border-t border-line p-3">
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        <span className="w-16 shrink-0 text-[11px] text-faint">Markets</span>
-        {form.markets.map((id, i) => (
-          <MarketChip key={id} id={id} traded={i === 0} />
-        ))}
-        {form.markets.length < MAX_MARKETS && <AddMarket />}
-      </div>
-      <p className="-mt-1 pl-[70px] text-[11px] text-faint">
-        {traded?.costs
-          ? `Fees ${pct(traded.costs.takerFee)} taker · ${pct(traded.costs.makerFee)} maker · maint. margin ${pct(traded.costs.maintMargin)}`
-          : form.markets.length
-            ? "Fees: from the venue at run time"
-            : "First market is traded; others are readable with request.security"}
-      </p>
+      <Pills label="Run on" size="sm" value={mode} options={MODES} onChange={(m) => useBacktest.setState({ mode: m })} className="self-start" />
+      {mode === "cohort" ? (
+        <CohortRow />
+      ) : (
+        <>
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="w-16 shrink-0 text-[11px] text-faint">Markets</span>
+            {form.markets.map((id, i) => (
+              <MarketChip key={id} id={id} traded={i === 0} />
+            ))}
+            {form.markets.length < MAX_MARKETS && <AddMarket />}
+          </div>
+          <p className="-mt-1 pl-[70px] text-[11px] text-faint">
+            {traded?.costs
+              ? `Fees ${pct(traded.costs.takerFee)} taker · ${pct(traded.costs.makerFee)} maker · maint. margin ${pct(traded.costs.maintMargin)}`
+              : form.markets.length
+                ? "Fees: from the venue at run time"
+                : "First market is traded; others are readable with request.security"}
+          </p>
+        </>
+      )}
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <Select value={form.interval} onValueChange={(v) => setForm({ interval: v as BtInterval })}>
@@ -58,8 +71,8 @@ export function RunBar() {
             ))}
           </SelectContent>
         </Select>
-        <Pills label="Range" size="sm" value={form.range} options={RANGES} onChange={(range: RangePreset) => setForm({ range })} />
-        {form.range === "custom" && (
+        {mode === "markets" && <Pills label="Range" size="sm" value={form.range} options={RANGES} onChange={(range: RangePreset) => setForm({ range })} />}
+        {mode === "markets" && form.range === "custom" && (
           <div className="flex items-center gap-1 text-[11px] text-faint">
             <Input type="date" aria-label="From (UTC)" max={form.to || today()} value={form.from} onChange={(e) => setForm({ from: e.target.value })} className="h-7 w-32 text-[12px]" />
             –
@@ -100,7 +113,7 @@ export function RunBar() {
                   <IconPlayerPlayFilled aria-hidden /> Run
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>Run backtest (⌘↵)</TooltipContent>
+              <TooltipContent>{mode === "cohort" ? "Run on every recorded launch (⌘↵)" : "Run backtest (⌘↵)"}</TooltipContent>
             </Tooltip>
           )}
         </div>
