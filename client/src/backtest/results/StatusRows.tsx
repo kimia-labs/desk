@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { IconCheck, IconClock, IconExclamationMark, IconLoader2, IconPlayerStopFilled, IconX } from "@tabler/icons-react";
+import { IconCheck, IconClock, IconExclamationMark, IconLoader2, IconPlayerStopFilled, IconUsersGroup, IconX } from "@tabler/icons-react";
+import type { CohortSummary } from "@/gen";
 import { Button } from "@/components/ui/button";
 import { formatNumber, formatPct, formatSignedUsd } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
@@ -32,8 +33,10 @@ export function StatusRows() {
   const live = useBacktest((s) => s.live);
   const shown = useBacktest((s) => s.shown);
   const compare = useBacktest((s) => s.compare);
+  const cohort = useBacktest((s) => (s.mode === "cohort" ? s.cohortResult : null));
   return (
     <ul aria-live="polite" className="flex flex-col gap-1 px-1">
+      {!live && cohort && <CohortRow summary={cohort} />}
       {live ? <LiveRows live={live} /> : shown ? <ShownRows shown={shown} /> : null}
       {!live && compare && (
         <Row tone="muted" icon={<span className="h-0 w-3.5 border-t-2 border-dashed border-primary" />} aside={<ClearCompare />}>
@@ -86,6 +89,16 @@ function LiveRows({ live }: { live: LiveRun }) {
           Venue rate limit, retrying in <b className="font-mono">{Math.max(0, Math.ceil(((live.waitUntil ?? now) - now) / 1000))}s</b>
         </Row>
       );
+    case "cohort":
+      return (
+        <Row tone="muted" icon={spin} aside={stop}>
+          Cohort runs{" "}
+          <span className="font-mono">
+            {live.done}/{live.total}
+          </span>
+          <Progress value={live.progress} />
+        </Row>
+      );
     case "running":
       return (
         <Row tone="muted" icon={spin} aside={stop}>
@@ -94,6 +107,20 @@ function LiveRows({ live }: { live: LiveRun }) {
         </Row>
       );
   }
+}
+
+const pctOr = (f?: number) => (f === undefined ? "–" : formatPct(f, 1));
+
+/** Cohort outcome; each child run is in the run list. */
+function CohortRow({ summary: c }: { summary: CohortSummary }) {
+  return (
+    <Row tone="muted" icon={<IconUsersGroup />}>
+      Cohort ran <b>{c.done}/{c.total}</b> launches · hit <b className="font-mono">{c.hitRate === undefined ? "–" : `${Math.round(c.hitRate * 100)}%`}</b> · median{" "}
+      <b className="font-mono">{pctOr(c.medianReturn)}</b> · mean <b className="font-mono">{pctOr(c.meanReturn)}</b> · died{" "}
+      <b className="font-mono">{c.diedPct === undefined ? "–" : `${Math.round(c.diedPct * 100)}%`}</b>
+      <p className="text-[12px] text-faint">~{formatNumber(c.estCredits, 0)} credits</p>
+    </Row>
+  );
 }
 
 function Progress({ value }: { value: number }) {

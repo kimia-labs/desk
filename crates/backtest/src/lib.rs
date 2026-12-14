@@ -79,6 +79,10 @@ pub enum BacktestEvent {
         done: u32,
         total: u32,
     },
+    #[serde(rename_all = "camelCase")]
+    CohortDone {
+        summary: Box<CohortSummary>,
+    },
 }
 
 /// One strategy over many recorded launch pools (`/v1/cg/cohort`). Times are unix seconds.

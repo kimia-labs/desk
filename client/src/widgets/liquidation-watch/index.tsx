@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useRef } from "react";
-import { toast } from "sonner";
 import { VenueLogo } from "@/components/market";
 import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
 import { formatNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { Venue } from "@/model";
 import { usePositions } from "@/store/account";
+import { pushAlert } from "@/store/alerts";
 import { marketById } from "@/store/market";
 import { liqHealth, type Health } from "@/widgets/margin/marginMath";
 import type { WidgetModule } from "@/widgets/types";
@@ -24,9 +24,9 @@ function LiquidationWatch() {
   useEffect(() => {
     const next = crossings(rows, alerted.current);
     alerted.current = next.alerted;
-    // shortcut: plain toast until #83 lands store/alerts pushAlert("liquidation"); switch then.
-    for (const { position, distance } of next.fire) {
-      toast.warning(`${marketById(`${position.venue}:${position.symbol}`)?.name ?? position.symbol} ${position.side} is ${formatNumber(distance * 100, 1)}% from liquidation`);
+    // key matches the Alerts liquidation rule so both dedupe
+    for (const { key, position, distance } of next.fire) {
+      pushAlert("liquidation", `liquidation:${key}`, `${marketById(`${position.venue}:${position.symbol}`)?.name ?? position.symbol} ${position.side} is ${formatNumber(distance * 100, 1)}% from liquidation`);
     }
   }, [rows]);
 

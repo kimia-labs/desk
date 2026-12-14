@@ -19,7 +19,6 @@ pub fn id(s: &str) -> bool {
 }
 
 /// An opaque upstream page cursor: base64url with optional `=` padding.
-#[cfg_attr(not(test), expect(dead_code, reason = "slice 20"))]
 pub fn cursor(s: &str) -> bool {
     (1..=MAX_CURSOR).contains(&s.len())
         && s.trim_end_matches('=')

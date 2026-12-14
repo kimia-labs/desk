@@ -145,6 +145,27 @@ fn candles_csv(candles: &[Candle]) -> String {
     out
 }
 
+/// A finished run's candles for `market_id`; `None` once its data is pruned.
+pub fn read_candles(dir: &Path, market_id: &str) -> Option<Vec<Candle>> {
+    let path = dir.join(DATA_DIR).join(file_stem(market_id));
+    let text = std::fs::read_to_string(path.with_extension("csv")).ok()?;
+    text.lines()
+        .skip(1)
+        .map(|line| {
+            let mut f = line.split(',');
+            let mut next = || f.next()?.parse::<f64>().ok();
+            Some(Candle {
+                time: next()? as i64,
+                open: next()?,
+                high: next()?,
+                low: next()?,
+                close: next()?,
+                volume: next()?,
+            })
+        })
+        .collect()
+}
+
 fn funding_csv(rates: &[FundingRate]) -> String {
     let mut out = String::from("time,rate\n");
     for r in rates {

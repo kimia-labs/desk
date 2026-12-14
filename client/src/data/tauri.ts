@@ -124,6 +124,11 @@ export const tauriSource: DataSource = {
     channel.onmessage = onEvent;
     return call("backtest_run", { spec, channel });
   },
+  backtestCohort(spec, onEvent) {
+    const channel = new Channel<BacktestEvent>();
+    channel.onmessage = onEvent;
+    return call("backtest_cohort", { spec, channel });
+  },
   backtestCancel: (id) => call("backtest_cancel", { id }),
   backtestRuns: () => call("backtest_runs"),
   backtestResult: (id) => call("backtest_result", { id }),

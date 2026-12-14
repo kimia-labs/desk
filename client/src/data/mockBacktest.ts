@@ -1,4 +1,4 @@
-import type { BacktestEvent, BacktestResult, BtPoint, BtTrade, RunSpec, RunSummary } from "@/gen";
+import type { BacktestEvent, BacktestResult, BtPoint, BtTrade, CohortSummary, RunSpec, RunSummary } from "@/gen";
 import type { DataSource } from "./source";
 
 // Mock backtests: in-memory strategies and runs, a fake run that streams the same events as Rust
@@ -8,6 +8,7 @@ import type { DataSource } from "./source";
 type BacktestApi = Pick<
   DataSource,
   | "backtestRun"
+  | "backtestCohort"
   | "backtestCancel"
   | "backtestRuns"
   | "backtestResult"
@@ -177,6 +178,32 @@ export const mockBacktests: BacktestApi = {
       clearInterval(timer);
       finish({ ...base, status: "cancelled" }, onEvent);
     });
+    return id;
+  },
+  /** Fake cohort of up to 3 tokens; one died. No child runs are kept. */
+  async backtestCohort(spec, onEvent) {
+    if (!strategies.has(spec.strategy)) reject(`strategy ${spec.strategy}: not found`);
+    const id = `${String(Date.now()).padStart(13, "0")}-${String(nextId++).padStart(4, "0")}`;
+    const total = Math.min(spec.maxPools, 3);
+    let done = 0;
+    const end = () => {
+      clearInterval(timer);
+      cancels.delete(id);
+      const returns = [0.42, -0.31, 0.08].slice(0, done);
+      const summary: CohortSummary = { id, done, total, estCredits: total, childRunIds: [] };
+      if (done) {
+        summary.hitRate = returns.filter((r) => r > 0).length / done;
+        summary.meanReturn = returns.reduce((a, b) => a + b, 0) / done;
+        summary.medianReturn = [...returns].sort((a, b) => a - b)[Math.floor(done / 2)];
+        summary.diedPct = done > 1 ? 1 / done : 0;
+      }
+      onEvent({ type: "cohortDone", summary });
+    };
+    const timer = setInterval(() => {
+      onEvent({ type: "cohort", done: ++done, total });
+      if (done === total) end();
+    }, STEP_MS);
+    cancels.set(id, end);
     return id;
   },
   async backtestCancel(id) {
