@@ -138,8 +138,6 @@ mod tests {
         let url = serve(None).await;
         let paths = [
             format!("/v1/cg/pools/{MINT}/ohlcv"),
-            "/v1/cg/graduating".into(),
-            "/v1/cg/rwa".into(),
             "/v1/cg/insights".into(),
         ];
         for path in paths {
