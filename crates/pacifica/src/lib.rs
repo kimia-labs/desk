@@ -673,17 +673,30 @@ impl Venue for Pacifica {
         Ok(out)
     }
 
-    // ponytail: first page only (newest FUNDING_PAGE rows across all symbols); page by
-    // `next_cursor` if pairs held for weeks across many coins come up short.
+    /// Newest first: follow `next_cursor` until a page reaches `since` (or history ends).
     async fn funding_payments(&self, owner: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
-        let q = [
-            ("account", owner.to_string()),
-            ("limit", FUNDING_PAGE.to_string()),
-        ];
-        match self.rest.get("/funding/history", &q).await {
-            Err(Error::NotOnboarded) => Ok(vec![]),
-            r => parse::funding_payments(&r?, since),
+        let mut out = vec![];
+        let mut cursor: Option<String> = None;
+        for _ in 0..FUNDING_MAX_PAGES {
+            let mut q = vec![
+                ("account", owner.to_string()),
+                ("limit", FUNDING_PAGE.to_string()),
+            ];
+            q.extend(cursor.take().map(|c| ("cursor", c)));
+            let page = match self.rest.get_envelope("/funding/history", &q).await {
+                Err(Error::NotOnboarded) => break,
+                r => r?,
+            };
+            let rows = parse::funding_payments(&page["data"], i64::MIN)?;
+            let oldest = rows.iter().map(|r| r.at).min();
+            out.extend(rows.into_iter().filter(|r| r.at >= since));
+            let more = page["has_more"].as_bool().unwrap_or(false);
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if !more || cursor.is_none() || oldest.is_none_or(|t| t < since) {
+                break;
+            }
         }
+        Ok(out)
     }
 
     async fn run(
@@ -821,6 +834,44 @@ mod tests {
             message: "amount too low".into()
         }));
         assert!(!is_duplicate_cloid(&Error::Unknown("duplicate".into())));
+    }
+
+    /// Serves `/funding/history` pages from a local socket: page 1 without a cursor, else page 2.
+    #[tokio::test]
+    async fn funding_payments_follow_cursor_to_since() {
+        use std::io::{BufRead, BufReader, Write};
+        let row = |at: i64| json!({"symbol":"SOL","amount":"1","payout":"0.1","created_at":at});
+        let pages = [
+            json!({"success":true,"data":[row(500), row(400)],"next_cursor":"c1","has_more":true}),
+            json!({"success":true,"data":[row(300), row(100)],"next_cursor":"c2","has_more":true}),
+        ];
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let hits = std::thread::spawn(move || {
+            let mut hits = 0;
+            for mut c in l.incoming().flatten() {
+                let mut line = String::new();
+                BufReader::new(&c).read_line(&mut line).unwrap();
+                let body = pages[usize::from(line.contains("cursor=c1"))].to_string();
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                hits += 1;
+                if line.contains("cursor=c1") {
+                    return hits;
+                }
+            }
+            hits
+        });
+        let p = Pacifica::new(Config {
+            rest_url: url,
+            ..Config::default()
+        });
+        let got = p.funding_payments(&Pubkey([1; 32]), 200).await.unwrap();
+        assert_eq!(
+            got.iter().map(|r| r.at).collect::<Vec<_>>(),
+            [500, 400, 300]
+        );
+        assert_eq!(hits.join().unwrap(), 2, "stops once a page reaches since");
     }
 
     #[tokio::test]
