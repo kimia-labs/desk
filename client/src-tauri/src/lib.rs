@@ -27,14 +27,6 @@ use tauri::{Emitter, Manager};
 
 use app::{App, Setup};
 
-/// Commands whose slice hasn't landed yet.
-fn not_built() -> desk_model::Error {
-    desk_model::Error::Rejected {
-        code: "not_built".into(),
-        message: "lands with its slice".into(),
-    }
-}
-
 const PUBLIC_RPC: &str = "https://api.mainnet-beta.solana.com";
 
 /// Helius URL baked in at build time (`HELIUS_RPC_URL`). Contains the key: never log it.
