@@ -1453,6 +1453,7 @@ fn pair_spec() -> desk_engine::pair::PairSpec {
         size: Decimal::ONE,
         leverage: 3,
         max_slippage_bps: 50,
+        auto_close: false,
     }
 }
 

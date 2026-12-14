@@ -644,7 +644,11 @@ size: string,
  * Capped at each venue's max. Phoenix margins cross-account, so there it only sizes the
  * free-margin check.
  */
-leverage: number, maxSlippageBps: number, };
+leverage: number, maxSlippageBps: number, 
+/**
+ * Close both legs at an hour boundary once the funding spread turns against the pair.
+ */
+autoClose: boolean, };
 
 export type PairStatus = "opening" | "open" | "closing" | "closed" | "failed" | "unhedged";
 
@@ -666,7 +670,7 @@ fundingUsd: number,
  */
 fundingEstimated: boolean, };
 
-export type PairState = { id: string, long: PairLeg, short: PairLeg, leverage: number, maxSlippageBps: number, status: PairStatus, message?: string | null, 
+export type PairState = { id: string, long: PairLeg, short: PairLeg, leverage: number, maxSlippageBps: number, autoClose: boolean, status: PairStatus, message?: string | null, 
 /**
  * Orders sent so far; also the next client-id sequence number.
  */

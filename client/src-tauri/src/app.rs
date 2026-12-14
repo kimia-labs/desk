@@ -980,8 +980,19 @@ impl App {
                 let still_held = lock(&self.pairs)
                     .get(&p.id)
                     .is_some_and(|cur| cur.status == p.status);
-                if still_held {
-                    self.on_pair(&p);
+                if !still_held {
+                    continue;
+                }
+                self.on_pair(&p);
+                if p.auto_close
+                    && p.status == PairStatus::Open
+                    && pair::spread_flipped(&p, long.as_ref(), short.as_ref()).await
+                {
+                    match self.pair_close(&p.id).await {
+                        Ok(c) => tracing::info!(id = %c.id, status = ?c.status, "pair auto-closed"),
+                        // Retried next hour (e.g. signer locked).
+                        Err(e) => tracing::warn!(error = %e, "pair auto-close failed"),
+                    }
                 }
             }
         }

@@ -20,6 +20,7 @@ const spec = (over: Partial<PairSpec> = {}): PairSpec => ({
   size: "0.5",
   leverage: 3,
   maxSlippageBps: 30,
+  autoClose: false,
   ...over,
 });
 
