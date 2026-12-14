@@ -280,6 +280,8 @@ export interface DataSource {
   walletTrades(address: string, cursor?: string): Promise<WalletTradesPage>;
   /** Recorded launches, newest first. */
   launches(): Promise<LaunchEvent[]>;
+  /** ≤ 10 mints; ones not scored yet are left out. */
+  launchScores(mints: string[]): Promise<Pick<TokenSafety, "mint" | "gtScore" | "isNsfw">[]>;
   graduating(fdvMin?: number): Promise<GraduationRow[]>;
   derivatives(): Promise<DerivTicker[]>;
   /** from/to: unix seconds. */

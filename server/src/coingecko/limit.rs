@@ -34,7 +34,7 @@ pub const BUDGET: &[(&str, f64)] = &[
     ("Derivatives", 3.2),
     ("Token research", 3.0),
     ("Graduation radar", 2.0),
-    ("Launch enrichment", 2.0),
+    ("Launch enrichment", 6.0),
     ("Whale + smart money", 4.0),
     ("RWA", 1.0),
     ("Trending", 1.0),

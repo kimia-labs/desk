@@ -4,7 +4,7 @@
 mod deriv;
 mod graduating;
 mod holders;
-mod launch;
+pub(super) mod launch;
 mod news;
 mod ohlcv;
 mod pools;

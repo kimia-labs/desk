@@ -1,7 +1,7 @@
 import type { DataSource } from "../source";
 import { addr } from "./tokens";
 
-export const launch: Pick<DataSource, "launches"> = {
+export const launch: Pick<DataSource, "launches" | "launchScores"> = {
   launches: async () => {
     const now = Math.floor(Date.now() / 1000);
     return [
@@ -10,4 +10,5 @@ export const launch: Pick<DataSource, "launches"> = {
       { kind: "dex_new", mint: addr("NewDexMint"), symbol: "NEWDEX", pool: addr("NewDexPoo"), dex: "meteora", at: now - 900 },
     ];
   },
+  launchScores: async (mints) => mints.map((mint) => ({ mint, gtScore: mint === addr("MockPumpMint") ? 12 : 64, isNsfw: false })),
 };

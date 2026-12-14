@@ -107,6 +107,7 @@ export const tauriSource: DataSource = {
   walletPnl: cgOff,
   walletTrades: cgOff,
   launches: cgOff,
+  launchScores: cgOff,
   graduating: cgOff,
   derivatives: cgOff,
   derivHistory: cgOff,
