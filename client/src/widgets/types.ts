@@ -27,6 +27,8 @@ export type WidgetModule<C> = {
   marketKind?: Market["kind"];
   /** View renders its own `WidgetHeader` (frame controls + its own title) instead of the frame's title bar */
   ownsHeader?: true;
+  /** shows the "Data by CoinGecko" footer (CoinGecko attribution terms) */
+  dataBy?: "coingecko";
 };
 
 // Widget config is stored untyped on the board; each module owns its shape.
