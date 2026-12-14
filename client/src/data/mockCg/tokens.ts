@@ -1,5 +1,6 @@
 import type { CoinRef, PoolInfo, SpotHit, TokenOverview } from "@/model";
 import type { DataSource } from "../source";
+import { VIRTUALS_POOLS } from "./virtuals";
 
 // Foundation fixtures: tokens, pools, search. Mints are real public tokens; every wallet and
 // pool address in mockCg is synthetic (`addr`).
@@ -155,7 +156,7 @@ export const tokens: Pick<
   pool: async (address) => POOLS.find((p) => p.address === address) ?? notFound("pool"),
   pools: async (addresses) => POOLS.filter((p) => addresses.includes(p.address)),
   async poolFilter({ dexes, fdvMin = 0, sort }) {
-    const rows = POOLS.filter((p) => (!dexes || dexes.includes(p.dex)) && (p.fdvUsd ?? 0) >= fdvMin);
+    const rows = [...POOLS, ...VIRTUALS_POOLS].filter((p) => (!dexes || dexes.includes(p.dex)) && (p.fdvUsd ?? 0) >= fdvMin);
     return sort === "pool_created_at_desc" ? rows.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)) : rows;
   },
 };
