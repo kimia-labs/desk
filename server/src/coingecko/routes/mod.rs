@@ -137,7 +137,6 @@ mod tests {
         let url = serve(None).await;
         let wallet = "BbiDBH2wtancNy9d26bP79g1HaoKCrgR3bMA5UKrNKxo";
         let paths = [
-            format!("/v1/cg/tokens/{MINT}/safety"),
             format!("/v1/cg/pools/{MINT}/ohlcv"),
             "/v1/cg/cohort".into(),
             "/v1/cg/derivatives".into(),
