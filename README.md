@@ -91,7 +91,8 @@ shared hook that pauses while the app is hidden.
 
 | Endpoint | Used for | Credits |
 |---|---|---|
-| `/onchain/networks/solana/tokens/{mint}`, `tokens/multi/{mints}` | spot load, safety, holders, RWA | 1 / call, cached |
+| `/onchain/networks/solana/tokens/{mint}/{info,pools,top_holders}`, `tokens/multi/{mints}` | spot load, safety, holders, RWA | 1 / call, cached |
+| `/onchain/search/pools`, `/onchain/networks/solana/pools/{pool}` | token search, pool lookup | 1 / call |
 | `/onchain/networks/solana/pools/multi/{pools}` | ticker poller, pool stats | 1 / call, batched |
 | `/onchain/networks/solana/pools/{pool}/ohlcv/{tf}` | charts, spot backtests | 1 / page |
 | `/onchain/networks/solana/pools/{pool}/trades` | tape, whale alerts, buy/sell pressure | 1 / 10 s poll |
@@ -99,8 +100,9 @@ shared hook that pauses while the app is hidden.
 | `/onchain/pools/megafilter` | launch feed, graduation radar | 1 / call |
 | `/onchain/networks/solana/trending_pools` | Trending | 1 / call |
 | `/onchain/networks/solana/wallets/{addr}/trades` | dev sold, wallet tracker | 1 / call |
+| `/onchain/wallets/{addr}/balances`, `/onchain/wallets/{addr}/pnl` | spot holdings, wallet PnL, risk | 1 / call, cached |
 | `/derivatives`, `/derivatives/exchanges/{id}` | funding monitor, basis, RWA reference | 1 / call |
-| `/coins`, `/coins/categories` | coin lookup, sector heatmap | 1 / call |
+| `/coins/list`, `/coins/{id}`, `/coins/categories` | coin lookup, sector heatmap | 1 / call |
 | `/news` | news feed | 1 / call |
 | `/key` | remaining credits, sets the daily budget | rare |
 | WebSocket `OnchainTrade`, `OnchainOHLCV` | live trades and candles | 0.1 / message |
@@ -112,9 +114,10 @@ shared hook that pauses while the app is hidden.
 ## How Solana is used
 
 - **Jupiter swap.** Spot orders are Jupiter swaps signed on-device. Before signing, the app
-  checks the tx (quote `inAmount` matches the requested size, no payments to non-user accounts),
-  then simulates it.
-- **Wallet reads.** Balances and spot holdings come from your Solana RPC.
+  checks the tx (one Jupiter instruction with the quoted output mint, amounts and slippage; setup
+  instructions pay only the user), then simulates it.
+- **Wallet reads.** Spot holdings and PnL come from CoinGecko wallet endpoints via desk-server;
+  swaps are simulated and confirmed through your Solana RPC.
 - **LP reads.** Orca Whirlpool positions, fees and range, read on-chain.
 - **Spot tokens by mint.** Any Solana mint becomes a tradable `{SYMBOL}-SPOT` market.
 
@@ -213,8 +216,9 @@ wins over `VITE_DESK_SERVER_URL`.
 **DMG.** A release DMG bakes in `VITE_DESK_SERVER_URL` at build time; point it at your own
 server under Settings → Advanced → Server URL.
 
-```bash
+Optional extras:
 
+```bash
 # backtests need the bundled Python runtime (one-off, ~1 min)
 client/src-tauri/scripts/build-python.sh
 # then point dev builds at it
