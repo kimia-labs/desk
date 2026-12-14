@@ -42,6 +42,7 @@ struct Fake {
     sent: Mutex<Vec<OrderRequest>>,
     available: Option<f64>,
     payments: Option<Vec<FundingPayment>>,
+    history: Option<Vec<FundingRate>>,
     funding: f64,
 }
 
@@ -54,6 +55,7 @@ impl Fake {
             sent: Mutex::default(),
             available: Some(10_000.0),
             payments: None,
+            history: None,
             funding: 0.0,
         }
     }
@@ -147,6 +149,13 @@ impl Venue for Fake {
                 message: "no".into(),
             }),
         }
+    }
+    async fn funding_history(&self, _: &str, from: i64, to: i64) -> Result<Vec<FundingRate>> {
+        let h = self.history.as_ref().ok_or(Error::Timeout)?;
+        Ok(h.iter()
+            .filter(|r| (from..=to).contains(&r.time))
+            .cloned()
+            .collect())
     }
     async fn run(
         &self,
@@ -249,6 +258,7 @@ fn spec(size: &str) -> PairSpec {
         size: d(size),
         leverage: 5,
         max_slippage_bps: 30,
+        auto_close: false,
     }
 }
 
@@ -528,6 +538,45 @@ async fn funding_uses_payments_or_hourly_estimate_once_per_hour() {
     assert_eq!(p.long.funding_usd, -0.25, "payments re-summed, not added");
 }
 
+#[tokio::test]
+async fn estimate_covers_hours_missed_while_closed() {
+    let pac = Fake::new(VenueId::Pacifica);
+    let mut phx = Fake::new(VenueId::Phoenix);
+    phx.funding = 0.0001;
+    let hour = 3_600_000;
+    // Settled rates for hours 1 and 2 (and one before the window); hour 3 not cranked yet.
+    phx.history = Some(
+        [(0, 9.0), (hour, 0.0002), (2 * hour, 0.0003)]
+            .map(|(time, rate)| FundingRate { time, rate })
+            .to_vec(),
+    );
+    let (x0, ..) = venues(&[], &[]);
+    let mut p = opened(&x0).await;
+    p.funding_hour = 0;
+    assert!(accrue_funding(&mut p, &pac, &phx, &Pubkey([1; 32]), 3 * hour + 5).await);
+    // short 1 SOL at mark 100: (0.0002 + 0.0003 + 0.0001) * 100
+    assert!(
+        (p.short.funding_usd - 0.06).abs() < 1e-12,
+        "{}",
+        p.short.funding_usd
+    );
+    assert_eq!(p.funding_hour, 3 * hour);
+}
+
+#[tokio::test]
+async fn spread_flips_when_long_rate_tops_short() {
+    let (x0, ..) = venues(&[], &[]);
+    let p = opened(&x0).await;
+    let (mut pac, mut phx) = (Fake::new(VenueId::Pacifica), Fake::new(VenueId::Phoenix));
+    (pac.funding, phx.funding) = (0.0001, 0.0002);
+    assert!(
+        !spread_flipped(&p, &pac, &phx).await,
+        "short earns more: fine"
+    );
+    pac.funding = 0.0003;
+    assert!(spread_flipped(&p, &pac, &phx).await);
+}
+
 #[test]
 fn pair_state_round_trips_json() {
     let p = PairState::new("p".into(), &spec("1"));
@@ -535,5 +584,9 @@ fn pair_state_round_trips_json() {
     assert_eq!(v["status"], "opening");
     assert_eq!(v["long"]["size"], "0");
     assert_eq!(v["long"]["fundingEstimated"], false);
-    assert_eq!(serde_json::from_value::<PairState>(v).unwrap(), p);
+    assert_eq!(serde_json::from_value::<PairState>(v.clone()).unwrap(), p);
+    // pairs.json saved before auto_close existed still loads.
+    let mut old = v;
+    old.as_object_mut().unwrap().remove("autoClose");
+    assert!(!serde_json::from_value::<PairState>(old).unwrap().auto_close);
 }

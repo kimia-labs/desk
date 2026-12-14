@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { NumericInput } from "@/components/ui/numeric-input";
+import { Switch } from "@/components/ui/switch";
 import { VenueLogo } from "@/components/market";
 import { source, toErrorDto } from "@/data/source";
 import type { PairSpec, PairState } from "@/gen";
@@ -46,6 +47,7 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
   const [amount, setAmount] = useState("");
   const [leverage, setLeverage] = useState("1");
   const [slippage, setSlippage] = useState(DEFAULT_SLIPPAGE_BPS);
+  const [autoClose, setAutoClose] = useState(false);
   const [step, setStep] = useState<"edit" | "review">("edit");
   const [result, setResult] = useState<PairState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -76,6 +78,7 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
         size,
         leverage: lev,
         maxSlippageBps: Number(slippage),
+        autoClose,
       };
       const pair = await source.pairOpen(spec);
       putPair(pair);
@@ -152,6 +155,10 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
               <NumericInput id="pair-slippage" decimals={0} value={slippage} onChange={setSlippage} className="font-mono" />
             </div>
           </div>
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="pair-auto-close">Auto-close when the funding spread flips</Label>
+            <Switch id="pair-auto-close" checked={autoClose} onCheckedChange={setAutoClose} />
+          </div>
           <LegsPreview legs={legs} />
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={onClose}>
@@ -173,6 +180,8 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
             <dd className="text-right font-mono">{lev}x</dd>
             <dt className="text-muted-foreground">Max slippage</dt>
             <dd className="text-right font-mono">{slippage} bps</dd>
+            <dt className="text-muted-foreground">Auto-close on flip</dt>
+            <dd className="text-right font-mono">{autoClose ? "On" : "Off"}</dd>
           </dl>
           <LegsPreview legs={legs} />
           <p className="text-muted-foreground">Both venues are checked first; nothing is sent if a check fails. Then both legs go out at once as market orders.</p>

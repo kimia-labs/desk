@@ -876,7 +876,7 @@ export const mockSource: DataSource = {
     }
     const now = Date.now();
     const leg = (l: typeof spec.long) => ({ venue: l.venue, symbol: l.symbol, size: "0", entry: null, fundingUsd: 0, fundingEstimated: l.venue === "phoenix" });
-    const pair: PairState = { id: crypto.randomUUID(), long: leg(spec.long), short: leg(spec.short), leverage: spec.leverage, maxSlippageBps: spec.maxSlippageBps, status: "opening", message: null, orders: 2, openedAt: now, updatedAt: now, fundingHour: now };
+    const pair: PairState = { id: crypto.randomUUID(), long: leg(spec.long), short: leg(spec.short), leverage: spec.leverage, maxSlippageBps: spec.maxSlippageBps, autoClose: spec.autoClose, status: "opening", message: null, orders: 2, openedAt: now, updatedAt: now, fundingHour: now };
     putPair(pair);
     const send = (m: Market, side: OrderSide) =>
       mockSource

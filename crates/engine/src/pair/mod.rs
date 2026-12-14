@@ -8,6 +8,7 @@
 //! - A result still unknown after `order_status` is never re-sent and nothing is unwound on a
 //!   guess: the pair goes `Unhedged` for the user to check. So does a failed trim.
 //! - Funding per leg: the venue's own payments where it has them, else an hourly estimate.
+//! - `auto_close` (opt-in): the app closes an open pair once `spread_flipped`.
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +63,9 @@ pub struct PairSpec {
     /// free-margin check.
     pub leverage: u32,
     pub max_slippage_bps: u32,
+    /// Close both legs at an hour boundary once the funding spread turns against the pair.
+    #[serde(default)]
+    pub auto_close: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +117,8 @@ pub struct PairState {
     pub short: PairLeg,
     pub leverage: u32,
     pub max_slippage_bps: u32,
+    #[serde(default)]
+    pub auto_close: bool,
     pub status: PairStatus,
     pub message: Option<String>,
     /// Orders sent so far; also the next client-id sequence number.
@@ -302,6 +308,7 @@ impl PairState {
             short: leg(&spec.short),
             leverage: spec.leverage,
             max_slippage_bps: spec.max_slippage_bps,
+            auto_close: spec.auto_close,
             status: PairStatus::Opening,
             message: None,
             orders: 0,
@@ -552,10 +559,8 @@ pub fn new_id() -> String {
     uuid(r.next_u64(), r.next_u64())
 }
 
-/// Funding for every hour boundary passed since the last call (one call per hour is enough).
-/// Venues with account payments (Pacifica) are summed exactly since open, pro rata when the
-/// position is bigger than this pair's leg. Others (Phoenix) get one hour at the current rate
-/// per boundary seen while the app runs: an estimate. Returns true if anything changed.
+/// Funding per hour boundary passed. Payments venues (Pacifica): exact since open, pro rata.
+/// Others (Phoenix): estimate from settled rates of missed hours, current rate for the rest.
 pub async fn accrue_funding(
     s: &mut PairState,
     long: &dyn Venue,
@@ -567,7 +572,7 @@ pub async fn accrue_funding(
     if hour <= s.funding_hour || !s.status.is_held() {
         return false;
     }
-    let opened_at = s.opened_at;
+    let (opened_at, since) = (s.opened_at, s.funding_hour);
     for (leg, venue, sign) in [(&mut s.long, long, 1.0), (&mut s.short, short, -1.0)] {
         if leg.size.is_zero() {
             continue;
@@ -583,19 +588,19 @@ pub async fn accrue_funding(
                 leg.funding_estimated = false;
             }
             Err(Error::Rejected { code, .. }) if code == "unsupported" => {
-                let id = Market::make_id(leg.venue, &leg.symbol);
-                let ticker = venue
-                    .tickers()
+                let Some((rate, mark)) = rate_and_mark(venue, leg).await else {
+                    continue;
+                };
+                let settled: Vec<f64> = venue
+                    .funding_history(&leg.symbol, since + 1, hour)
                     .await
-                    .ok()
-                    .and_then(|t| t.into_iter().find(|t| t.market_id == id));
-                if let Some((rate, mark)) =
-                    ticker.and_then(|t| Some((t.funding_long?, t.mark.unwrap_or(t.last))))
-                {
-                    // Positive rate: longs pay shorts.
-                    leg.funding_usd -= sign * rate * float(leg.size) * mark;
-                    leg.funding_estimated = true;
-                }
+                    .map(|r| r.iter().map(|r| r.rate).collect())
+                    .unwrap_or_default();
+                let unsettled = ((hour - since) / HOUR_MS - settled.len() as i64).max(0);
+                let rates = settled.iter().sum::<f64>() + rate * unsettled as f64;
+                // Positive rate: longs pay shorts.
+                leg.funding_usd -= sign * rates * float(leg.size) * mark;
+                leg.funding_estimated = true;
             }
             // Read failed: Pacifica's next pass re-sums from scratch.
             Err(e) => tracing::debug!(error = %e, "pair funding read failed"),
@@ -604,4 +609,22 @@ pub async fn accrue_funding(
     s.funding_hour = hour;
     s.updated_at = now;
     true
+}
+
+/// Current hourly rate (positive: longs pay) and mark of a leg's market.
+async fn rate_and_mark(venue: &dyn Venue, leg: &PairLeg) -> Option<(f64, f64)> {
+    let id = Market::make_id(leg.venue, &leg.symbol);
+    let t = venue
+        .tickers()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|t| t.market_id == id)?;
+    Some((t.funding_long?, t.mark.unwrap_or(t.last)))
+}
+
+/// Pair now pays funding on net (long rate above short). Unknown rates: not flipped.
+pub async fn spread_flipped(s: &PairState, long: &dyn Venue, short: &dyn Venue) -> bool {
+    let (l, r) = tokio::join!(rate_and_mark(long, &s.long), rate_and_mark(short, &s.short));
+    matches!((l, r), (Some((l, _)), Some((r, _))) if l > r)
 }
