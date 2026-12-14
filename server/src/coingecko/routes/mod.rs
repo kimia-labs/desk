@@ -147,8 +147,6 @@ mod tests {
             format!("/v1/cg/tokens/{MINT}/traders"),
             format!("/v1/cg/wallets/{wallet}/trades"),
             "/v1/cg/rwa".into(),
-            "/v1/cg/sectors".into(),
-            "/v1/cg/news".into(),
             "/v1/cg/insights".into(),
             "/v1/cg/pools/trending".into(),
         ];

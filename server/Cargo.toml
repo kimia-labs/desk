@@ -8,6 +8,7 @@ version.workspace = true
 async-trait.workspace = true
 desk-model.workspace = true
 desk-engine = { path = "../crates/engine" }
+desk-news = { path = "../crates/news" }
 desk-wire = { path = "../crates/wire" }
 desk-pacifica = { path = "../crates/pacifica" }
 desk-phoenix = { path = "../crates/phoenix" }

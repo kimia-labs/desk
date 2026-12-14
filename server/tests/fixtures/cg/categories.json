@@ -1,0 +1,55 @@
+[
+  {
+    "id": "meme-token",
+    "name": "Meme",
+    "market_cap": 17167693973.324951,
+    "market_cap_change_24h": -0.6013314063377964,
+    "content": "",
+    "top_3_coins_id": [
+      "dogecoin",
+      "shiba-inu",
+      "pepe"
+    ],
+    "top_3_coins": [
+      "https://coin-images.coingecko.com/coins/images/5/small/dogecoin.png",
+      "https://coin-images.coingecko.com/coins/images/11939/small/shiba.png",
+      "https://coin-images.coingecko.com/coins/images/29850/small/pepe-token.jpeg"
+    ],
+    "volume_24h": 1092697171.9871523,
+    "updated_at": "2026-12-14T12:48:40.000Z"
+  },
+  {
+    "id": "solana-meme-coins",
+    "name": "Solana Meme",
+    "market_cap": 1651792777.9485948,
+    "market_cap_change_24h": 1.4283516682506496,
+    "content": "",
+    "top_3_coins_id": [
+      "official-trump",
+      "pudgy-penguins",
+      "bonk"
+    ],
+    "top_3_coins": [
+      "https://coin-images.coingecko.com/coins/images/53746/small/trump.png",
+      "https://coin-images.coingecko.com/coins/images/52622/small/PUDGY_PENGUINS_PENGU_PFP.png",
+      "https://coin-images.coingecko.com/coins/images/28600/small/bonk.jpg"
+    ],
+    "volume_24h": 363667622.30318666,
+    "updated_at": "2026-12-14T12:48:40.000Z"
+  },
+  {
+    "id": "baseline-ecosystem",
+    "name": "Baseline Ecosystem",
+    "market_cap": 22954586.254564926,
+    "market_cap_change_24h": null,
+    "content": "",
+    "top_3_coins_id": [
+      "baseline"
+    ],
+    "top_3_coins": [
+      "https://coin-images.coingecko.com/coins/images/102172966/small/baseline-logo.png"
+    ],
+    "volume_24h": 34329.54742289187,
+    "updated_at": "2026-12-12T21:23:40.000Z"
+  }
+]
