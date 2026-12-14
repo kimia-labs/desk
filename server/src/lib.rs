@@ -53,7 +53,7 @@ impl Server {
         let (shutdown, stopping) = watch::channel(false);
         let state = gateway::State::new(hub, &venues, history.clone(), cg, cfg, stopping);
         Self {
-            router: gateway::router(Arc::new(state), &cfg.cors_origins),
+            router: gateway::router(Arc::new(state), cfg),
             history,
             shutdown: Arc::new(shutdown),
         }
