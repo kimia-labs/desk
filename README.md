@@ -1,10 +1,12 @@
 # Kimia Desk
 
-**One desktop terminal for Solana perps and prediction markets.** Trade Pacifica and Phoenix perps
-and Jupiter Prediction markets from a single keyboard-driven, non-custodial macOS app, and test
-strategies against real venue data before risking a dollar.
+**One desktop terminal for every kind of Solana trader.** Perps, spot, prediction markets,
+memecoins and LPs in a single keyboard-driven, non-custodial macOS app, with CoinGecko market and
+on-chain data and a backtester to test ideas before risking a dollar.
 
-> Hackathon track: perps + prediction markets. Branch: `hack/perps-pred`.
+> Built for CoinGecko x Superteam, Trading track (from `v1/cg`, commit `c5e3ba7` onward).
+
+![Kimia Desk](landing/public/desk-app.webp)
 
 ---
 
@@ -56,6 +58,66 @@ model:
   - **Starter strategies:** SMA cross, RSI reversion, Bollinger breakout and funding carry.
   - **Sandboxing:** strategies run sandboxed, with no network access.
 
+## Built for CoinGecko x Superteam
+
+Everything below landed after `c5e3ba7`. CoinGecko widgets show a "Data by CoinGecko" footer.
+
+- **Spot tokens by mint.** Paste a mint to load a `{SYMBOL}-SPOT` market on venue `solana`:
+  live 1s/1m candles, price, FDV, liquidity, age, safety badge. Spot watchlist tab and search.
+- **Token safety.** Mint/freeze authorities, top-10 holders ex-pools, dev sold, liquidity, each
+  with its source.
+- **Pre-trade check** in the ticket: risk change (ΔVaR), all-in cost from a live Jupiter quote,
+  max size.
+- **Jupiter swap** from the ticket, plus a **Best price** widget (pool prices vs the Jupiter route).
+- **Portfolio.** Unified period PnL and spot table, **Execution** report (real slippage vs fair
+  price, bps and USD), **Journal** (spot FIFO PnL, notes), **Risk** (VaR 95/99 with coverage,
+  exposure, stress tests such as SOL -20%).
+- **Perps.** Funding monitor across CoinGecko perp venues, basis monitor (perp vs index and
+  on-chain spot), liquidation watch, funding-rate arbitrage with a spot long leg via Jupiter.
+- **Memecoins / launchpads.** Launch feed across Solana launchpads, graduation radar, holders,
+  smart money, wallet tracker, whale alerts, buy/sell pressure, Trending pools, Virtuals.
+- **LPs.** LP planner (IL + fees) with pool comparison, LP positions (Orca: fees, range).
+- **Markets.** Sector heatmap, spot screener, CoinGecko news, tokenized stock (RWA) premium.
+- **Alerts.** Price, funding, whale, launch and liquidation rules; toast + history, 60 s dedupe.
+- **Board presets:** Token, Risk, Discover, LP.
+- **Backtests** on any Solana spot token (dead ones included) from CoinGecko candles, and cohort
+  backtests over recorded launches.
+
+## How CoinGecko API is used
+
+All CoinGecko traffic goes through `desk-server`. The key (`CG_API_KEY`) stays in `server/.env`;
+the app never sees it. Budget target: 40 credits/min or less per board. Widgets poll through one
+shared hook that pauses while the app is hidden.
+
+| Endpoint | Used for | Credits |
+|---|---|---|
+| `/onchain/networks/solana/tokens/{mint}`, `tokens/multi/{mints}` | spot load, safety, holders, RWA | 1 / call, cached |
+| `/onchain/networks/solana/pools/multi/{pools}` | ticker poller, pool stats | 1 / call, batched |
+| `/onchain/networks/solana/pools/{pool}/ohlcv/{tf}` | charts, spot backtests | 1 / page |
+| `/onchain/networks/solana/pools/{pool}/trades` | tape, whale alerts, buy/sell pressure | 1 / 10 s poll |
+| `/onchain/networks/solana/new_pools` | launch recorder (cohorts) | 1 / call |
+| `/onchain/pools/megafilter` | launch feed, graduation radar | 1 / call |
+| `/onchain/networks/solana/trending_pools` | Trending | 1 / call |
+| `/onchain/networks/solana/wallets/{addr}/trades` | dev sold, wallet tracker | 1 / call |
+| `/derivatives`, `/derivatives/exchanges/{id}` | funding monitor, basis, RWA reference | 1 / call |
+| `/coins`, `/coins/categories` | coin lookup, sector heatmap | 1 / call |
+| `/news` | news feed | 1 / call |
+| `/key` | remaining credits, sets the daily budget | rare |
+| WebSocket `OnchainTrade`, `OnchainOHLCV` | live trades and candles | 0.1 / message |
+
+- At most 2 live streams per type; the rest fall back to 10 s polling.
+- Server paces requests (`CG_RPM`) and caps credits per UTC day (`CG_DAILY_CREDITS`).
+- CoinGecko data never blocks trading: nothing on the order path awaits a CoinGecko call.
+
+## How Solana is used
+
+- **Jupiter swap.** Spot orders are Jupiter swaps signed on-device. Before signing, the app
+  checks the tx (quote `inAmount` matches the requested size, no payments to non-user accounts),
+  then simulates it.
+- **Wallet reads.** Balances and spot holdings come from your Solana RPC.
+- **LP reads.** Orca Whirlpool positions, fees and range, read on-chain.
+- **Spot tokens by mint.** Any Solana mint becomes a tradable `{SYMBOL}-SPOT` market.
+
 ## Security model: your keys never leave your Mac
 
 - **Non-custodial.** The app signs locally. The optional backend relays market data only: it holds
@@ -66,6 +128,8 @@ model:
 - **Wipes.** Keys are wiped from memory on sleep, screen lock and quit.
 - **Prediction orders.** Jupiter Prediction transactions are verified and simulated before the
   app signs only the user's slot.
+- **Privacy.** No telemetry or analytics. desk-server sees the markets and wallets you look up, never keys
+  or orders. Hide balances masks amounts, LP included.
 - **Secure Enclave wrapping** is designed in for signed release builds. Dev builds use a weaker
   Keychain + Touch ID fallback.
 
@@ -120,21 +184,44 @@ model:
 Requirements:
 - macOS on Apple Silicon;
 - Rust (pinned by `rust-toolchain.toml`);
-- bun.
+- bun;
+- a CoinGecko Pro API key for the CoinGecko features.
+
+**1. desk-server** (holds the CoinGecko key):
 
 ```bash
-# desktop app (dev)
+cp server/.env.example server/.env
+# edit server/.env: CG_API_KEY=<your CoinGecko Pro key>, SOLANA_RPC_URL=<your RPC>
+cargo run -p desk-server            # listens on 127.0.0.1:8080
+```
+
+Never commit `server/.env` or paste the key anywhere; it is git-ignored. Unset `CG_API_KEY` =
+CoinGecko features off.
+
+**2. App:**
+
+```bash
+cp client/.env.example client/.env   # VITE_DESK_SERVER_URL=http://localhost:8080
 cd client
 bun install
 bun tauri dev
+```
+
+In the app, set **Settings → Advanced → Data source** to **Server**. A Server URL saved there
+wins over `VITE_DESK_SERVER_URL`.
+
+**DMG.** A release DMG bakes in `VITE_DESK_SERVER_URL` at build time; point it at your own
+server under Settings → Advanced → Server URL.
+
+```bash
 
 # backtests need the bundled Python runtime (one-off, ~1 min)
 client/src-tauri/scripts/build-python.sh
 # then point dev builds at it
 DESK_PYTHON=$PWD/client/src-tauri/resources/python/bin/python3 bun tauri dev   # from client/
 
-# optional market-data server
-cargo run -p desk-server            # or: cd server && docker compose up --build
+# server with Postgres candle history
+cd server && docker compose up --build
 ```
 
 **Release.** Push a `v*` tag to build a signed, notarized DMG (see `docs/release.md`). The tag
@@ -156,22 +243,23 @@ cd client/src-tauri/python
 ../resources/python/bin/python3 -I -B -m unittest discover -s tests -t .
 ```
 
-- **Counts:** roughly 390 Rust tests, 210+ UI tests and 19 Python engine tests. CI runs all of
-  them (`.github/workflows/ci.yml`).
-- **Live-network tests** live in `crates/*/tests/live.rs` and are opt-in.
+- CI runs all of them (`.github/workflows/ci.yml`).
+- **Live-network tests** are `#[ignore]` and opt-in (`-- --ignored`); CoinGecko ones read
+  `CG_API_KEY` from the env.
 
-## Demo flow
+## Demo flow (3 minutes)
 
-1. **Board.** Open the default board: chart, book, ticket and positions across Pacifica and
-   Phoenix.
-2. **Prediction.** Open the Event explorer, pick a Jupiter Prediction market, then buy YES from
-   the same ticket.
-3. **Algo.** Start a TWAP on a perp, then watch the Algos widget fill it slice by slice.
-4. **Backtest.**
-   - Open Backtest, load `rsi_reversion` and run it on BTC for 90 days.
-   - Check the drawdown funnel, then the trades on the chart in the Trades tab.
-   - In the Data tab, open the trades in Numbers.
-5. **Iterate.** Tweak a parameter and run it again, side by side via compare.
+1. **Token preset.** Paste a mint: spot chart with live 1s/1m candles, price, FDV, liquidity,
+   age, safety badge.
+2. **Safety panel.** Authorities, top-10 holders ex-pools, dev sold, liquidity, each with its
+   source.
+3. **Ticket.** Type a size: pre-trade check shows ΔVaR, all-in cost from a live Jupiter quote,
+   max size.
+4. **Swap.** Tiny swap, confirmed tx.
+5. **Portfolio → Execution.** That swap's slippage in bps and USD; the Journal row.
+6. **Portfolio → Risk.** VaR 95/99 with coverage, exposure, stress "SOL -20%".
+7. **Backtest** a spot token (a dead one too) on CoinGecko candles.
+8. "Data by CoinGecko" footer on every CoinGecko widget.
 
 ## What's next
 
@@ -183,5 +271,7 @@ cd client/src-tauri/python
 
 ## Credits
 
+- **Market and on-chain data:** [CoinGecko](https://www.coingecko.com) (Data by CoinGecko).
+- **Swaps:** [Jupiter](https://jup.ag).
 - **Backtesting:** powered by [PyneSys](https://pynesys.io) (PyneCore, Apache-2.0).
 - **Third-party notices:** see `NOTICE`.
