@@ -31,6 +31,8 @@ def run(r: Run, out=sys.stdout) -> dict:
 
     for i, (candle, _plot, closed) in enumerate(runner.run_iter()):
         pos = pyne.position()
+        if market.spot and pos.size < 0:
+            raise ValueError("shorts not allowed on spot")
         trades += [_trade(t, market.id, ledger.take(t, pos.open_trades), closed=True)
                for t in closed]
         _charge_funding(pos, ledger, clock, candle, step)

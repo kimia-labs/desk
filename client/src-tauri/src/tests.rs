@@ -1133,7 +1133,7 @@ async fn backtest_checks_inputs_then_runs_in_background() {
 }
 
 #[tokio::test]
-async fn parse_market_id_accepts_solana_then_rejects_spot_backtests() {
+async fn spot_backtests_need_a_server_url() {
     let r = rig();
     let bts = crate::backtests::Backtests::new(&r.dir, "/usr/bin/true".into());
     bts.store().write_strategy("sma", "# ok").unwrap();
@@ -1148,7 +1148,7 @@ async fn parse_market_id_accepts_solana_then_rejects_spot_backtests() {
     };
     let e = bts.start(&r.app, spec, |_| {}).await.unwrap_err();
     assert!(
-        format!("{e:?}").contains("spot backtests: slice 7"),
+        format!("{e:?}").contains("without a desk-server URL"),
         "{e:?}"
     );
 }
