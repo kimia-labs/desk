@@ -294,7 +294,7 @@ fn funds_stay_with(tx: &Tx, user: &Pubkey, loaded: &[[u8; 32]]) -> Result<()> {
     let mut owned = vec![user.0];
     for (a, data) in tx.ixs_of(ATA, loaded)? {
         // Create | CreateIdempotent: [payer, ata, wallet, mint, ..]
-        if !matches!(data[..], [] | [1]) || a.get(2) != Some(&user.0) {
+        if !matches!(data[..], [] | [0] | [1]) || a.get(2) != Some(&user.0) {
             return bad("ATA instruction not for the user");
         }
         owned.push(a[1]);
@@ -589,7 +589,7 @@ mod tests {
         ])
         .unwrap();
         ok(&[
-            create_ata(0),
+            (pk(ATA), vec![0, 4, 0, 2], vec![0]),
             token(3, vec![0, 4, 0]),
             token(12, vec![0, 2, 4, 0]),
         ])
