@@ -74,14 +74,21 @@ pub async fn quote(req: SpotQuoteRequest) -> Result<SpotQuote> {
         return Err(reject("no_price", "Jupiter has no price for this token"));
     };
     let (in_mint, out_mint, amount) = plan(&req, usd, decimals as i32)?;
-    let raw = jup(HTTP.get(format!("{JUP}/quote")).query(&[
+    let (amount_s, slippage) = (amount.to_string(), req.slippage_bps.to_string());
+    #[allow(unused_mut)]
+    let mut params = vec![
         ("inputMint", in_mint.as_str()),
         ("outputMint", &out_mint),
-        ("amount", &amount.to_string()),
-        ("slippageBps", &req.slippage_bps.to_string()),
+        ("amount", &amount_s),
+        ("slippageBps", &slippage),
         ("restrictIntermediateTokens", "true"),
-    ]))
-    .await?;
+    ];
+    // fork tests: prop AMMs price off live oracles, return 0 on a stale fork
+    #[cfg(test)]
+    if std::env::var_os("SURFPOOL_RPC").is_some() {
+        params.push(("dexes", "Whirlpool,Raydium CLMM,Meteora DLMM,Raydium"));
+    }
+    let raw = jup(HTTP.get(format!("{JUP}/quote")).query(&params)).await?;
     let stored = parse_quote(
         raw,
         &req.mint,
