@@ -75,7 +75,15 @@ pub async fn quote(_app: &App, req: SpotQuoteRequest) -> Result<SpotQuote> {
         ("restrictIntermediateTokens", "true"),
     ]))
     .await?;
-    let stored = parse_quote(raw, &req.mint, req.side, usd, decimals as i32, now_s())?;
+    let stored = parse_quote(
+        raw,
+        &req.mint,
+        req.side,
+        amount,
+        usd,
+        decimals as i32,
+        now_s(),
+    )?;
     let q = stored.quote.clone();
     let mut quotes = QUOTES.lock().unwrap_or_else(|e| e.into_inner());
     quotes.retain(|_, s| s.quote.expires_at > now_s());
@@ -116,6 +124,7 @@ fn parse_quote(
     raw: Value,
     mint: &str,
     side: OrderSide,
+    amount: u64,
     usd_px: f64,
     decimals: i32,
     now: i64,
@@ -139,6 +148,8 @@ fn parse_quote(
     if raw["inputMint"] != in_mint
         || raw["outputMint"] != out_mint
         || raw["swapMode"] != "ExactIn"
+        || in_raw != amount
+        || out_raw == 0
         || slippage_bps > 10_000
         // the tx binds outAmount + slippage; the threshold must be what they imply
         || (min_out as u128) < out_raw as u128 * (10_000 - slippage_bps as u128) / 10_000
@@ -349,7 +360,16 @@ mod tests {
     }
 
     fn stored() -> Stored {
-        parse_quote(jup_quote(), BONK, OrderSide::Buy, 0.0000185, 5, 1_000).unwrap()
+        parse_quote(
+            jup_quote(),
+            BONK,
+            OrderSide::Buy,
+            1_000_000,
+            0.0000185,
+            5,
+            1_000,
+        )
+        .unwrap()
     }
 
     fn req(side: OrderSide, size: Size) -> SpotQuoteRequest {
@@ -393,8 +413,9 @@ mod tests {
         assert_eq!(q.expires_at, 1_030);
         let mut lax = jup_quote();
         lax["otherAmountThreshold"] = "1".into();
-        assert!(parse_quote(lax, BONK, OrderSide::Buy, 1.0, 5, 0).is_err());
-        assert!(parse_quote(jup_quote(), BONK, OrderSide::Sell, 1.0, 5, 0).is_err());
+        assert!(parse_quote(lax, BONK, OrderSide::Buy, 1_000_000, 1.0, 5, 0).is_err());
+        assert!(parse_quote(jup_quote(), BONK, OrderSide::Sell, 1_000_000, 1.0, 5, 0).is_err());
+        assert!(parse_quote(jup_quote(), BONK, OrderSide::Buy, 999_999, 1.0, 5, 0).is_err());
     }
 
     #[test]
