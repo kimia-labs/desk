@@ -202,9 +202,8 @@ impl Tx {
         Ok(self.info()?.lookups)
     }
 
-    /// Reject anything outside `policy` for `user`: fee payer (slot 0) = user, every other signer
-    /// in `policy.cosigners`, invoked programs ⊆ `policy.programs`. `loaded` = the lookup-table
-    /// keys in runtime order, or empty when programs must be static keys.
+    /// Fee payer = `user`, other signers ⊆ `policy.cosigners`, programs ⊆ `policy.programs`.
+    /// `loaded`: lookup-table keys in runtime order; empty = programs must be static keys.
     pub fn verify(&self, user: &Pubkey, policy: &VerifyPolicy, loaded: &[[u8; 32]]) -> Result<()> {
         let info = self.info()?;
         let reject = |m: String| {
