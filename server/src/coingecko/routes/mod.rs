@@ -150,7 +150,6 @@ mod tests {
             "/v1/cg/sectors".into(),
             "/v1/cg/news".into(),
             "/v1/cg/insights".into(),
-            "/v1/cg/pools/trending".into(),
         ];
         for path in paths {
             let (status, body) = get_json(&format!("{url}{path}")).await;

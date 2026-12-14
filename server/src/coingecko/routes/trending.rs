@@ -1,10 +1,46 @@
 //! Slice 18 (#91): trending pools.
 
 use axum::Router;
+use axum::extract::State;
 use axum::routing::get;
 
-use super::{Cg, not_built};
+use super::{Cg, Reply, cached, on};
+use crate::coingecko::limit::Class;
+use crate::coingecko::pools;
 
 pub fn routes() -> Router<Cg> {
-    Router::new().route("/v1/cg/pools/trending", get(not_built))
+    Router::new().route("/v1/cg/pools/trending", get(trending))
+}
+
+async fn trending(State(cg): State<Cg>) -> Reply {
+    let cg = on(&cg)?;
+    cached(
+        cg,
+        "trending".into(),
+        pools::trending(&cg.client, Class::Poll),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::coingecko::fake::{Fake, Reply as Upstream};
+    use crate::coingecko::routes::tests::{get_json, serve};
+    use crate::coingecko::tests::cg;
+
+    #[tokio::test]
+    async fn trending_pools_cached_not_shadowed_by_pool_route() {
+        let fake = Fake::start().await;
+        let path = "/onchain/networks/solana/trending_pools";
+        fake.reply(path, [Upstream::fixture("megafilter")]);
+        let url = serve(Some(cg(&fake.url))).await;
+
+        for _ in 0..2 {
+            let (status, body) = get_json(&format!("{url}/v1/cg/pools/trending")).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.as_array().unwrap().len(), 3);
+            assert!(body[0]["baseSymbol"].is_string(), "{body}");
+        }
+        assert_eq!(fake.hits(path), 1, "cached");
+    }
 }
