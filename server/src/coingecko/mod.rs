@@ -14,6 +14,7 @@ mod limit;
 mod pools;
 mod routes;
 mod spot;
+mod stream;
 pub(crate) mod valid;
 
 use std::collections::HashMap;
