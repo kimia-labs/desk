@@ -16,11 +16,16 @@ const MAX_WAIT: Duration = Duration::from_secs(20);
 const DAY_SECS: i64 = 86_400;
 /// 2026-12-31T23:59Z: the CoinGecko plan's remaining credits must last until then.
 const END: i64 = 1_798_761_540;
+#[cfg_attr(not(test), expect(dead_code, reason = "stream socket, increment 16"))]
 const WS_MESSAGE_CREDITS: f64 = 0.1;
 /// Day-budget shares, indexed by `Class`.
 const SHARES: [f64; 3] = [0.40, 0.35, 0.25];
 
 /// Credits per minute per feature at the spec's cadences (spec §9.1).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "budget table, checked by tests")
+)]
 pub const BUDGET: &[(&str, f64)] = &[
     ("Ticker poller", 4.0),
     ("Chart", 6.0),
@@ -160,6 +165,8 @@ pub struct Meter {
     spent: [f64; 3],
     /// Spend `/key` reports for today; covers other keys, probes and restarts.
     remote_spent: f64,
+    /// `/key` monthly use at today's first sync.
+    used_at_day_start: Option<u64>,
     day: i64,
 }
 
@@ -169,6 +176,7 @@ impl Meter {
             budget,
             spent: [0.0; 3],
             remote_spent: 0.0,
+            used_at_day_start: None,
             day: 0,
         }
     }
@@ -178,14 +186,23 @@ impl Meter {
         self.spent[class as usize] += credits;
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "stream socket, increment 16"))]
     pub fn ws_message(&mut self, now: i64) {
         self.spend(Class::System, WS_MESSAGE_CREDITS, now);
     }
 
-    /// Re-seeds from `/key`: today's spend is the larger of the local count and the account's.
-    pub fn seed(&mut self, monthly_used: u64, used_at_midnight: u64, now: i64) {
+    /// Re-seeds from `/key`: today's spend is the larger of the local count and the account's;
+    /// the budget spreads the month's remaining credits (today's included) to `END`.
+    pub fn sync(&mut self, monthly_used: u64, remaining: u64, cap: u32, now: i64) {
         self.roll_to(now);
-        self.remote_spent = monthly_used.saturating_sub(used_at_midnight) as f64;
+        let day_start = *self.used_at_day_start.get_or_insert(monthly_used);
+        let today = monthly_used.saturating_sub(day_start);
+        self.remote_spent = today as f64;
+        self.budget = daily_budget(remaining + today, cap, now);
+    }
+
+    pub fn budget(&self) -> f64 {
+        self.budget
     }
 
     pub fn spent_today(&self, now: i64) -> f64 {
@@ -203,6 +220,17 @@ impl Meter {
         MeterState::Exhausted {
             retry_after_ms: ((next_midnight - now) * 1000) as u64,
         }
+    }
+
+    /// `RateLimited` until UTC midnight once `class` is over its share.
+    pub fn check(&self, class: Class, now: i64) -> Result<()> {
+        if self.allows(class, now) {
+            return Ok(());
+        }
+        let next_midnight = (utc_day(now) + 1) * DAY_SECS;
+        Err(rate_limited(Duration::from_secs(
+            (next_midnight - now) as u64,
+        )))
     }
 
     /// False once `class` used its share of the day, or the whole budget is gone.
@@ -306,6 +334,11 @@ mod tests {
         meter.spend(Class::Poll, 351.0, NOON);
         assert!(!meter.allows(Class::Poll, NOON));
         assert!(meter.allows(Class::Interactive, NOON));
+        let half_day_ms = (DAY_SECS / 2 * 1000) as u64;
+        assert!(matches!(
+            meter.check(Class::Poll, NOON),
+            Err(Error::RateLimited { retry_after_ms }) if retry_after_ms == half_day_ms
+        ));
     }
 
     #[test]
@@ -329,10 +362,19 @@ mod tests {
     fn key_seeding_takes_max_of_local_and_remote() {
         let mut meter = Meter::new(1_000.0);
         meter.spend(Class::Interactive, 300.0, NOON);
-        meter.seed(1_500, 1_000, NOON);
+        meter.sync(1_000, 1_000_000, 1_000, NOON);
+        meter.sync(1_500, 999_500, 1_000, NOON);
         assert_eq!(meter.spent_today(NOON), 500.0);
         meter.spend(Class::Poll, 500.0, NOON);
         assert_eq!(meter.spent_today(NOON), 800.0);
+    }
+
+    #[test]
+    fn key_sync_sets_budget_from_remaining() {
+        let mut meter = Meter::new(20_000.0);
+        let ten_days_left = END - 10 * DAY_SECS + 60;
+        meter.sync(450_000, 50_000, 20_000, ten_days_left);
+        assert_eq!(meter.budget(), 5_000.0);
     }
 
     #[test]

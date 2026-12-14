@@ -2,6 +2,7 @@
 
 mod blocks;
 mod error;
+pub(crate) use error::ApiError;
 mod ip;
 mod protocol;
 mod rest;
@@ -12,6 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::MatchedPath;
+use axum::http::Request;
 use axum::http::{HeaderValue, Method};
 use axum::routing::get;
 use desk_model::{Book, FundingRate, Market, Ticker, Venue, VenueId};
@@ -21,6 +24,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::Config;
 use crate::cache::TtlCache;
+use crate::coingecko::{self, CoinGecko};
 use crate::history::History;
 use crate::hub::Hub;
 
@@ -36,6 +40,8 @@ pub struct State {
     pub hub: Arc<Hub>,
     pub venues: HashMap<VenueId, Arc<dyn Venue>>,
     pub history: Arc<History>,
+    /// None = CoinGecko off (no `CG_API_KEY`).
+    pub cg: Option<Arc<CoinGecko>>,
     /// One permit per open stream (`MAX_SESSIONS`).
     pub sessions: Arc<Semaphore>,
     /// `MAX_SESSIONS_PER_IP`.
@@ -57,6 +63,7 @@ impl State {
         hub: Arc<Hub>,
         venues: &[Arc<dyn Venue>],
         history: Arc<History>,
+        cg: Option<Arc<CoinGecko>>,
         cfg: &Config,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
@@ -67,6 +74,7 @@ impl State {
             hub,
             venues: venues.iter().map(|v| (v.id(), v.clone())).collect(),
             history,
+            cg,
             sessions: Arc::new(Semaphore::new(cfg.max_sessions)),
             ips: ip::IpSlots::new(cfg.max_sessions_per_ip),
             trust_proxy: cfg.trust_proxy,
@@ -84,6 +92,7 @@ pub fn router(state: Arc<State>, cors_origins: &[String]) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([Method::GET]);
+    let cg = state.cg.clone();
     Router::new()
         .route("/health", get(rest::health))
         .route("/v1/markets", get(rest::markets))
@@ -94,7 +103,75 @@ pub fn router(state: Arc<State>, cors_origins: &[String]) -> Router {
         .route("/v1/history/candles", get(rest::history_candles))
         .route("/v1/history/funding", get(rest::history_funding))
         .route("/v1/stream", get(ws::upgrade))
+        .merge(coingecko::router(cg))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .with_state(state)
+}
+
+/// The route template, never the URI: paths carry wallet addresses.
+fn request_span<B>(req: &Request<B>) -> tracing::Span {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str);
+    tracing::debug_span!("request", method = %req.method(), route)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::coingecko::fake::Fake;
+    use crate::{History, Server};
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_address_never_logged() {
+        const WALLET: &str = "BbiDBH2wtancNy9d26bP79g1HaoKCrgR3bMA5UKrNKxo";
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("desk_server=trace,tower_http=trace")
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let fake = Fake::start().await;
+        let cfg = Config::from_lookup(|name| match name {
+            "CG_API_KEY" => Some("test".into()),
+            "CG_BASE_URL" => Some(fake.url.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let server = Server::start(vec![], History::disabled(), &cfg);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, server.app()).await });
+
+        for route in ["holdings", "pnl"] {
+            let res = reqwest::get(format!("{url}/v1/cg/wallets/{WALLET}/{route}")).await;
+            assert!(res.is_ok());
+        }
+        let printed = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            printed.contains("/v1/cg/wallets/{address}/pnl"),
+            "{printed}"
+        );
+        assert!(!printed.contains(WALLET), "{printed}");
+    }
 }

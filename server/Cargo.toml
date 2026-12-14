@@ -5,12 +5,14 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 desk-model.workspace = true
 desk-engine = { path = "../crates/engine" }
 desk-wire = { path = "../crates/wire" }
 desk-pacifica = { path = "../crates/pacifica" }
 desk-phoenix = { path = "../crates/phoenix" }
 axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 dotenvy = "0.15"
 percent-encoding = "2.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -23,7 +25,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
-async-trait.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = "0.26"
