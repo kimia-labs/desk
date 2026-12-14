@@ -1,5 +1,4 @@
 //! Onchain (CoinGecko / GeckoTerminal) and spot app contracts. Pure data.
-//!
 //! Times are unix seconds, except `PoolTrade.at`, which is unix ms.
 
 use serde::{Deserialize, Serialize};
