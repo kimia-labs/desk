@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import type { PairState } from "@/gen";
+import type { PairState, SpotHit, TokenOverview } from "@/gen";
 import type { Market, Position, Ticker } from "@/model";
-import { arbRows, pairAlerts, pairMetrics, quote } from "@/lib/pairs";
+import { arbRows, pairAlerts, pairCoin, pairMetrics, quote, spotLeg } from "@/lib/pairs";
 
 const market = (venue: Market["venue"], symbol: string, extra: Partial<Market> = {}): Market => ({
   id: `${venue}:${symbol}`,
@@ -100,4 +100,29 @@ test("pairMetrics: wrong-side position counts as 0; flipped spread alerts", () =
   expect(pairAlerts(m)).toEqual(["drift", "spread"]);
   const hedged = pairMetrics(pair("1", "1"), [position("pacifica", "long", 1), position("phoenix", "short", 1)], tickers());
   expect(pairAlerts(hedged)).toEqual([]);
+});
+
+test("spot long: held without a position, earns no funding, named by the perp", () => {
+  const spot: PairState = { ...pair("1", "1"), long: { venue: "solana", symbol: "Mint1", size: "1", entry: 100, fundingUsd: 0, fundingEstimated: false } };
+  const m = pairMetrics(spot, [position("phoenix", "short", 1)], tickers(ticker("solana:Mint1", 0, 110), ticker("phoenix:SOL", 0.00002)));
+  expect(m.long.uPnl).toBeCloseTo(10);
+  expect(m.netDelta).toBe(0);
+  expect(m.spread).toBeCloseTo(0.00002);
+  expect(pairAlerts(m)).toEqual([]);
+  expect(pairCoin(spot)).toBe("SOL");
+});
+
+test("spotLeg: CoinGecko's canonical Solana mint only", async () => {
+  const hits = [
+    { mint: "Fake", symbol: "Bonk", liquidityUsd: 9e9 },
+    { mint: "Real", symbol: "BONK", liquidityUsd: 1e6 },
+    { mint: "Other", symbol: "BONKY", liquidityUsd: 1e9 },
+  ] as SpotHit[];
+  const src = {
+    spotSearch: async () => hits,
+    tokenOverview: async (mint: string) => ({ market: market("solana", mint, { kind: "spot" }), coinId: mint === "Other" ? undefined : "bonk" }) as TokenOverview,
+    coin: async (id: string) => ({ id, symbol: "bonk", name: "Bonk", solanaMint: "Real" }),
+  };
+  expect(await spotLeg("BONK", src)).toEqual({ market: market("solana", "Real", { kind: "spot" }), coinId: "bonk" });
+  expect(spotLeg("WIF", src)).rejects.toThrow("No CoinGecko-listed Solana token for WIF");
 });

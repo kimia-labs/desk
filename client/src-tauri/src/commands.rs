@@ -408,8 +408,8 @@ pub async fn prediction_quote(
 }
 
 #[tauri::command]
-pub async fn spot_quote(app: S<'_>, req: SpotQuoteRequest) -> R<SpotQuote> {
-    Ok(crate::spot::quote(&app, req).await?)
+pub async fn spot_quote(req: SpotQuoteRequest) -> R<SpotQuote> {
+    Ok(crate::spot::quote(req).await?)
 }
 
 /// Swaps a quote from `spot_quote` (single use, expires).

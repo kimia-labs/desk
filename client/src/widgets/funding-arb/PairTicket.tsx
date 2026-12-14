@@ -6,10 +6,11 @@ import { Label } from "@/components/ui/label";
 import { NumericInput } from "@/components/ui/numeric-input";
 import { Switch } from "@/components/ui/switch";
 import { VenueLogo } from "@/components/market";
+import { tickerSub, useSubs } from "@/data/connect";
 import { source, toErrorDto } from "@/data/source";
 import type { PairSpec, PairState } from "@/gen";
 import { formatNumber, formatPct, formatUsd } from "@/lib/format";
-import { feeOf, holdLabel, type ArbRow } from "@/lib/pairs";
+import { feeOf, holdLabel, quote, spotLeg, type ArbRow } from "@/lib/pairs";
 import { authorize } from "@/lib/touchId";
 import { decimal, floorToStep, stepDecimals } from "@/lib/trading";
 import { cn } from "@/lib/utils";
@@ -42,7 +43,11 @@ const usePrice = (m: Market) => useMarket((s) => s.tickers[m.id]?.mark ?? s.tick
 type BodyProps = { row: ArbRow; holdHours: number; busy: boolean; setBusy: (b: boolean) => void; onClose: () => void };
 
 function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
-  const { long, short, coin } = row;
+  const { short, coin } = row;
+  const [spot, setSpot] = useState<{ market: Market; coinId: string } | "loading" | null>(null);
+  const spotLong = typeof spot === "object" && spot !== null ? spot : null;
+  const long = spotLong?.market ?? row.long;
+  useSubs(spotLong ? [tickerSub(long)] : []);
   const [unit, setUnit] = useState<Unit>("usd");
   const [amount, setAmount] = useState("");
   const [leverage, setLeverage] = useState("1");
@@ -61,11 +66,25 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
   const base = lot > 0 ? floorToStep(rawBase, lot) : rawBase;
   const size = decimal(base, stepDecimals(lot || undefined, BASE_DECIMALS));
   const lev = Number(leverage);
+  const shortRate = short.id === row.pacifica.id ? row.pacificaRate : row.phoenixRate;
+  const netApr = spotLong ? (shortRate === undefined ? undefined : quote(0, shortRate, feeOf(long), feeOf(short), holdHours).netApr) : row.quote?.netApr;
   const legs: Leg[] = [
-    legPreview(long, "long", longPrice, base, lev),
+    legPreview(long, "long", longPrice, base, spotLong ? 1 : lev),
     legPreview(short, "short", shortPrice, base, lev),
   ];
-  const reason = ticketError({ legs, base, lev, maxLeverage, slippage: Number(slippage), amount });
+  const reason = spot === "loading" ? "Finding the Solana token" : ticketError({ legs, base, lev, maxLeverage, slippage: Number(slippage), amount });
+
+  const toggleSpot = async (on: boolean) => {
+    setError(null);
+    if (!on) return setSpot(null);
+    setSpot("loading");
+    try {
+      setSpot(await spotLeg(coin, source));
+    } catch (e) {
+      setSpot(null);
+      setError(toErrorDto(e).message);
+    }
+  };
 
   const confirm = async () => {
     setBusy(true);
@@ -79,6 +98,7 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
         leverage: lev,
         maxSlippageBps: Number(slippage),
         autoClose,
+        coinId: spotLong?.coinId ?? null,
       };
       const pair = await source.pairOpen(spec);
       putPair(pair);
@@ -99,7 +119,7 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
         <DialogTitle>Open {coin} funding pair</DialogTitle>
         <DialogDescription>
           Long {VENUE_LABEL[long.venue]}, short {VENUE_LABEL[short.venue]}. Net APR ({holdLabel(holdHours)} hold){" "}
-          <span className="font-mono">{row.quote ? formatPct(row.quote.netApr) : "—"}</span>.
+          <span className="font-mono">{netApr === undefined ? "—" : formatPct(netApr)}</span>.
         </DialogDescription>
       </DialogHeader>
 
@@ -155,6 +175,15 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
               <NumericInput id="pair-slippage" decimals={0} value={slippage} onChange={setSlippage} className="font-mono" />
             </div>
           </div>
+          <div className="flex items-center justify-between gap-2">
+            <Label htmlFor="pair-spot">Long spot on Solana (Jupiter swap)</Label>
+            <Switch id="pair-spot" checked={spot !== null} disabled={spot === "loading"} onCheckedChange={toggleSpot} />
+          </div>
+          {error && step === "edit" && (
+            <p role="alert" className="text-neg">
+              {error}
+            </p>
+          )}
           <div className="flex items-center justify-between gap-2">
             <Label htmlFor="pair-auto-close">Auto-close when the funding spread flips</Label>
             <Switch id="pair-auto-close" checked={autoClose} onCheckedChange={setAutoClose} />
@@ -242,7 +271,7 @@ function LegsPreview({ legs }: { legs: Leg[] }) {
               <span className="inline-flex items-center gap-1.5">
                 <VenueLogo venue={l.market.venue} />
                 <span className={l.side === "long" ? "text-pos" : "text-neg"}>{l.side === "long" ? "Long" : "Short"}</span>
-                <span className="text-muted-foreground">{l.market.symbol}</span>
+                <span className="text-muted-foreground">{l.market.kind === "spot" ? l.market.name : l.market.symbol}</span>
               </span>
             </td>
             <td className="py-1 text-right font-mono tabular-nums">{l.price ? formatNumber(l.price, l.market.decimals) : "—"}</td>

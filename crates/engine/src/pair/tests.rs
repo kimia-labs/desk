@@ -259,6 +259,7 @@ fn spec(size: &str) -> PairSpec {
         leverage: 5,
         max_slippage_bps: 30,
         auto_close: false,
+        coin_id: None,
     }
 }
 
@@ -589,4 +590,117 @@ fn pair_state_round_trips_json() {
     let mut old = v;
     old.as_object_mut().unwrap().remove("autoClose");
     assert!(!serde_json::from_value::<PairState>(old).unwrap().auto_close);
+}
+
+const WSOL: &str = "So11111111111111111111111111111111111111112";
+
+/// Spot SOL long (Jupiter, lot 1e-5) against a Phoenix perp short. The spot fake has no
+/// account, so any margin check on it would fail.
+fn spot_venues(long: &[Answer], short: &[Answer]) -> (PairExec, PairSpec, Arc<Fake>, Arc<Fake>) {
+    let mut spot = Fake::new(VenueId::Solana).answer(long);
+    spot.available = None;
+    let (mut x, l, s) = exec(spot, Fake::new(VenueId::Phoenix).answer(short));
+    x.long.market = Market {
+        id: Market::make_id(VenueId::Solana, WSOL),
+        kind: MarketKind::Spot,
+        symbol: WSOL.into(),
+        name: "SOL-SPOT".into(),
+        lot: Some(0.00001),
+        min_size: None,
+        max_leverage: None,
+        min_notional_usd: None,
+        costs: None,
+        coin_id: Some("solana".into()),
+        ..x.long.market
+    };
+    let mut sp = spec("1");
+    sp.long = PairLegSpec {
+        venue: VenueId::Solana,
+        symbol: WSOL.into(),
+    };
+    sp.coin_id = Some("solana".into());
+    (x, sp, l, s)
+}
+
+#[tokio::test]
+async fn spot_long_opens_with_plain_swaps() {
+    let (x, sp, l, s) = spot_venues(&[], &[]);
+    assert_eq!(prepare(&sp, &x).await.unwrap(), d("1"));
+    let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Open);
+    let buy = &l.sent()[0];
+    assert_eq!(
+        (buy.side, buy.reduce_only, buy.leverage),
+        (OrderSide::Buy, false, None)
+    );
+    assert_eq!(s.sent()[0].leverage, Some(5));
+
+    let c = close(p, &x, &|_| {}).await;
+    assert_eq!(c.status, PairStatus::Closed);
+    let sell = &l.sent()[1];
+    assert_eq!((sell.side, sell.reduce_only), (OrderSide::Sell, false));
+    assert!(s.sent()[1].reduce_only);
+}
+
+#[tokio::test]
+async fn spot_refusals_send_nothing() {
+    type Tweak = fn(&mut PairExec, &mut PairSpec);
+    let cases: [(Tweak, &str); 4] = [
+        (
+            |x, _| std::mem::swap(&mut x.long, &mut x.short),
+            "spot only as the long leg",
+        ),
+        (|_, s| s.coin_id = Some("bonk".into()), "same asset"),
+        (
+            |x, s| (s.coin_id, x.long.market.name) = (None, "BONK-SPOT".into()),
+            "same asset",
+        ),
+        (|x, _| x.long.market.lot = None, "no lot size"),
+    ];
+    for (tweak, want) in cases {
+        let (mut x, mut sp, l, s) = spot_venues(&[], &[]);
+        tweak(&mut x, &mut sp);
+        let e = prepare(&sp, &x).await.unwrap_err().to_string();
+        assert!(e.contains(want), "{e} / {want}");
+        assert!(l.sent().is_empty() && s.sent().is_empty());
+    }
+    // No coin id: the "SOL" of "SOL-SPOT" is matched by symbol.
+    let (x, mut sp, ..) = spot_venues(&[], &[]);
+    sp.coin_id = None;
+    assert!(prepare(&sp, &x).await.is_ok());
+}
+
+#[tokio::test]
+async fn partial_perp_fill_trims_by_selling_spot() {
+    let (x, sp, l, _) = spot_venues(&[], &[Answer::Fill(0.6)]);
+    let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Open);
+    assert_eq!(sizes(&p), (d("0.6"), d("0.6")));
+    let trim = &l.sent()[1];
+    assert_eq!((trim.side, trim.reduce_only), (OrderSide::Sell, false));
+    assert_eq!(trim.size, Size::Base(d("0.4")));
+}
+
+#[tokio::test]
+async fn unknown_swap_leaves_the_pair_unhedged() {
+    let (x, sp, l, _) = spot_venues(&[Answer::Unknown], &[]);
+    let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Unhedged);
+    assert_eq!(l.sent().len(), 1, "never re-sent");
+}
+
+#[tokio::test]
+async fn spot_leg_earns_no_funding() {
+    let (x, sp, ..) = spot_venues(&[], &[]);
+    let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
+    let (mut spot, mut phx) = (Fake::new(VenueId::Solana), Fake::new(VenueId::Phoenix));
+    (spot.funding, phx.funding) = (0.5, 0.0001);
+    assert!(!spread_flipped(&p, &spot, &phx).await, "short receives");
+    phx.funding = -0.0001;
+    assert!(spread_flipped(&p, &spot, &phx).await);
+
+    let (mut q, next) = (p.clone(), p.funding_hour + 3_600_000);
+    assert!(accrue_funding(&mut q, &spot, &phx, &x.owner, next).await);
+    assert_eq!(q.long.funding_usd, 0.0);
+    assert!(q.short.funding_usd != 0.0);
 }

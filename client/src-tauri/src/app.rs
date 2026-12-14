@@ -869,11 +869,26 @@ impl App {
         self.algos.list()
     }
 
+    /// Pair legs trade spot through Jupiter; `venue` keeps refusing Solana for everything else.
+    fn pair_venue(&self, id: VenueId) -> Result<Arc<dyn Venue>> {
+        if id == VenueId::Solana {
+            return Ok(Arc::new(crate::spot::JupSpotVenue::default()));
+        }
+        self.venue(id).cloned()
+    }
+
     async fn leg_exec(&self, leg: &PairLegSpec) -> Result<LegExec> {
+        let market = if leg.venue == VenueId::Solana {
+            crate::server_venue::ServerSpot::current()?
+                .token(&leg.symbol)
+                .await?
+        } else {
+            self.market(leg.venue, &leg.symbol).await?
+        };
         Ok(LegExec {
-            venue: self.venue(leg.venue)?.clone(),
+            venue: self.pair_venue(leg.venue)?,
             signer: Arc::new(self.signer(self.trade_key(leg.venue)).await?),
-            market: self.market(leg.venue, &leg.symbol).await?,
+            market,
         })
     }
 
@@ -971,8 +986,10 @@ impl App {
             .cloned()
             .collect();
         for mut p in held {
-            let (Ok(long), Ok(short)) = (self.venue(p.long.venue), self.venue(p.short.venue))
-            else {
+            let (Ok(long), Ok(short)) = (
+                self.pair_venue(p.long.venue),
+                self.pair_venue(p.short.venue),
+            ) else {
                 continue;
             };
             if pair::accrue_funding(&mut p, long.as_ref(), short.as_ref(), &owner, now).await {

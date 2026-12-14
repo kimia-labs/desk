@@ -5,14 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use desk_jup_predict::USDC_MINT;
 use desk_jup_predict::tx::{Lookup, Tx, VerifyPolicy};
 use desk_model::{
-    Error, OrderResult, OrderSide, OrderStatus, Pubkey, Result, SignPurpose, Signer, Size,
-    SpotQuote, SpotQuoteRequest,
+    Book, Candle, Error, Event, Market, OrderKind, OrderRequest, OrderResult, OrderSide,
+    OrderStatus, Pubkey, Result, SignPurpose, Signer, Size, SpotQuote, SpotQuoteRequest,
+    Subscription, Ticker, Venue, VenueAccount, VenueId,
 };
 use desk_phoenix::tx::{Landed, Rpc, send_and_confirm};
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
 
 use crate::app::App;
 
@@ -65,7 +68,7 @@ fn now_s() -> i64 {
     crate::app::unix_ms() / 1000
 }
 
-pub async fn quote(_app: &App, req: SpotQuoteRequest) -> Result<SpotQuote> {
+pub async fn quote(req: SpotQuoteRequest) -> Result<SpotQuote> {
     let px = &jup(HTTP.get(PRICE).query(&[("ids", &req.mint)])).await?[&req.mint];
     let (Some(usd), Some(decimals)) = (px["usdPrice"].as_f64(), px["decimals"].as_i64()) else {
         return Err(reject("no_price", "Jupiter has no price for this token"));
@@ -208,8 +211,11 @@ fn take(id: &str, now: i64) -> Result<Stored> {
 }
 
 pub async fn swap(app: &App, quote_id: &str) -> Result<OrderResult> {
+    execute(&app.signer(desk_signer::MAIN).await?, quote_id).await
+}
+
+async fn execute(signer: &dyn Signer, quote_id: &str) -> Result<OrderResult> {
     let stored = take(quote_id, now_s())?;
-    let signer = app.signer(desk_signer::MAIN).await?;
     let user = signer.pubkey();
     let built = jup(HTTP.post(format!("{JUP}/swap")).json(&json!({
         "quoteResponse": stored.raw,
@@ -237,7 +243,7 @@ pub async fn swap(app: &App, quote_id: &str) -> Result<OrderResult> {
         tracing::debug!(?logs, "spot swap simulation failed");
         return Err(reject("simulation_failed", e.to_string()));
     }
-    let sig = tx.sign_user(&signer, SignPurpose::Trade).await?.to_base58();
+    let sig = tx.sign_user(signer, SignPurpose::Trade).await?.to_base58();
     match send_and_confirm(&rpc, &tx.to_bytes(), &sig, last_valid, CONFIRM_TIMEOUT).await? {
         Landed::Ok => {}
         Landed::Failed(e) => return Err(reject("swap_failed", format!("{sig}: {e}"))),
@@ -261,6 +267,90 @@ pub async fn swap(app: &App, quote_id: &str) -> Result<OrderResult> {
         tx_signature: Some(sig),
         message: None,
     })
+}
+
+/// Spot leg of a multi-leg pair: market orders by base size, each a Jupiter quote + swap.
+/// Data reads are unsupported (spot data comes from desk-server).
+#[derive(Default)]
+pub struct JupSpotVenue {
+    /// client id -> why its swap is unconfirmed (names the signature).
+    unknown: Mutex<HashMap<String, String>>,
+}
+
+fn data_only() -> Error {
+    reject("unsupported", "spot data comes from desk-server")
+}
+
+#[async_trait]
+impl Venue for JupSpotVenue {
+    fn id(&self) -> VenueId {
+        VenueId::Solana
+    }
+    async fn markets(&self) -> Result<Vec<Market>> {
+        Err(data_only())
+    }
+    async fn tickers(&self) -> Result<Vec<Ticker>> {
+        Err(data_only())
+    }
+    async fn book(&self, _: &str) -> Result<Book> {
+        Err(data_only())
+    }
+    async fn candles(&self, _: &str, _: &str, _: i64, _: i64) -> Result<Vec<Candle>> {
+        Err(data_only())
+    }
+    async fn account(&self, _: &Pubkey) -> Result<VenueAccount> {
+        Err(data_only())
+    }
+    async fn run(
+        &self,
+        _: watch::Receiver<Vec<Subscription>>,
+        _: mpsc::Sender<Event>,
+    ) -> Result<()> {
+        Err(data_only())
+    }
+    async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
+        let (
+            OrderKind::Market {
+                slippage_bps: Some(slippage_bps),
+            },
+            Size::Base(_),
+        ) = (&req.kind, &req.size)
+        else {
+            return Err(reject(
+                "unsupported",
+                "spot takes market orders by base size",
+            ));
+        };
+        let q = quote(SpotQuoteRequest {
+            mint: req.symbol.clone(),
+            side: req.side,
+            size: req.size.clone(),
+            slippage_bps: *slippage_bps,
+        })
+        .await?;
+        match execute(signer, &q.quote_id).await {
+            Ok(r) => Ok(OrderResult {
+                client_id: req.client_id.clone(),
+                ..r
+            }),
+            Err(Error::Unknown(why)) => {
+                let mut u = self.unknown.lock().unwrap_or_else(|e| e.into_inner());
+                u.insert(req.client_id.clone(), why.clone());
+                Err(Error::Unknown(why))
+            }
+            Err(e) => Err(e),
+        }
+    }
+    async fn cancel_order(&self, _: &str, _: &str, _: &dyn Signer) -> Result<()> {
+        Err(reject("unsupported", "swaps can't be cancelled"))
+    }
+    /// shortcut: never re-checks the signature, so the pair goes Unhedged for the user to check;
+    /// look it up on-chain if swaps time out often.
+    async fn order_status(&self, _: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
+        let u = self.unknown.lock().unwrap_or_else(|e| e.into_inner());
+        let why = u.get(client_id).map_or("no swap on record", String::as_str);
+        Err(Error::Unknown(format!("swap {why}; check the wallet")))
+    }
 }
 
 /// Signer/program policy, then the one Jupiter ix must pay into the quoted output mint with
