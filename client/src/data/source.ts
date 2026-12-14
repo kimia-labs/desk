@@ -60,6 +60,7 @@ import type {
   PairSpec,
   PairState,
   RunSpec,
+  CohortSpec,
   RunSummary,
   SessionStatus,
 } from "@/gen";
@@ -215,6 +216,8 @@ export interface DataSource {
   // backtests (run on this machine; market data fetched per run, nothing cached)
   /** Starts a run; `onEvent` gets fetching/waiting/running/log, then exactly one `done`. Resolves to the run id. */
   backtestRun(spec: RunSpec, onEvent: (e: BacktestEvent) => void): Promise<string>;
+  /** Runs the strategy on each recorded launch (cost-guarded); `onEvent` gets `cohort` progress, then one `cohortDone`. Cancel with `backtestCancel`. */
+  backtestCohort(spec: CohortSpec, onEvent: (e: BacktestEvent) => void): Promise<string>;
   backtestCancel(id: string): Promise<void>;
   /** Past runs (newest 50), newest first. */
   backtestRuns(): Promise<RunSummary[]>;

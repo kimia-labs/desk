@@ -551,7 +551,7 @@ capital: number,
  */
 slippageBps: number, };
 
-export type BacktestEvent = { "type": "fetching", market: string, done: number, total: number, } | { "type": "waiting", retryMs: number, } | { "type": "running", progress: number, } | { "type": "log", line: string, } | { "type": "done", summary: RunSummary, } | { "type": "cohort", done: number, total: number, };
+export type BacktestEvent = { "type": "fetching", market: string, done: number, total: number, } | { "type": "waiting", retryMs: number, } | { "type": "running", progress: number, } | { "type": "log", line: string, } | { "type": "done", summary: RunSummary, } | { "type": "cohort", done: number, total: number, } | { "type": "cohortDone", summary: CohortSummary, };
 
 export type RunStatus = "done" | "failed" | "cancelled" | "timed_out";
 
