@@ -280,7 +280,8 @@ async fn surfpool_spot_long_leg_opens_and_closes() {
 
     let p = pair::open("surf".into(), &spec, size, &x, &|_| {}).await;
     assert_eq!(p.status, PairStatus::Open, "{p:?}");
-    assert_eq!(p.long.size, p.short.size);
+    // spot fills land a fraction off the base size; under one lot stays as residual
+    assert!((p.long.size - p.short.size).abs() < Decimal::ONE, "{p:?}");
     let tokens = held(&rpc, &owner, BONK).await as f64 / BONK_UNIT as f64;
     assert!(tokens >= p.long.size.to_string().parse::<f64>().unwrap());
 

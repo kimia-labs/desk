@@ -253,7 +253,7 @@ cd client/src-tauri/python
 - **Surfpool swap tests** (Jupiter spot, multi-leg spot leg) run on a mainnet fork with throwaway
   keys: `surfpool start --network mainnet --no-tui --skip-blockhash-check`, then
   `SURFPOOL_RPC=http://127.0.0.1:8899 cargo test --manifest-path client/src-tauri/Cargo.toml surfpool -- --ignored --test-threads=1`.
-  Needs a surfpool that runs SBPF v3 programs (1.2.0 can't load Jupiter v6 or Phoenix).
+  Needs surfpool >= 1.10.0 (1.2.0 can't load SBPF v3 programs like Jupiter v6).
 
 ## Demo flow (3 minutes)
 
