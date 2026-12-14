@@ -18,7 +18,7 @@ use desk_wire::{BATCH_EVERY, ErrorKind, Merged};
 
 /// In-memory OS vault. Clones share storage: one "Keychain" across app restarts.
 #[derive(Default, Clone)]
-struct FakeVault(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+pub(crate) struct FakeVault(Arc<Mutex<HashMap<String, Vec<u8>>>>);
 
 const PW: &str = "test password 123";
 

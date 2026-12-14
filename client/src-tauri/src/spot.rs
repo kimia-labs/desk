@@ -211,14 +211,14 @@ fn take(id: &str, now: i64) -> Result<Stored> {
 }
 
 pub async fn swap(app: &App, quote_id: &str) -> Result<OrderResult> {
-    execute(&app.signer(desk_signer::MAIN).await?, quote_id).await
+    let signer = app.signer(desk_signer::MAIN).await?;
+    execute(&Rpc::new(&crate::rpc_url()), &signer, quote_id).await
 }
 
-async fn execute(signer: &dyn Signer, quote_id: &str) -> Result<OrderResult> {
-    let stored = take(quote_id, now_s())?;
-    let user = signer.pubkey();
+/// Jupiter's swap tx for `s`, its last valid block height and its lookup-table keys.
+async fn build_swap(rpc: &Rpc, user: &Pubkey, s: &Stored) -> Result<(Tx, u64, Vec<[u8; 32]>)> {
     let built = jup(HTTP.post(format!("{JUP}/swap")).json(&json!({
-        "quoteResponse": stored.raw,
+        "quoteResponse": s.raw,
         "userPublicKey": user.to_string(),
         "wrapAndUnwrapSol": true,
         "dynamicComputeUnitLimit": true,
@@ -230,21 +230,28 @@ async fn execute(signer: &dyn Signer, quote_id: &str) -> Result<OrderResult> {
     ) else {
         return Err(Error::Decode("jupiter swap tx".into()));
     };
-    let mut tx = Tx::from_b64(b64)?;
-    let rpc = Rpc::new(&crate::rpc_url());
+    let tx = Tx::from_b64(b64)?;
     let lookups = tx.lookups()?;
     let mut tables = vec![];
     for l in &lookups {
         let addr = desk_phoenix::tx::spk(&Pubkey(l.table));
         tables.push(rpc.account_data(&addr).await?.unwrap_or_default());
     }
-    check(&tx, &user, &alt_keys(&lookups, &tables)?, &stored)?;
+    let loaded = alt_keys(&lookups, &tables)?;
+    Ok((tx, last_valid, loaded))
+}
+
+async fn execute(rpc: &Rpc, signer: &dyn Signer, quote_id: &str) -> Result<OrderResult> {
+    let stored = take(quote_id, now_s())?;
+    let user = signer.pubkey();
+    let (mut tx, last_valid, loaded) = build_swap(rpc, &user, &stored).await?;
+    check(&tx, &user, &loaded, &stored)?;
     if let (Some(e), _, logs) = rpc.simulate(&tx.to_bytes()).await? {
         tracing::debug!(?logs, "spot swap simulation failed");
         return Err(reject("simulation_failed", e.to_string()));
     }
     let sig = tx.sign_user(signer, SignPurpose::Trade).await?.to_base58();
-    match send_and_confirm(&rpc, &tx.to_bytes(), &sig, last_valid, CONFIRM_TIMEOUT).await? {
+    match send_and_confirm(rpc, &tx.to_bytes(), &sig, last_valid, CONFIRM_TIMEOUT).await? {
         Landed::Ok => {}
         Landed::Failed(e) => return Err(reject("swap_failed", format!("{sig}: {e}"))),
         Landed::Expired => return Err(reject("expired", format!("{sig} never landed"))),
@@ -271,10 +278,19 @@ async fn execute(signer: &dyn Signer, quote_id: &str) -> Result<OrderResult> {
 
 /// Spot leg of a multi-leg pair: market orders by base size, each a Jupiter quote + swap.
 /// Data reads are unsupported (spot data comes from desk-server).
-#[derive(Default)]
 pub struct JupSpotVenue {
+    rpc: Rpc,
     /// client id -> why its swap is unconfirmed (names the signature).
     unknown: Mutex<HashMap<String, String>>,
+}
+
+impl Default for JupSpotVenue {
+    fn default() -> Self {
+        Self {
+            rpc: Rpc::new(&crate::rpc_url()),
+            unknown: Mutex::default(),
+        }
+    }
 }
 
 fn data_only() -> Error {
@@ -328,7 +344,7 @@ impl Venue for JupSpotVenue {
             slippage_bps: *slippage_bps,
         })
         .await?;
-        match execute(signer, &q.quote_id).await {
+        match execute(&self.rpc, signer, &q.quote_id).await {
             Ok(r) => Ok(OrderResult {
                 client_id: req.client_id.clone(),
                 ..r
@@ -468,6 +484,9 @@ async fn jup(rb: reqwest::RequestBuilder) -> Result<Value> {
         }),
     }
 }
+
+#[cfg(test)]
+mod surfpool;
 
 #[cfg(test)]
 mod tests {
