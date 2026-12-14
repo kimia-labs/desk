@@ -25,3 +25,8 @@ export function liqDistance(p: Pick<Position, "mark" | "liqPx">): number | null 
 export function roe(p: Pick<Position, "uPnl" | "margin">): number | null {
   return p.margin > 0 ? p.uPnl / p.margin : null;
 }
+
+/** Spot lives in the wallet's spot table, never in perps. */
+export function splitPositions<T extends Pick<Position, "kind">>(rows: T[]) {
+  return { perps: rows.filter((r) => r.kind === "perp"), predictions: rows.filter((r) => r.kind === "prediction") };
+}

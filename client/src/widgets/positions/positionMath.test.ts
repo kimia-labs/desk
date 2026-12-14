@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { liqDistance, roe, tpslError } from "./positionMath";
+import type { Position } from "@/model";
+import { liqDistance, roe, splitPositions, tpslError } from "./positionMath";
 
 test("tpslError: long TP > mark, SL < mark; short inverse; mark itself rejected", () => {
   expect(tpslError("takeProfit", 110, 100, "long")).toBeNull();
@@ -23,4 +24,11 @@ test("roe: signed uPnl / margin, null without margin", () => {
   expect(roe({ uPnl: 5, margin: 50 })).toBeCloseTo(0.1);
   expect(roe({ uPnl: -5, margin: 50 })).toBeCloseTo(-0.1);
   expect(roe({ uPnl: 5, margin: 0 })).toBeNull();
+});
+
+test("splitPositions: spot rows never reach perps", () => {
+  const rows = (["perp", "spot", "prediction"] as const).map((kind) => ({ kind }) as Position);
+  const { perps, predictions } = splitPositions(rows);
+  expect(perps.map((r) => r.kind)).toEqual(["perp"]);
+  expect(predictions.map((r) => r.kind)).toEqual(["prediction"]);
 });
