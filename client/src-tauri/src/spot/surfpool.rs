@@ -1,5 +1,5 @@
 //! Live swaps on a surfpool mainnet fork: real Jupiter quotes and txs, throwaway keys.
-//! Run: `SURFPOOL_RPC=http://127.0.0.1:8899 cargo test surfpool -- --ignored`.
+//! Run: see README "Tests" (needs `--test-threads=1`; keyless Jupiter rate-limits).
 
 use std::sync::Arc;
 
