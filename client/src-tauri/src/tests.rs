@@ -130,6 +130,11 @@ impl Venue for FakeVenue {
             isolated_only: false,
             min_notional_usd: None,
             costs: None,
+            address: None,
+            pool: None,
+            image: None,
+            coin_id: None,
+            dex: None,
         }])
     }
     async fn tickers(&self) -> Result<Vec<Ticker>> {
@@ -601,6 +606,31 @@ async fn routes_subscriptions_and_wallet_accounts() {
     settle().await;
     assert_eq!(subs(0), vec![owner.clone()]);
     assert_eq!(subs(1), vec![owner, book("SOL")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_stream_ignores_cg_subs() {
+    let r = rig();
+    r.app.start();
+    let ticker = Sub::Ticker {
+        venue: VenueId::Phoenix,
+        symbol: "SOL".into(),
+    };
+    r.app.stream_set(vec![
+        Sub::PoolStats { pool: "P1".into() },
+        Sub::Launches,
+        ticker,
+    ]);
+    settle().await;
+    let subs = |i: usize| r.venues[i].subs.lock().unwrap().clone();
+    assert!(subs(0).is_empty());
+    assert_eq!(
+        subs(1),
+        [Subscription::Ticker {
+            symbol: "SOL".into()
+        }]
+    );
+    assert!(subs(2).is_empty());
 }
 
 #[test]
@@ -1100,6 +1130,27 @@ async fn backtest_checks_inputs_then_runs_in_background() {
     );
     assert!(bts.cancel(&id).is_err(), "finished runs can't be cancelled");
     assert_eq!(bts.store().runs().len(), 1);
+}
+
+#[tokio::test]
+async fn parse_market_id_accepts_solana_then_rejects_spot_backtests() {
+    let r = rig();
+    let bts = crate::backtests::Backtests::new(&r.dir, "/usr/bin/true".into());
+    bts.store().write_strategy("sma", "# ok").unwrap();
+    let spec = desk_backtest::RunSpec {
+        strategy: "sma".into(),
+        markets: vec!["solana:DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263".into()],
+        interval: "1h".into(),
+        from: 1_700_000_000,
+        to: 1_700_036_000,
+        capital: 1000.0,
+        slippage_bps: 1.0,
+    };
+    let e = bts.start(&r.app, spec, |_| {}).await.unwrap_err();
+    assert!(
+        format!("{e:?}").contains("spot backtests: slice 7"),
+        "{e:?}"
+    );
 }
 
 #[tokio::test]

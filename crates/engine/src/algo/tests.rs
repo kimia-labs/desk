@@ -157,6 +157,11 @@ fn rules_from_market_are_exact() {
         isolated_only: false,
         min_notional_usd: None,
         costs: None,
+        address: None,
+        pool: None,
+        image: None,
+        coin_id: None,
+        dex: None,
     };
     let r = MarketRules::from_market(&m).unwrap();
     assert_eq!(

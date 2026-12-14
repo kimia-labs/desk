@@ -7,7 +7,10 @@ export type FeedStatus = "loading" | "live" | "error";
 export type Feed = { status: FeedStatus; updatedAt: number };
 
 export const STALE_AFTER_MS = 10_000;
+/** Trading venues: accounts, orders, fills. */
 export const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+/** Every venue with market data; `solana` spot tokens are data only. */
+export const DATA_VENUES: Venue[] = [...VENUES, "solana"];
 /** prints kept per market (newest first) */
 export const TRADES_KEPT = 200;
 
@@ -37,7 +40,7 @@ export const useMarket = create<MarketStore>()(() => ({
   trades: {},
   liquidations: {},
   news: [],
-  feeds: { pacifica: initialFeed(), phoenix: initialFeed(), jupiter_predict: initialFeed() },
+  feeds: { pacifica: initialFeed(), phoenix: initialFeed(), jupiter_predict: initialFeed(), solana: initialFeed() },
 }));
 
 /** Markets a ref can point at: one market, or every venue's perp for the coin when merged. */

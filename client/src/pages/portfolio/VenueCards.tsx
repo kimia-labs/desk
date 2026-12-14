@@ -2,7 +2,7 @@ import { IconWallet } from "@tabler/icons-react";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { formatNumber, formatSignedUsd, formatUsd, shortKey } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Venue, type VenueAccount, type VenueStatus } from "@/model";
+import { VENUE_LABEL, isPerpVenue, type Venue, type VenueAccount, type VenueStatus } from "@/model";
 import { useAccount, useWalletUsd } from "@/store/account";
 import { useSettings } from "@/store/settings";
 import { useUi, type VenueGate } from "@/store/ui";
@@ -84,7 +84,7 @@ export function VenueCard({ account }: { account: VenueAccount }) {
           className={account.uPnl >= 0 ? "text-pos" : "text-neg"}
         />
       </dl>
-      {account.venue !== "jupiter_predict" && <FundsButtons venue={account.venue} className="mt-auto" />}
+      {isPerpVenue(account.venue) && <FundsButtons venue={account.venue} className="mt-auto" />}
     </section>
   );
 }

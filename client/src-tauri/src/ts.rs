@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use desk_backtest::{
     BacktestEvent, BacktestResult, BtError, BtPoint, BtStats, BtTable, BtTableGroup, BtTableText,
-    BtTrade, RunSpec, RunStatus, RunSummary,
+    BtTrade, CohortSpec, CohortSummary, RunSpec, RunStatus, RunSummary,
 };
 use desk_engine::algo::{
     AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
@@ -67,6 +67,49 @@ fn generate() -> String {
         OrderRequest,
         OrderStatus,
         OrderResult,
+        MarketRef,
+        // desk-model onchain
+        SpotHit,
+        TokenOverview,
+        LaunchpadState,
+        Flag,
+        Top10Basis,
+        TokenSafety,
+        PoolType,
+        PoolInfo,
+        Txns,
+        PoolStats,
+        PoolWindow,
+        LaunchKind,
+        LaunchEvent,
+        GraduationRow,
+        PoolTrade,
+        Holder,
+        TokenHolders,
+        HolderDistribution,
+        CountPoint,
+        TopTrader,
+        WalletHolding,
+        WalletHoldings,
+        WalletPnl,
+        WalletTokenPnl,
+        WalletTrade,
+        WalletTradesPage,
+        IntervalSource,
+        DerivTicker,
+        DerivSnapshot,
+        RefSource,
+        RwaQuote,
+        SectorMove,
+        Insight,
+        CohortPool,
+        CohortPools,
+        CoinRef,
+        SpotQuoteRequest,
+        SpotQuote,
+        LpProtocol,
+        LpPosition,
+        JournalEntry,
         // desk-engine algos
         Schedule,
         TwapSlice,
@@ -91,6 +134,8 @@ fn generate() -> String {
         BtTableGroup,
         BtTable,
         BtTableText,
+        CohortSpec,
+        CohortSummary,
         // desk-engine pairs
         PairLegSpec,
         PairSpec,
@@ -130,6 +175,8 @@ fn ts_types_fresh() {
     assert!(want.contains("liqPx?: number"), "{want}");
     assert!(want.contains("retryAfterMs?: number"), "{want}");
     assert!(want.contains("updatedAt: number"), "{want}");
+    assert!(want.contains("export type SpotHit"), "{want}");
+    assert!(want.contains("fundingApr?: number"), "{want}");
     if std::env::var_os("UPDATE_TS").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &want).unwrap();

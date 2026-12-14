@@ -1,10 +1,12 @@
 use std::process::ExitCode;
 
+use desk_server::config::exposed_without_proxy;
 use desk_server::{Config, History, Server};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    load_env_files();
     let cfg = match Config::from_env() {
         Ok(c) => c,
         Err(e) => {
@@ -13,6 +15,12 @@ async fn main() -> ExitCode {
         }
     };
     init_tracing(cfg.log_json);
+    if exposed_without_proxy(&cfg) {
+        tracing::warn!(
+            addr = %cfg.bind,
+            "CoinGecko key served on a public address without TRUST_PROXY: anyone reaching this port spends its credits"
+        );
+    }
 
     let history = match History::connect(cfg.database_url.as_deref()).await {
         Ok(h) => h,
@@ -52,6 +60,14 @@ async fn main() -> ExitCode {
             tracing::error!(error = %e, "server error");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `server/.env` when run from `main/`, `.env` when run from `server/`. dotenvy never overrides a
+/// variable that is already set, so the real environment wins.
+fn load_env_files() {
+    for path in ["server/.env", ".env"] {
+        let _ = dotenvy::from_path(path);
     }
 }
 

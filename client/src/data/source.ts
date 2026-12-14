@@ -45,7 +45,8 @@ import type {
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
 
-export type Interval ="1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+/** `1s` exists only for spot tokens (venue `solana`); perp venues reject it. */
+export type Interval = "1s" | "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
 /** server = market data from desk-server, everything else from rust. */
 export type DataSourceKind = "mock" | "rust" | "server";
 export const DEFAULT_SERVER_URL = "http://localhost:8080";

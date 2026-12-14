@@ -118,7 +118,7 @@ export function seedPrice(market: Market) {
 }
 
 /** Collateral (perps) or cash (predictions) per venue; positions add uPnL / value on top. */
-export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412 };
+export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412, solana: 0 };
 
 type PositionSeed = Pick<Position, "venue" | "kind" | "symbol" | "side" | "size" | "entry" | "margin" | "liqPx" | "claimable" | "positionPubkey">;
 

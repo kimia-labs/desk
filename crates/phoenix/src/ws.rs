@@ -175,6 +175,9 @@ impl StatsRow {
             funding_short: Some(-f),
             index_price: (self.oracle_price > 0.0).then_some(self.oracle_price),
             next_funding_at: None,
+            market_cap_usd: None,
+            fdv_usd: None,
+            liquidity_usd: None,
             updated_at: self.timestamp * 1000,
         }
     }
@@ -251,6 +254,9 @@ impl TradeRow {
             },
             time: self.timestamp.parse::<i64>().unwrap_or(0) * 1000,
             liquidation: false,
+            usd: None,
+            trader: None,
+            tx: None,
         })
     }
 }

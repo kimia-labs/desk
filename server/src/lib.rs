@@ -8,6 +8,8 @@
 pub mod config;
 
 mod cache;
+#[cfg_attr(not(test), allow(dead_code))]
+mod coingecko;
 mod gateway;
 mod history;
 mod hub;

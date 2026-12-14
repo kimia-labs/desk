@@ -15,6 +15,7 @@ const GEO_HINT: Record<Venue, string> = {
   phoenix: "Restricted in your region",
   pacifica: "Restricted in your region",
   jupiter_predict: "Buying restricted in your region. Selling and claiming still work.",
+  solana: "Restricted in your region",
 };
 
 const STATUS_HINT: Record<VenueAccount["status"], string> = {

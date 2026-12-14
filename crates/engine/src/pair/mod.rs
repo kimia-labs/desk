@@ -162,6 +162,7 @@ fn venue_name(v: VenueId) -> &'static str {
         VenueId::Pacifica => "Pacifica",
         VenueId::Phoenix => "Phoenix",
         VenueId::JupiterPredict => "Jupiter",
+        VenueId::Solana => "Solana",
     }
 }
 

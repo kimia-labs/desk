@@ -1,6 +1,9 @@
 use desk_engine::algo::AlgoState;
 use desk_engine::pair::PairState;
-use desk_model::{Book, Candle, Desk, Event, Ticker, Trade, VenueAccount, VenueId, VenueStatus};
+use desk_model::{
+    Book, Candle, Desk, Event, LaunchEvent, PoolStats, Ticker, Trade, VenueAccount, VenueId,
+    VenueStatus,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +24,8 @@ pub enum StreamEvent {
     Algo(AlgoState),
     /// Desktop app only: a funding-arb pair; sent on every change.
     Pair(PairState),
+    PoolStats(PoolStats),
+    Launch(LaunchEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,7 +97,40 @@ impl StreamEvent {
             Self::Desk(_) => Some("desk".into()),
             Self::Algo(a) => Some(format!("algo|{}", a.id)),
             Self::Pair(p) => Some(format!("pair|{}", p.id)),
-            Self::Trades(_) | Self::Status(_) => None,
+            Self::PoolStats(p) => Some(format!("pool_stats|{}", p.pool)),
+            Self::Trades(_) | Self::Status(_) | Self::Launch(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use desk_model::LaunchKind;
+
+    use super::*;
+
+    #[test]
+    fn pool_stats_snapshot_key() {
+        let ev = StreamEvent::PoolStats(PoolStats {
+            pool: "P1".into(),
+            windows: vec![],
+            at: 1,
+        });
+        assert_eq!(ev.snapshot_key().as_deref(), Some("pool_stats|P1"));
+    }
+
+    #[test]
+    fn launch_has_no_key() {
+        let ev = StreamEvent::Launch(LaunchEvent {
+            kind: LaunchKind::DexNew,
+            mint: "M1".into(),
+            name: None,
+            symbol: None,
+            pool: None,
+            from_pool: None,
+            dex: None,
+            at: 1,
+        });
+        assert_eq!(ev.snapshot_key(), None);
     }
 }

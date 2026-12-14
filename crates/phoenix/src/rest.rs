@@ -276,6 +276,11 @@ impl ApiMarket {
             isolated_only: self.isolated_only,
             min_notional_usd: None,
             costs: self.costs(),
+            address: None,
+            pool: None,
+            image: None,
+            coin_id: None,
+            dex: None,
         }
     }
 }

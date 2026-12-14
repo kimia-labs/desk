@@ -37,7 +37,7 @@ const FIRST_DATA_MS = 900;
 const NEWS_EVERY_TICKS = 45;
 const BOOK_LEVELS = 50;
 const HISTORY_BARS = 500;
-const INTERVAL_S: Record<Interval, number> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14_400, "1d": 86_400 };
+const INTERVAL_S: Record<Interval, number> = { "1s": 1, "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14_400, "1d": 86_400 };
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -123,7 +123,7 @@ const setMockWallet = (w: MockWallet): WalletStatus => {
 
 type OpenPosition = Omit<Position, "mark" | "uPnl" | "equityUsd">;
 
-const venueState: Record<Venue, DevVenueState> = { pacifica: "live", phoenix: "live", jupiter_predict: "live" };
+const venueState: Record<Venue, DevVenueState> = { pacifica: "live", phoenix: "live", jupiter_predict: "live", solana: "live" };
 const tickers = new Map<string, Ticker>(MARKETS.map((m) => [m.id, initialTicker(m)]));
 const books = new Map<string, Book>(MARKETS.map((m) => [m.id, buildBook(m, seedPrice(m))]));
 let news: NewsItem[] = NEWS_SEED;

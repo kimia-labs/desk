@@ -7,10 +7,15 @@ mod store;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use desk_model::{Candle, Error, Result, Venue};
+use desk_model::{Candle, Error, Result, Venue, VenueId};
 use sqlx::PgPool;
 
 pub use desk_model::candles::interval_secs;
+
+/// Bar length for `interval` on `venue`; `1s` bars exist only for spot tokens.
+pub fn step_for(venue: VenueId, interval: &str) -> Option<i64> {
+    interval_secs(interval).filter(|_| interval != "1s" || venue == VenueId::Solana)
+}
 
 pub struct History {
     pool: Option<PgPool>,
@@ -116,7 +121,7 @@ impl History {
     }
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -170,5 +175,12 @@ mod tests {
             assert!(interval_secs(iv).is_some(), "{iv}");
         }
         assert_eq!(interval_secs("1w"), None);
+    }
+
+    #[test]
+    fn step_for_gates_1s_to_solana() {
+        assert_eq!(step_for(VenueId::Solana, "1s"), Some(1));
+        assert_eq!(step_for(VenueId::Pacifica, "1s"), None);
+        assert_eq!(step_for(VenueId::Pacifica, "1m"), Some(60));
     }
 }

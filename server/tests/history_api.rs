@@ -126,6 +126,12 @@ async fn pages_fetch_on_demand_and_share_cached_blocks() {
         max_sessions_per_ip: 20,
         trust_proxy: false,
         log_json: false,
+        cg_api_key: None,
+        cg_base_url: String::new(),
+        cg_ws_url: String::new(),
+        cg_rpm: 0,
+        cg_daily_credits: 0,
+        cg_funding_exchanges: vec![],
     };
     let server = Server::start(vec![venue.clone()], History::disabled(), &cfg);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await.unwrap();

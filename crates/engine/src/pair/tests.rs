@@ -104,6 +104,9 @@ impl Venue for Fake {
             funding_short: Some(-self.funding),
             index_price: None,
             next_funding_at: None,
+            market_cap_usd: None,
+            fdv_usd: None,
+            liquidity_usd: None,
             updated_at: 0,
         }])
     }
@@ -210,6 +213,11 @@ fn market(venue: VenueId, lot: f64) -> Market {
             maker_fee: 0.00015,
             maint_margin: 0.025,
         }),
+        address: None,
+        pool: None,
+        image: None,
+        coin_id: None,
+        dex: None,
     }
 }
 

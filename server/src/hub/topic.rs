@@ -26,6 +26,12 @@ pub enum Topic {
         venue: VenueId,
         symbol: String,
     },
+    /// Fed by the CoinGecko stream, not a venue.
+    PoolStats {
+        pool: String,
+    },
+    /// Fed by the CoinGecko stream, not a venue.
+    Launches,
 }
 
 impl Topic {
@@ -52,6 +58,8 @@ impl Topic {
                 interval,
             },
             Sub::Trades { venue, symbol } => Self::Trades { venue, symbol },
+            Sub::PoolStats { pool } => Self::PoolStats { pool },
+            Sub::Launches => Self::Launches,
         }
     }
 
@@ -77,6 +85,10 @@ impl Topic {
             StreamEvent::Trades(t) => {
                 market(&t.market_id).map(|(venue, symbol)| Self::Trades { venue, symbol })
             }
+            StreamEvent::PoolStats(p) => Some(Self::PoolStats {
+                pool: p.pool.clone(),
+            }),
+            StreamEvent::Launch(_) => Some(Self::Launches),
             StreamEvent::Status(_)
             | StreamEvent::Account(_)
             | StreamEvent::Desk(_)
@@ -109,7 +121,12 @@ impl Topic {
                 vec![(venue, Subscription::Candles { symbol, interval })]
             }
             Self::Trades { venue, symbol } => vec![(venue, Subscription::Trades { symbol })],
+            Self::PoolStats { .. } | Self::Launches => vec![],
         }
+    }
+
+    pub fn is_cg_only(&self) -> bool {
+        matches!(self, Self::PoolStats { .. } | Self::Launches)
     }
 
     pub fn venue(&self) -> Option<VenueId> {
@@ -118,7 +135,7 @@ impl Topic {
             | Self::Book { venue, .. }
             | Self::Candles { venue, .. }
             | Self::Trades { venue, .. } => Some(*venue),
-            Self::Merged { .. } => None,
+            Self::Merged { .. } | Self::PoolStats { .. } | Self::Launches => None,
         }
     }
 }

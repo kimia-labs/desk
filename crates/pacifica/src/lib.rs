@@ -611,6 +611,12 @@ impl Venue for Pacifica {
         from: i64,
         to: i64,
     ) -> Result<Vec<Candle>> {
+        if interval == "1s" {
+            return Err(Error::Rejected {
+                code: "unsupported".into(),
+                message: "Pacifica has no 1s candles".into(),
+            });
+        }
         let Some(step) = interval_secs(interval) else {
             return Err(Error::Rejected {
                 code: "local_interval".into(),
@@ -835,6 +841,19 @@ mod tests {
             parse::ticker(&json!({"symbol":"SOL","mark":"125","yesterday_price":"100"})).unwrap();
         p.fill_hilo(&mut t);
         assert_eq!((t.high24h, t.low24h), (Some(125.0), Some(90.0)));
+    }
+
+    #[tokio::test]
+    async fn candles_reject_1s() {
+        let p = Pacifica::new(Config {
+            rest_url: "http://127.0.0.1:9".into(),
+            ..Config::default()
+        });
+        let e = p.candles("SOL", "1s", 0, 60).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Rejected { code, .. } if code == "unsupported"),
+            "{e:?}"
+        );
     }
 
     fn sol_meta() -> MarketMeta {

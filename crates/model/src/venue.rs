@@ -16,7 +16,7 @@ pub enum Subscription {
     Book {
         symbol: String,
     },
-    /// `interval` in Desk notation: "1m" "5m" "15m" "1h" "4h" "1d".
+    /// `interval` in Desk notation: "1m" "5m" "15m" "1h" "4h" "1d"; "1s" on spot only.
     Candles {
         symbol: String,
         interval: String,

@@ -125,6 +125,11 @@ impl MarketMeta {
             isolated_only: self.isolated_only,
             min_notional_usd: self.min_order_usd.to_f64(),
             costs: None,
+            address: None,
+            pool: None,
+            image: None,
+            coin_id: None,
+            dex: None,
         }
     }
 }
@@ -157,6 +162,9 @@ pub(crate) fn ticker(r: &Value) -> Option<Ticker> {
         index_price: num(r, "oracle"),
         // Pacifica settles funding every hour, on the hour.
         next_funding_at: (ts > 0).then(|| (ts / HOUR_MS + 1) * HOUR_MS),
+        market_cap_usd: None,
+        fdv_usd: None,
+        liquidity_usd: None,
         updated_at: ts,
     })
 }
@@ -231,6 +239,9 @@ pub(crate) fn trade(r: &Value) -> Option<Trade> {
         },
         time: r.get("t")?.as_i64()?,
         liquidation: str_of(r, "tc").is_some_and(|c| c != "normal"),
+        usd: None,
+        trader: None,
+        tx: None,
     })
 }
 

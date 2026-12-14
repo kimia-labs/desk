@@ -16,7 +16,7 @@ import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
 import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
-import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
+import { VENUE_LABEL, isPerpVenue, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
   DEFAULT_SLIPPAGE_BPS,
   PREDICT_MIN_USD,
@@ -751,7 +751,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           </Button>
         ) : (
           <>
-            {wallet.kind === "key" && availableUsd !== undefined && available <= 0 && market.venue !== "jupiter_predict" && (
+            {wallet.kind === "key" && availableUsd !== undefined && available <= 0 && isPerpVenue(market.venue) && (
               <FundVenueCta venue={market.venue} />
             )}
             <SubmitButton reason={reason} flight={flight} isLong={isLong} label={quote.label} onSubmit={submit} />

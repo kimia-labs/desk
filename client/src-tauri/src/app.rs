@@ -546,10 +546,7 @@ impl App {
     }
 
     fn perp_venues(&self) -> impl Iterator<Item = VenueId> + '_ {
-        self.venues
-            .iter()
-            .map(|v| v.id())
-            .filter(|&v| v != VenueId::JupiterPredict)
+        self.venues.iter().map(|v| v.id()).filter(|v| v.is_perp())
     }
 
     /// Push each venue its desired set (UI subs + the wallet's account).
@@ -608,6 +605,7 @@ impl App {
                     interval,
                 } => add(venue, Subscription::Candles { symbol, interval }),
                 Sub::Trades { venue, symbol } => add(venue, Subscription::Trades { symbol }),
+                Sub::PoolStats { .. } | Sub::Launches => {}
             }
         }
         for (venue, symbol) in self.algos.active_markets() {
@@ -691,6 +689,12 @@ impl App {
     // ---------- reads ----------
 
     pub fn venue(&self, id: VenueId) -> Result<&Arc<dyn Venue>> {
+        if id == VenueId::Solana {
+            return Err(Error::Rejected {
+                code: "unsupported".into(),
+                message: "solana is a data venue served by desk-server".into(),
+            });
+        }
         self.venues
             .iter()
             .find(|v| v.id() == id)

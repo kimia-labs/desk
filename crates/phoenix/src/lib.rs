@@ -1073,6 +1073,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn candles_reject_1s() {
+        let e = offline().candles("SOL", "1s", 0, 60).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::Rejected { code, .. } if code == "bad_interval"),
+            "{e:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn hilo_cache_fills_and_goes_stale() {
         let p = offline();
         let want = ["SOL".to_string()];

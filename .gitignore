@@ -7,3 +7,5 @@ infra/**/.terraform/
 __pycache__/
 
 .env
+.env.*
+!.env.example
