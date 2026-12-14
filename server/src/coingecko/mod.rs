@@ -50,6 +50,7 @@ pub struct CoinGecko {
     /// `CG_FUNDING_EXCHANGES`.
     funding_exchanges: Vec<String>,
     deriv: TtlCache<(), Vec<DerivTicker>>,
+    launch_scores: routes::launch::Scores,
 }
 
 #[derive(Serialize)]
@@ -81,6 +82,7 @@ impl CoinGecko {
             opened: Mutex::default(),
             funding_exchanges,
             deriv: TtlCache::new(funding::TTL),
+            launch_scores: routes::launch::Scores::new(),
         })
     }
 
@@ -95,6 +97,7 @@ impl CoinGecko {
                     _ = sweep.tick() => {
                         cg.tokens.sweep();
                         cg.replies.sweep();
+                        cg.launch_scores.sweep();
                     }
                     _ = sync.tick() => {
                         if let Err(e) = cg.client.sync_key().await {

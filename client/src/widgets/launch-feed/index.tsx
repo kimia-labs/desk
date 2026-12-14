@@ -1,4 +1,4 @@
-import { useReducer } from "react";
+import { useReducer, useState } from "react";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { source } from "@/data/source";
@@ -10,10 +10,11 @@ import { WidgetEmpty, WidgetError, WidgetLoading, cgErrorCopy } from "@/board/Wi
 import { useBoards, useWidgetLink } from "@/store/boards";
 import { useMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
-import { LAUNCHPADS, feed, type Filter } from "./feed";
+import { LAUNCHPADS, feed, unscored, type Filter, type Score } from "./feed";
 
 /** Server caches the backfill; live rows arrive on the `launches` stream. */
 const BACKFILL_MS = 60_000;
+const SCORES_MS = 30_000;
 const LAUNCHES = [{ type: "launches" as const }];
 
 function View({ id, config }: { id: string; config: Filter }) {
@@ -24,7 +25,18 @@ function View({ id, config }: { id: string; config: Filter }) {
   const live = useMarket((s) => s.launches);
   const { data, error } = usePoll(() => source.launches(), BACKFILL_MS, [attempt]);
   const save = (patch: Partial<Filter>) => useBoards.getState().updateWidget(id, { config: { ...config, ...patch } });
-  const rows = feed(live, data ?? [], config);
+  const [scores, setScores] = useState<Record<string, Score>>({});
+  const rows = feed(live, data ?? [], config, scores);
+  const want = config.hideNsfw || config.hideLowScore ? unscored(rows, scores) : [];
+  usePoll(
+    async () => {
+      if (!want.length) return;
+      const got = await source.launchScores(want);
+      if (got.length) setScores((s) => ({ ...s, ...Object.fromEntries(got.map((g) => [g.mint, g])) }));
+    },
+    SCORES_MS,
+    [want.join()],
+  );
 
   const body = () => {
     if (rows.length) return null;

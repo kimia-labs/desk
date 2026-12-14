@@ -100,6 +100,7 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
     walletPnl: (address) => cg(`wallets/${seg(address)}/pnl`),
     walletTrades: (address, cursor) => cg(`wallets/${seg(address)}/trades`, { cursor }),
     launches: () => cg("launches"),
+    launchScores: (mints) => cg("launches/scores", { mints }),
     graduating: (fdvMin) => cg("graduating", { fdv_min: fdvMin }),
     derivatives: () => cg("derivatives"),
     derivHistory: (exchange, symbol, from, to) => cg("derivatives/history", { exchange, symbol, from, to }),
