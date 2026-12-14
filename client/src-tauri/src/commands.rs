@@ -14,7 +14,9 @@ use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use zeroize::Zeroizing;
 
-use desk_backtest::{BacktestEvent, BacktestResult, BtTable, BtTableText, RunSpec, RunSummary};
+use desk_backtest::{
+    BacktestEvent, BacktestResult, BtTable, BtTableText, CohortSpec, RunSpec, RunSummary,
+};
 
 use crate::app::{App, batched_sink};
 use crate::backtests::{self, Backtests};
@@ -449,6 +451,21 @@ pub async fn backtest_run(
         }
     };
     Ok(bts.start(&app, spec, on).await?)
+}
+
+/// Starts a cohort run; `channel` gets `cohort` progress, then `cohortDone`.
+#[tauri::command]
+pub async fn backtest_cohort(
+    bts: B<'_>,
+    spec: CohortSpec,
+    channel: Channel<BacktestEvent>,
+) -> R<String> {
+    let on = move |ev| {
+        if let Err(err) = channel.send(ev) {
+            tracing::debug!(error = %err, "cohort event not sent");
+        }
+    };
+    Ok(bts.cohort(spec, on).await?)
 }
 
 #[tauri::command]

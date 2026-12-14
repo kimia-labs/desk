@@ -278,6 +278,7 @@ pub fn run() {
             commands::lp_positions,
             commands::set_server_url,
             commands::backtest_run,
+            commands::backtest_cohort,
             commands::backtest_cancel,
             commands::backtest_runs,
             commands::backtest_result,
