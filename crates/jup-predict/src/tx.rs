@@ -63,6 +63,9 @@ pub struct Tx {
     pub message: Vec<u8>,
 }
 
+/// Instruction as (account keys, data).
+pub type Ix = (Vec<[u8; 32]>, Vec<u8>);
+
 #[derive(Debug)]
 pub(crate) struct MessageInfo {
     pub num_signers: usize,
@@ -258,12 +261,8 @@ impl Tx {
         Ok(())
     }
 
-    /// Top-level instructions of `program` as (account keys, data). `loaded` as in `verify`.
-    pub fn ixs_of(
-        &self,
-        program: &str,
-        loaded: &[[u8; 32]],
-    ) -> Result<Vec<(Vec<[u8; 32]>, Vec<u8>)>> {
+    /// Top-level instructions of `program`. `loaded` as in `verify`.
+    pub fn ixs_of(&self, program: &str, loaded: &[[u8; 32]]) -> Result<Vec<Ix>> {
         let info = self.info()?;
         let all: Vec<[u8; 32]> = info.keys.iter().chain(loaded).copied().collect();
         let key = |i: &u8| {
