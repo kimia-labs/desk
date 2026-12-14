@@ -1058,6 +1058,7 @@ dependencies = [
  "chrono",
  "desk-engine",
  "desk-model",
+ "desk-news",
  "desk-pacifica",
  "desk-phoenix",
  "desk-wire",

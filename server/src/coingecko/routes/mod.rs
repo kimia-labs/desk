@@ -143,8 +143,6 @@ mod tests {
             format!("/v1/cg/pools/{MINT}/trades"),
             "/v1/cg/graduating".into(),
             "/v1/cg/rwa".into(),
-            "/v1/cg/sectors".into(),
-            "/v1/cg/news".into(),
             "/v1/cg/insights".into(),
             "/v1/cg/pools/trending".into(),
         ];
