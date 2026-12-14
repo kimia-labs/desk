@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::State;
 use super::error::ApiError;
+use crate::coingecko::CgHealth;
 use crate::history::step_for;
 use crate::hub::market_id;
 
@@ -61,6 +62,9 @@ pub struct Health {
     db: &'static str,
     /// Every served venue; null = idle (no client has asked for its data yet).
     venues: HashMap<VenueId, Option<VenueStatus>>,
+    /// Absent when CoinGecko is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coingecko: Option<CgHealth>,
 }
 
 fn venue(st: &State, id: VenueId) -> Result<&Arc<dyn Venue>, ApiError> {
@@ -92,6 +96,7 @@ pub async fn health(Ext(st): S) -> Json<Health> {
         status: "ok",
         db,
         venues,
+        coingecko: st.cg.as_ref().map(|cg| cg.health()),
     })
 }
 

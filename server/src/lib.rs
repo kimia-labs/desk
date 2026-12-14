@@ -8,7 +8,6 @@
 pub mod config;
 
 mod cache;
-#[cfg_attr(not(test), allow(dead_code))]
 mod coingecko;
 mod gateway;
 mod history;
@@ -40,14 +39,19 @@ pub struct Server {
 
 impl Server {
     /// Starts the venue streams and the history writer. Call inside a Tokio runtime.
-    pub fn start(venues: Vec<Arc<dyn Venue>>, history: History, cfg: &Config) -> Self {
+    pub fn start(mut venues: Vec<Arc<dyn Venue>>, history: History, cfg: &Config) -> Self {
+        let cg = coingecko::CoinGecko::from_config(cfg);
+        if let Some(cg) = &cg {
+            cg.spawn_upkeep();
+            venues.push(Arc::new(coingecko::SpotVenue::new(cg.clone())));
+        }
         let ids: Vec<_> = venues.iter().map(|v| v.id()).collect();
         let hub = hub::Hub::new(&ids);
         let history = Arc::new(history);
         ingest::start(&venues, hub.clone(), history.clone());
         tokio::spawn(flush_history(history.clone()));
         let (shutdown, stopping) = watch::channel(false);
-        let state = gateway::State::new(hub, &venues, history.clone(), cfg, stopping);
+        let state = gateway::State::new(hub, &venues, history.clone(), cg, cfg, stopping);
         Self {
             router: gateway::router(Arc::new(state), &cfg.cors_origins),
             history,

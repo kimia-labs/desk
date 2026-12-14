@@ -190,6 +190,7 @@ pub struct TokenPnl {
 pub struct KeyInfo {
     pub rate_limit_request_per_minute: u32,
     pub current_total_monthly_calls: u64,
+    pub current_remaining_monthly_calls: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -248,7 +249,7 @@ fn de_f64_str<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde::de::DeserializeOwned;
     use serde_json::Value;
@@ -260,7 +261,7 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cg")
     }
 
-    fn fixture<T: DeserializeOwned>(name: &str) -> T {
+    pub fn fixture<T: DeserializeOwned>(name: &str) -> T {
         let path = fixtures_dir().join(format!("{name}.json"));
         let text = std::fs::read_to_string(&path).unwrap();
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"))

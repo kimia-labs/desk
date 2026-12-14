@@ -12,7 +12,8 @@ use reqwest::{RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::limit::{Class, Limiter, Meter};
+use super::dto::KeyInfo;
+use super::limit::{Class, Limiter, Meter, MeterState};
 use crate::config::{Config, Secret};
 use crate::history::now_secs;
 
@@ -39,6 +40,7 @@ pub(crate) struct CgClient {
     meter: Mutex<Meter>,
     auth_failed: AtomicBool,
     retry_delay: Duration,
+    daily_cap: u32,
 }
 
 impl fmt::Debug for CgClient {
@@ -67,6 +69,7 @@ impl CgClient {
             meter: Mutex::new(Meter::new(f64::from(cfg.cg_daily_credits))),
             auth_failed: AtomicBool::new(false),
             retry_delay: RETRY_DELAY,
+            daily_cap: cfg.cg_daily_credits,
         })
     }
 
@@ -82,6 +85,7 @@ impl CgClient {
         query: &[(&str, String)],
         class: Class,
     ) -> Result<T> {
+        self.meter.lock().unwrap().check(class, now_secs())?;
         let mut retries = Retries::default();
         loop {
             if self.auth_failed() {
@@ -97,6 +101,30 @@ impl CgClient {
             };
             tokio::time::sleep(wait).await;
         }
+    }
+
+    /// Pulls `/key` into the meter: account-wide spend and the day's budget.
+    pub async fn sync_key(&self) -> Result<()> {
+        let key: KeyInfo = self.get(&["key"], &[], Class::System).await?;
+        self.meter.lock().unwrap().sync(
+            key.current_total_monthly_calls,
+            key.current_remaining_monthly_calls,
+            self.daily_cap,
+            now_secs(),
+        );
+        Ok(())
+    }
+
+    /// `(status, spent today, day budget)` for `/health`.
+    pub fn usage(&self) -> (&'static str, f64, f64) {
+        let now = now_secs();
+        let meter = self.meter.lock().unwrap();
+        let status = match (self.auth_failed(), meter.state(now)) {
+            (true, _) => "auth_failed",
+            (false, MeterState::Exhausted { .. }) => "exhausted",
+            (false, MeterState::Open) => "ok",
+        };
+        (status, meter.spent_today(now), meter.budget())
     }
 
     async fn send<T: DeserializeOwned>(
@@ -239,7 +267,7 @@ fn seg(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::coingecko::fake::{Fake, Reply};
     use crate::history::now_secs;
@@ -248,7 +276,7 @@ mod tests {
     const CLOSED_PORT: &str = "http://127.0.0.1:9/api/v3";
 
     /// `CG_RPM=1` makes refill negligible, so token counts stay exact during a test.
-    fn client(base: &str, key: &str) -> CgClient {
+    pub fn client(base: &str, key: &str) -> CgClient {
         let cfg = Config::from_lookup(|name| match name {
             "CG_API_KEY" => Some(key.into()),
             "CG_BASE_URL" => Some(base.into()),
@@ -367,6 +395,25 @@ mod tests {
         for part in ["127.0.0.1:", "/coins", "secret-query"] {
             assert!(!message.contains(part), "{part} in {message}");
         }
+    }
+
+    #[tokio::test]
+    async fn key_sync_feeds_meter() {
+        let fake = Fake::start().await;
+        let key = json!({ "rate_limit_request_per_minute": 500, "current_total_monthly_calls": 40, "current_remaining_monthly_calls": 0 });
+        fake.reply("/key", [Reply::ok(key)]);
+        let client = client(&fake.url, "test");
+        client.sync_key().await.unwrap();
+        let (status, spent, budget) = client.usage();
+        assert_eq!((status, budget), ("exhausted", 0.0));
+        assert_eq!(spent, 1.0, "the /key call itself is metered");
+        let err = get(&client, "key").await.unwrap_err();
+        assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
+        assert_eq!(
+            fake.hits("/key"),
+            1,
+            "exhausted meter makes no upstream call"
+        );
     }
 
     #[test]
