@@ -24,6 +24,10 @@ const QUOTE_TTL_S: i64 = 30;
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(90);
 /// Address lookup table header; keys follow.
 const ALT_META: usize = 56;
+const SYSTEM: &str = "11111111111111111111111111111111";
+const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const ATA: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 
 /// User is the only signer; Jupiter v6 plus the setup programs its swap txs add.
 const SWAP_POLICY: VerifyPolicy = VerifyPolicy {
@@ -31,10 +35,10 @@ const SWAP_POLICY: VerifyPolicy = VerifyPolicy {
     programs: &[
         JUP6,
         "ComputeBudget111111111111111111111111111111",
-        "11111111111111111111111111111111",
-        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
-        "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL",
+        SYSTEM,
+        TOKEN,
+        TOKEN_2022,
+        ATA,
     ],
 };
 
@@ -264,6 +268,7 @@ pub async fn swap(app: &App, quote_id: &str) -> Result<OrderResult> {
 fn check(tx: &Tx, user: &Pubkey, loaded: &[[u8; 32]], s: &Stored) -> Result<()> {
     tx.verify(user, &SWAP_POLICY, loaded)?;
     let bad = |m: &str| Err(reject("tx_verify_failed", m));
+    funds_stay_with(tx, user, loaded)?;
     let Ok([(accounts, data)]) = <[_; 1]>::try_from(tx.ixs_of(JUP6, loaded)?) else {
         return bad("expected one Jupiter instruction");
     };
@@ -278,6 +283,40 @@ fn check(tx: &Tx, user: &Pubkey, loaded: &[[u8; 32]], s: &Stored) -> Result<()> 
     .concat();
     if !data.windows(want.len()).any(|w| w == want) {
         return bad("amounts differ from the quote");
+    }
+    Ok(())
+}
+
+/// Top-level setup ixs (ATA create, SOL wrap, wSOL close) may only pay the user or ATAs this tx
+/// creates for the user; any other System/Token ix is refused.
+fn funds_stay_with(tx: &Tx, user: &Pubkey, loaded: &[[u8; 32]]) -> Result<()> {
+    let bad = |m: &str| Err(reject("tx_verify_failed", m));
+    let mut owned = vec![user.0];
+    for (a, data) in tx.ixs_of(ATA, loaded)? {
+        // Create | CreateIdempotent: [payer, ata, wallet, mint, ..]
+        if !matches!(data[..], [] | [1]) || a.get(2) != Some(&user.0) {
+            return bad("ATA instruction not for the user");
+        }
+        owned.push(a[1]);
+    }
+    let to_user = |a: &[[u8; 32]], i: usize| a.get(i).is_some_and(|k| owned.contains(k));
+    for (a, data) in tx.ixs_of(SYSTEM, loaded)? {
+        if data.get(..4) != Some(&2u32.to_le_bytes()[..]) || !to_user(&a, 1) {
+            return bad("System instruction other than a transfer to the user");
+        }
+    }
+    for program in [TOKEN, TOKEN_2022] {
+        for (a, data) in tx.ixs_of(program, loaded)? {
+            let ok = match data.first() {
+                Some(17) => true,              // SyncNative
+                Some(3 | 9) => to_user(&a, 1), // Transfer / CloseAccount: [src, dst, ..]
+                Some(12) => to_user(&a, 2),    // TransferChecked: [src, mint, dst, ..]
+                _ => false,
+            };
+            if !ok {
+                return bad("Token instruction pays an account the user does not own");
+            }
+        }
     }
     Ok(())
 }
@@ -472,14 +511,19 @@ mod tests {
         d
     }
 
-    /// Valid swap: [user, JUP6, BONK, Token, extra...]; Jupiter ix pays into BONK.
-    fn swap_tx(payer: [u8; 32], out_mint: &str, extra: &[([u8; 32], Vec<u8>)], alt: &[u8]) -> Tx {
+    /// Valid swap: [user, JUP6, BONK, Token, ata, stranger, extra...]; Jupiter ix pays into BONK.
+    fn swap_tx(
+        payer: [u8; 32],
+        out_mint: &str,
+        extra: &[([u8; 32], Vec<u8>, Vec<u8>)],
+        alt: &[u8],
+    ) -> Tx {
         let s = stored();
-        let mut keys = vec![payer, pk(JUP6), pk(out_mint), pk(SWAP_POLICY.programs[3])];
+        let mut keys = vec![payer, pk(JUP6), pk(out_mint), pk(TOKEN), [8; 32], [6; 32]];
         let mut ixs = vec![(1, vec![0, 2, 3], route_data(&s))];
-        for (prog, data) in extra {
+        for (prog, accounts, data) in extra {
             keys.push(*prog);
-            ixs.push((keys.len() as u8 - 1, vec![0], data.clone()));
+            ixs.push((keys.len() as u8 - 1, accounts.clone(), data.clone()));
         }
         build(&keys, &ixs, alt)
     }
@@ -504,9 +548,9 @@ mod tests {
     #[test]
     fn check_rejects_tampered_txs() {
         assert!(rejection(&swap_tx([2; 32], BONK, &[], &[]), &[]).contains("fee payer"));
-        let evil = ([5; 32], vec![]);
+        let evil = ([5; 32], vec![0], vec![]);
         assert!(rejection(&swap_tx(USER, BONK, &[evil], &[]), &[]).contains("unexpected program"));
-        let set_authority = (pk(SWAP_POLICY.programs[3]), vec![6, 2, 1]);
+        let set_authority = (pk(TOKEN), vec![0], vec![6, 2, 1]);
         assert!(
             rejection(&swap_tx(USER, BONK, &[set_authority], &[]), &[]).contains("SetAuthority")
         );
@@ -515,6 +559,53 @@ mod tests {
         s.out_raw += 1;
         let e = check(&swap_tx(USER, BONK, &[], &[]), &Pubkey(USER), &[], &s).unwrap_err();
         assert!(e.to_string().contains("amounts differ"));
+    }
+
+    /// Keys: 0 user, 2 BONK, 3 Token, 4 user's ATA (once created), 5 stranger.
+    #[test]
+    fn check_keeps_funds_with_user() {
+        let ok = |extra: &[_]| {
+            check(
+                &swap_tx(USER, BONK, extra, &[]),
+                &Pubkey(USER),
+                &[],
+                &stored(),
+            )
+        };
+        let create_ata = |wallet: u8| (pk(ATA), vec![0, 4, wallet, 2], vec![1]);
+        let sol = |to: u8| {
+            (
+                pk(SYSTEM),
+                vec![0, to],
+                [2u32.to_le_bytes(), [0; 4]].concat(),
+            )
+        };
+        let token = |data: u8, accounts: Vec<u8>| (pk(TOKEN), accounts, vec![data, 0]);
+        ok(&[
+            create_ata(0),
+            sol(4),
+            token(17, vec![4]),
+            token(9, vec![4, 0, 0]),
+        ])
+        .unwrap();
+        ok(&[
+            create_ata(0),
+            token(3, vec![0, 4, 0]),
+            token(12, vec![0, 2, 4, 0]),
+        ])
+        .unwrap();
+        for evil in [
+            vec![sol(5)],
+            vec![sol(4)], // ATA not created for the user in this tx
+            vec![create_ata(5), sol(4)],
+            vec![create_ata(0), token(3, vec![4, 5, 0])],
+            vec![create_ata(0), token(12, vec![4, 2, 5, 0])],
+            vec![create_ata(0), token(9, vec![4, 5, 0])],
+            vec![token(8, vec![4, 2, 0])],               // Burn
+            vec![(pk(SYSTEM), vec![0, 5], vec![0; 12])], // CreateAccount funding a stranger
+        ] {
+            assert!(ok(&evil).is_err(), "{evil:?}");
+        }
     }
 
     #[test]
