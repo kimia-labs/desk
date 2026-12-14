@@ -68,8 +68,8 @@ pub struct PairSpec {
     /// Close both legs at an hour boundary once the funding spread turns against the pair.
     #[serde(default)]
     pub auto_close: bool,
-    /// CoinGecko id both legs resolved to when the spot leg was picked; must match the spot
-    /// market's. `None`: matched by symbol (`ALIASES`).
+    /// CoinGecko id resolved when the spot leg was picked; must match the spot market's.
+    /// Legs are also matched by symbol (`ALIASES`).
     #[serde(default)]
     pub coin_id: Option<String>,
 }
@@ -221,11 +221,9 @@ pub async fn prepare(spec: &PairSpec, x: &PairExec) -> Result<Decimal> {
         "long and short must be on different venues".into()
     })?;
     check(!is_spot(sm), || "spot only as the long leg".into())?;
-    let same = match &spec.coin_id {
-        Some(id) if is_spot(lm) => lm.coin_id.as_ref() == Some(id),
-        _ => same_coin(coin(lm), coin(sm)),
-    };
-    check(same, || {
+    // coin_id pins the spot token to CoinGecko's canonical mint; the symbol still pins the perp.
+    let canonical = !is_spot(lm) || spec.coin_id.is_none() || lm.coin_id == spec.coin_id;
+    check(canonical && same_coin(coin(lm), coin(sm)), || {
         format!("{} and {} are not the same asset", coin(lm), coin(sm))
     })?;
     check(

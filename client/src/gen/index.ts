@@ -650,8 +650,8 @@ leverage: number, maxSlippageBps: number,
  */
 autoClose: boolean, 
 /**
- * CoinGecko id both legs resolved to when the spot leg was picked; must match the spot
- * market's. `None`: matched by symbol (`ALIASES`).
+ * CoinGecko id resolved when the spot leg was picked; must match the spot market's.
+ * Legs are also matched by symbol (`ALIASES`).
  */
 coinId?: string | null, };
 

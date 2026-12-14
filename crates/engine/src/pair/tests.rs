@@ -645,12 +645,13 @@ async fn spot_long_opens_with_plain_swaps() {
 #[tokio::test]
 async fn spot_refusals_send_nothing() {
     type Tweak = fn(&mut PairExec, &mut PairSpec);
-    let cases: [(Tweak, &str); 4] = [
+    let cases: [(Tweak, &str); 5] = [
         (
             |x, _| std::mem::swap(&mut x.long, &mut x.short),
             "spot only as the long leg",
         ),
         (|_, s| s.coin_id = Some("bonk".into()), "same asset"),
+        (|x, _| x.short.market.symbol = "ETH".into(), "same asset"),
         (
             |x, s| (s.coin_id, x.long.market.name) = (None, "BONK-SPOT".into()),
             "same asset",
