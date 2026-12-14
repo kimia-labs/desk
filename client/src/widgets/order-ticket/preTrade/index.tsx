@@ -10,6 +10,8 @@ import { preTradeCheck, type CheckResult } from "./check";
 const DEBOUNCE_MS = 400;
 
 const UNAVAILABLE = "unavailable";
+// price, usd-sized size and margin move every tick; exact deps would keep the debounce starved on "…"
+const coarse = (n?: number) => n?.toPrecision(3);
 
 /** Prediction: cost only. "…" while loading, "unavailable" per failed part. */
 export function checkRows(market: Market, result: CheckResult | "loading"): [string, string][] {
@@ -45,7 +47,7 @@ export function PreTradeCheck({ market, side, size, price, quote, leverage }: { 
       clearTimeout(run);
     };
     // desk streams often; re-check on trade inputs only
-  }, [market.id, side, size, price, quote?.quoteId, availableUsd, leverage, isActive]);
+  }, [market.id, side, coarse(size), coarse(price), quote?.quoteId, coarse(availableUsd), leverage, isActive]);
 
   if (!result) return null;
   const rows = checkRows(market, result);

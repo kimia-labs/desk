@@ -11,7 +11,7 @@ const perp = { id: "pacifica:SOL", venue: "pacifica", kind: "perp", symbol: "SOL
 const spot = { id: "solana:MINT", venue: "solana", kind: "spot", symbol: "MINT", address: "MINT" } as Market;
 const prediction = { id: "jupiter:M1", venue: "jupiter", kind: "prediction", symbol: "M1" } as Market;
 
-// Jupiter quote recorded for 100 USDC → SOL, desk shape (costUsd = inUsd − outAmount × refPx)
+// hand-made 100 USDC → SOL quote, desk shape (costUsd = inUsd − outAmount × refPx)
 const JUP_QUOTE: SpotQuote = {
   inMint: "EPjFWdd5AufqSSqeM2qACyxTv7AWX2rdbVEjNxZr6TRq",
   outMint: "So11111111111111111111111111111111111111112",
