@@ -155,10 +155,8 @@ pub enum MeterState {
     },
 }
 
-/// Credits spent per UTC day. Times are unix seconds passed in by the caller.
-///
-/// ponytail: no "degraded" tier; class shares and `usePoll`'s hidden-pause carry the load.
-/// Add one if `/health` shows days hitting the cap.
+/// Credits spent per UTC day; times are unix seconds from the caller.
+/// ponytail: no "degraded" tier (class shares + hidden-pause carry load); add if `/health` hits cap.
 pub struct Meter {
     budget: f64,
     spent: [f64; 3],

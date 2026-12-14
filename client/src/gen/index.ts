@@ -131,9 +131,8 @@ maintMargin: number, };
 
 export type Ticker = { marketId: string, 
 /**
- * Perps: USD, live top-of-book mid once the venue streams one (else mark).
- * Predictions: Yes price 0–1.
- * Spot: `base_token_price_usd` of the token's primary pool (`Market.pool`).
+ * Perps: USD top-of-book mid once streamed (else mark). Predictions: Yes price 0–1.
+ * Spot: `base_token_price_usd` of the primary pool (`Market.pool`).
  */
 last: number, 
 /**

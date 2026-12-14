@@ -266,9 +266,8 @@ impl VenueId {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Ticker {
     pub market_id: String,
-    /// Perps: USD, live top-of-book mid once the venue streams one (else mark).
-    /// Predictions: Yes price 0–1.
-    /// Spot: `base_token_price_usd` of the token's primary pool (`Market.pool`).
+    /// Perps: USD top-of-book mid once streamed (else mark). Predictions: Yes price 0–1.
+    /// Spot: `base_token_price_usd` of the primary pool (`Market.pool`).
     pub last: f64,
     /// Perps mark price (funding, uPnL, liquidation). None for predictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]

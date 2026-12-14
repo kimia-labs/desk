@@ -55,11 +55,8 @@ function coalesce(older: StreamEvent, newer: StreamEvent): StreamEvent {
   return { ...newer, data: { ...newer.data, trades: [...older.data.trades, ...newer.data.trades].slice(-TRADES_KEPT) } };
 }
 
-/**
- * Pending stream events, bounded however late the flush runs (hidden windows throttle timers):
- * ticker/book/account/desk/pool stats are latest-wins, trades merge per market, launches dedupe.
- * A replaced key moves to the end (Map re-insertion order), so events still apply in causal order.
- */
+/** Pending events, bounded however late the flush (hidden windows throttle timers): snapshots latest-wins,
+ * trades merge per market, launches dedupe. Replaced keys move to the end (Map order), keeping causal order. */
 export function createEventQueue() {
   let pending = new Map<string, StreamEvent>();
   let seq = 0;

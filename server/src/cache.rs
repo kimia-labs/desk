@@ -65,11 +65,8 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         }
     }
 
-    /// Live value or error, or one `fetch` shared by every caller waiting on the same key.
-    /// Errors are cached briefly (`negative_ttl`) so a failing upstream sees one call per key.
-    ///
-    /// ponytail: keys are evicted only by `sweep`; caches that never sweep are bounded by
-    /// venues × markets. CoinGecko caches (user-supplied keys) must sweep.
+    /// One `fetch` per key, shared by waiters; errors cached `negative_ttl` (one upstream call per key).
+    /// ponytail: evicted only by `sweep`; CoinGecko caches (user-supplied keys) must sweep.
     pub async fn get_or_fetch<F, Fut>(&self, key: K, fetch: F) -> Result<V>
     where
         F: FnOnce() -> Fut,
