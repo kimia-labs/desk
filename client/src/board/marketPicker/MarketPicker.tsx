@@ -1,10 +1,12 @@
-import { useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { IconSearch } from "@tabler/icons-react";
+import { toast } from "sonner";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { tickerSub, useSubs } from "@/data/connect";
-import type { Market, MarketKind, MarketRef, Venue } from "@/model";
+import { loadSpot, tickerSub, useSubs } from "@/data/connect";
+import { source, toErrorDto } from "@/data/source";
+import type { Market, MarketKind, MarketRef, SpotHit, Venue } from "@/model";
 import { useMarket } from "@/store/market";
 import { useSampledTickers } from "@/store/useSampledTickers";
 import { PickerTable, rowSupport, type PickerView, type Support } from "./PickerTable";
@@ -21,6 +23,7 @@ const VENUE_OPTIONS: { value: VenueFilter; label: string }[] = [
 const CATEGORIES: { value: Category; label: string }[] = [
   { value: "all", label: "All" },
   { value: "perps", label: "Perps" },
+  { value: "spot", label: "Spot" },
   { value: "predictions", label: "Predictions" },
   { value: "favorites", label: "Favorites" },
 ];
@@ -44,8 +47,9 @@ type Props = {
   children: ReactNode;
 };
 
-// spot has no tab of its own: "All" (already narrowed to spot by onlyKind)
-const KIND_CATEGORY: Record<MarketKind, Category> = { perp: "perps", prediction: "predictions", spot: "all" };
+const KIND_CATEGORY: Record<MarketKind, Category> = { perp: "perps", prediction: "predictions", spot: "spot" };
+const SEARCH_MIN_CHARS = 2;
+const SEARCH_DEBOUNCE_MS = 300;
 
 /** Market search table: venues of a coin side by side, live stats, favorites, keyboard driven. */
 export function MarketPicker({ value, onSelect, supports, allowsMerged, onlyKind, children }: Props) {
@@ -92,12 +96,15 @@ function PickerBody({ value, onPick, supports, allowsMerged, onlyKind }: BodyPro
   const { favorites, toggle } = useFavorites();
 
   const { categories, venues } = scopeOptions(markets, onlyKind);
-  const view: PickerView = onlyKind === "prediction" || category === "predictions" ? "predictions" : "perps";
-  const rows = pickerRows({ markets, tickers, venue, category, query, favorites, sort, allowsMerged, events, onlyKind });
+  const view: PickerView = onlyKind === "prediction" || category === "predictions" ? "predictions" : onlyKind === "spot" || category === "spot" ? "spot" : "perps";
+  const wantsSpot = (!onlyKind || onlyKind === "spot") && (category === "all" || category === "spot") && (venue === "all" || venue === "solana");
+  const spotHits = useSpotHits(wantsSpot ? query : "");
+  const rows = pickerRows({ markets, tickers, venue, category, query, favorites, sort, allowsMerged, events, onlyKind, spotHits });
   const visible = rows.slice(0, pages * ROWS_PER_PAGE);
   const hasMore = rows.length > visible.length;
   const active = Math.min(highlighted, visible.length - 1);
-  useSubs(visible.flatMap((r) => (r.market ? [tickerSub(r.market)] : [])));
+  // unlisted search hits have no ticker until picked
+  useSubs(visible.flatMap((r) => (r.market && markets.includes(r.market) ? [tickerSub(r.market)] : [])));
 
   const search = useRef<HTMLInputElement>(null);
   // Radix tabs focus themselves on mousedown; take focus back so typing and arrows keep working.
@@ -110,7 +117,12 @@ function PickerBody({ value, onPick, supports, allowsMerged, onlyKind }: BodyPro
   const sortBy = changeView((key: SortKey) => setSort(sort?.key === key ? { key, desc: !sort.desc } : { key, desc: key !== "market" }));
   const choose = (row?: PickerRow) => {
     if (!row || rowSupport(row, supports) !== true) return;
-    onPick(row.ref);
+    if (row.ref.venue !== "solana") return onPick(row.ref);
+    const ref = row.ref;
+    loadSpot(ref.symbol).then(
+      () => onPick(ref),
+      (e: unknown) => toast.error(`Could not load token: ${toErrorDto(e).message}`),
+    );
   };
   const move = (step: number) => {
     const next = active + step;
@@ -189,6 +201,27 @@ function PickerBody({ value, onPick, supports, allowsMerged, onlyKind }: BodyPro
       <KeyHints />
     </div>
   );
+}
+
+/** Server token search, debounced; spot tokens aren't listed until picked. */
+function useSpotHits(query: string): SpotHit[] {
+  const [hits, setHits] = useState<SpotHit[]>([]);
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < SEARCH_MIN_CHARS) return setHits([]);
+    let alive = true;
+    const timer = setTimeout(() => {
+      source.spotSearch(q).then(
+        (next) => alive && setHits(next),
+        () => alive && setHits([]),
+      );
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
+  return hits;
 }
 
 /** Clicks on tabs, headers and rows act without taking focus, so typing and arrow keys stay in the search box. */

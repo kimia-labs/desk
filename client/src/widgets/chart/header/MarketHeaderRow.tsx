@@ -9,6 +9,8 @@ import { tickerSub, useSubs } from "@/data/connect";
 import { FOCUS_RING } from "@/shell/navClasses";
 import { marketLabel, useMarket } from "@/store/market";
 import { formatTickerPrice } from "@/widgets/market-header/MarketStats";
+import { spotStats, useTokenOverview } from "@/widgets/market-header/spot";
+import { SafetyBadge } from "@/widgets/token-safety/SafetyBadge";
 import { StatColumn } from "./StatColumn";
 import { changeAbs, formatHms, headerTitle } from "./stats";
 
@@ -36,6 +38,7 @@ function MarketIdentity({ market, marketRef }: { market?: Market; marketRef: Mar
           <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
         </button>
       </WidgetMarketPicker>
+      {market?.kind === "spot" && <SafetyBadge mint={market.symbol} />}
       {market?.maxLeverage !== undefined && (
         <span className="rounded-chip bg-up/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-up">{market.maxLeverage}x</span>
       )}
@@ -44,7 +47,8 @@ function MarketIdentity({ market, marketRef }: { market?: Market; marketRef: Mar
 }
 
 function MarketLogo({ market }: { market: Market }) {
-  return market.kind === "prediction" ? <VenueLogo venue={market.venue} size={20} /> : <CoinIcon symbol={market.symbol} size={20} />;
+  if (market.kind === "prediction") return <VenueLogo venue={market.venue} size={20} />;
+  return <CoinIcon symbol={market.kind === "spot" ? market.name : market.symbol} src={market.image} size={20} />;
 }
 
 function MarketStats({ market }: { market: Market }) {
@@ -52,7 +56,9 @@ function MarketStats({ market }: { market: Market }) {
   const ticker = useMarket((s) => s.tickers[market.id]);
   return (
     <div className="flex min-w-0 flex-1 items-center gap-5 overflow-x-auto px-2 whitespace-nowrap [scrollbar-width:none]">
-      {ticker && (market.kind === "perp" ? <PerpStats market={market} ticker={ticker} /> : <PredictionStats market={market} ticker={ticker} />)}
+      {ticker && market.kind === "perp" && <PerpStats market={market} ticker={ticker} />}
+      {ticker && market.kind === "spot" && <SpotStats market={market} ticker={ticker} />}
+      {ticker && market.kind === "prediction" && <PredictionStats market={market} ticker={ticker} />}
     </div>
   );
 }
@@ -91,6 +97,24 @@ function PredictionStats({ market, ticker }: { market: Market; ticker: Ticker })
       </StatColumn>
       <ChangeStat market={market} ticker={ticker} />
       <VolumeStat ticker={ticker} />
+    </>
+  );
+}
+
+function SpotStats({ market, ticker }: { market: Market; ticker: Ticker }) {
+  const overview = useTokenOverview(market.symbol);
+  return (
+    <>
+      <StatColumn label="Price" hint="USD price in the token's main pool.">
+        <FlashNumber value={ticker.last}>{formatTickerPrice(market, ticker.last)}</FlashNumber>
+      </StatColumn>
+      <ChangeStat market={market} ticker={ticker} />
+      <VolumeStat ticker={ticker} />
+      {spotStats(overview).map((s) => (
+        <StatColumn key={s.label} label={s.label} hint={s.hint}>
+          {s.value}
+        </StatColumn>
+      ))}
     </>
   );
 }

@@ -1,4 +1,4 @@
-import type { MarketRef } from "@/model";
+import type { MarketKind, MarketRef } from "@/model";
 import type { SavedDrawings } from "./drawings";
 
 export type ChartType = "candles" | "line";
@@ -33,7 +33,14 @@ export const TIMEFRAMES = [
   { value: "D", label: "1D" },
 ];
 
-export const QUICK_TIMEFRAMES = ["5", "60", "D"];
+const SPOT_ONLY = "1S";
+const SPOT_TIMEFRAMES = [{ value: SPOT_ONLY, label: "1s" }, ...TIMEFRAMES];
+
+export const timeframesFor = (kind: MarketKind) => (kind === "spot" ? SPOT_TIMEFRAMES : TIMEFRAMES);
+/** Only spot tokens have 1s candles; a saved 1s shows 1m on other markets. */
+export const timeframeFor = (timeframe: string, kind: MarketKind) => (timeframe === SPOT_ONLY && kind !== "spot" ? "1" : timeframe);
+
+export const QUICK_TIMEFRAMES = [SPOT_ONLY, "5", "60", "D"];
 
 export const INDICATORS = [
   { id: "ema20", label: "EMA 20", type: "moving-average", inputs: { maType: "EMA", length: 20 } },

@@ -5,6 +5,7 @@ import { useNow } from "@/lib/useNow";
 import type { Market, Ticker } from "@/model";
 import { useMarket } from "@/store/market";
 import { ChangeWithArrow } from "@/widgets/ChangeWithArrow";
+import { spotStats, useTokenOverview } from "./spot";
 
 const HOURS_PER_YEAR = 24 * 365;
 /** fixed-width slot for short live stats ("$1.23B", "3h 12m") so neighbours don't shift */
@@ -28,7 +29,7 @@ export function LastPrice({ market, ticker, className }: { market: Market; ticke
   );
 }
 
-/** Market-header widget stats: 24h change, high/low, volume, OI, then funding + next payment (perps) or "Ends in" (predictions). */
+/** Market-header widget stats: 24h change, high/low, volume, OI, then funding + next payment (perps), FDV/liquidity/age (spot) or "Ends in" (predictions). */
 export function MarketStats({ market, ticker }: { market: Market; ticker: Ticker }) {
   const price = (value?: number) => (value === undefined ? "—" : formatTickerPrice(market, value));
   return (
@@ -51,6 +52,8 @@ export function MarketStats({ market, ticker }: { market: Market; ticker: Ticker
       )}
       {market.kind === "prediction" ? (
         <EndsIn market={market} />
+      ) : market.kind === "spot" ? (
+        <SpotStats mint={market.symbol} />
       ) : (
         <>
           <Stat label="Est. Funding APR (L/S)">
@@ -76,6 +79,15 @@ function nextHourAt(now: number) {
   const next = new Date(now);
   next.setMinutes(60, 0, 0);
   return next.getTime();
+}
+
+function SpotStats({ mint }: { mint: string }) {
+  const overview = useTokenOverview(mint);
+  return spotStats(overview).map((s) => (
+    <Stat key={s.label} label={s.label}>
+      <span className={SHORT_STAT}>{s.value}</span>
+    </Stat>
+  ));
 }
 
 function EndsIn({ market }: { market: Market }) {

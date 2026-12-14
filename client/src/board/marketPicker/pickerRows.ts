@@ -1,8 +1,8 @@
-import type { Market, MarketKind, MarketRef, PredictionEvent, Ticker, Venue } from "@/model";
+import type { Market, MarketKind, MarketRef, PredictionEvent, SpotHit, Ticker, Venue } from "@/model";
 import { VENUES, searchMarkets } from "@/store/market";
 
 export type VenueFilter = Venue | "all";
-export type Category = "all" | "perps" | "predictions" | "favorites";
+export type Category = "all" | "perps" | "spot" | "predictions" | "favorites";
 export type SortKey = "market" | "last" | "change" | "funding" | "volume" | "oi" | "ends";
 /** null = default order: search rank while typing, else coins by volume. */
 export type Sort = { key: SortKey; desc: boolean } | null;
@@ -26,16 +26,19 @@ type RowsInput = {
   events?: PredictionEvent[];
   /** the widget only takes this kind: other markets are left out entirely, not greyed */
   onlyKind?: MarketKind;
+  /** server token search for the query */
+  spotHits?: SpotHit[];
 };
 
 /** Filter (kind, venue, category), rank by search, group by coin, order, then keep favorites when asked. */
 export function pickerRows(input: RowsInput): PickerRow[] {
-  const filtered = input.markets.filter(
-    (m) => (!input.onlyKind || m.kind === input.onlyKind) && inVenue(m, input.venue) && inCategory(m, input.category),
-  );
-  const ranked = searchMarkets(filtered, input.query, Infinity);
+  const shown = (m: Market) => (!input.onlyKind || m.kind === input.onlyKind) && inVenue(m, input.venue) && inCategory(m, input.category);
+  const ranked = searchMarkets(input.markets.filter(shown), input.query, Infinity);
   const groups = [...bySymbol(ranked).values()].map((members) => groupRows(members, input));
-  const rows = orderRows(groups, input.sort, Boolean(input.query.trim()));
+  const listed = new Set(input.markets.map((m) => m.id));
+  // the server already matched these; listing waits for the pick
+  const found = (input.spotHits ?? []).map(hitRow).filter((r) => !listed.has(r.key) && shown(r.market));
+  const rows = [...orderRows(groups, input.sort, Boolean(input.query.trim())), ...found];
   if (input.category !== "favorites") return rows;
   const favorites = new Set(input.favorites);
   return rows.filter((r) => favorites.has(r.key));
@@ -48,6 +51,7 @@ const inVenue = (m: Market, venue: VenueFilter) => venue === "all" || m.venue ==
 
 function inCategory(m: Market, category: Category) {
   if (category === "perps") return m.kind === "perp";
+  if (category === "spot") return m.kind === "spot";
   if (category === "predictions") return m.kind === "prediction";
   return true;
 }
@@ -96,6 +100,24 @@ function marketRow(market: Market, ticker?: Ticker): PickerRow {
       oi: ticker?.openInterestUsd,
     },
   };
+}
+
+function hitRow(hit: SpotHit): PickerRow & { market: Market } {
+  const market: Market = {
+    id: `solana:${hit.mint}`,
+    venue: "solana",
+    kind: "spot",
+    symbol: hit.mint,
+    name: `${hit.symbol.toUpperCase()}-SPOT`,
+    decimals: 6,
+    tick: 0,
+    isolatedOnly: false,
+    address: hit.mint,
+    pool: hit.pool,
+    dex: hit.dex,
+    image: hit.image,
+  };
+  return { key: market.id, symbol: hit.mint, ref: { symbol: hit.mint, venue: "solana" }, market, metrics: { last: hit.priceUsd, volume: hit.volume24hUsd } };
 }
 
 /** Merged book: only the totals that add up across venues. */
