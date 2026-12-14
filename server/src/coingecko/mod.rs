@@ -9,6 +9,7 @@ mod client;
 mod dto;
 #[cfg(test)]
 pub(crate) mod fake;
+pub(crate) mod funding;
 pub(crate) mod launches;
 mod limit;
 mod pools;
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use desk_model::{Error, Market, Result, TokenOverview};
+use desk_model::{DerivTicker, Error, Market, Result, TokenOverview};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -46,6 +47,9 @@ pub struct CoinGecko {
     replies: TtlCache<String, Value>,
     /// Tokens opened since start: the `solana` venue's markets.
     opened: Mutex<HashMap<String, Market>>,
+    /// `CG_FUNDING_EXCHANGES`.
+    funding_exchanges: Vec<String>,
+    deriv: TtlCache<(), Vec<DerivTicker>>,
 }
 
 #[derive(Serialize)]
@@ -61,7 +65,7 @@ impl CoinGecko {
     /// `None` when `CG_API_KEY` is unset or unusable: every `/v1/cg` route answers `coingecko_off`.
     pub fn from_config(cfg: &Config) -> Option<Arc<Self>> {
         match CgClient::new(cfg.cg_api_key.as_ref()?, cfg) {
-            Ok(client) => Some(Self::new(client)),
+            Ok(client) => Some(Self::new(client, cfg.cg_funding_exchanges.clone())),
             Err(e) => {
                 tracing::warn!(error = %e, "CoinGecko off");
                 None
@@ -69,12 +73,14 @@ impl CoinGecko {
         }
     }
 
-    fn new(client: CgClient) -> Arc<Self> {
+    fn new(client: CgClient, funding_exchanges: Vec<String>) -> Arc<Self> {
         Arc::new(Self {
             client,
             tokens: TtlCache::new(TOKEN_TTL),
             replies: TtlCache::new(REPLY_TTL),
             opened: Mutex::default(),
+            funding_exchanges,
+            deriv: TtlCache::new(funding::TTL),
         })
     }
 
@@ -141,6 +147,6 @@ pub(crate) mod tests {
     use super::*;
 
     pub fn cg(base: &str) -> Arc<CoinGecko> {
-        CoinGecko::new(client::tests::client(base, "test"))
+        CoinGecko::new(client::tests::client(base, "test"), vec![])
     }
 }

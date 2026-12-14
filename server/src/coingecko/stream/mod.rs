@@ -325,7 +325,10 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let cg = CoinGecko::new(CgClient::new(cfg.cg_api_key.as_ref().unwrap(), &cfg).unwrap());
+        let cg = CoinGecko::new(
+            CgClient::new(cfg.cg_api_key.as_ref().unwrap(), &cfg).unwrap(),
+            vec![],
+        );
         let pool = cg
             .token(MINT, Class::System)
             .await
