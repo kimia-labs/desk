@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { createAllWidgetsBoard, createBlankBoard, createDefaultBoard, duplicateBoard } from "@/board/defaultBoard";
+import { PRESETS, createPresetBoard } from "@/board/presets";
 import { cn } from "@/lib/utils";
 import { useBoards, type Board } from "@/store/boards";
 import { useUi } from "@/store/ui";
@@ -175,6 +176,11 @@ function LayoutsMenu({ onRename, onCloseBoard }: { onRename: (id: string) => voi
         </DropdownMenuItem>
         <DropdownMenuItem onSelect={() => useBoards.getState().addBoard(createBlankBoard(nextBoardName()))}>New blank board</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => useBoards.getState().addBoard(createAllWidgetsBoard())}>New with all widgets</DropdownMenuItem>
+        {PRESETS.map((name) => (
+          <DropdownMenuItem key={name} onSelect={() => useBoards.getState().addBoard(createPresetBoard(name))}>
+            New {name} board
+          </DropdownMenuItem>
+        ))}
       </DropdownMenuContent>
     </DropdownMenu>
   );

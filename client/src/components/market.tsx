@@ -54,26 +54,26 @@ export function VenueLogo({ venue, size = 14, className }: { venue: Venue; size?
 // ponytail: Hyperliquid's public coin CDN covers HL-listed coins only; add venue-supplied logo URLs when venues expose them.
 const coinLogoUrl = (symbol: string) => `https://app.hyperliquid.xyz/coins/${symbol}.svg`;
 
-/** Symbols whose logo didn't load this session: skip the request and show the letter at once. */
+/** Logo URLs that didn't load this session: skip the request and show the letter at once. */
 const missingLogos = new Set<string>();
 
 /**
- * Coin logo by symbol, else a round letter avatar. The CDN answers unknown symbols (stocks,
- * Phoenix-only coins) with 200 + an HTML page, which WebKit may not report as an error, so a
- * loaded image with no width counts as missing too.
+ * Coin logo (`src`, else by symbol), else a letter avatar. CDN answers unknown symbols with 200 + HTML,
+ * which WebKit may not flag, so a loaded image with no width counts as missing too.
  */
-export function CoinIcon({ symbol, size = 20, className }: { symbol: string; size?: number; className?: string }) {
-  const [isMissing, setMissing] = useState(() => missingLogos.has(symbol));
-  useEffect(() => setMissing(missingLogos.has(symbol)), [symbol]);
+export function CoinIcon({ symbol, src, size = 20, className }: { symbol: string; src?: string; size?: number; className?: string }) {
+  const url = src ?? coinLogoUrl(symbol);
+  const [isMissing, setMissing] = useState(() => missingLogos.has(url));
+  useEffect(() => setMissing(missingLogos.has(url)), [url]);
   const markMissing = () => {
-    missingLogos.add(symbol);
+    missingLogos.add(url);
     setMissing(true);
   };
 
   if (isMissing) return <LetterAvatar symbol={symbol} size={size} className={className} />;
   return (
     <img
-      src={coinLogoUrl(symbol)}
+      src={url}
       alt=""
       width={size}
       height={size}

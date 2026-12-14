@@ -7,6 +7,11 @@ import { ActivitySections } from "@/pages/portfolio/ActivitySections";
 import { EquityChart } from "@/pages/portfolio/EquityChart";
 import { EquitySummary } from "@/pages/portfolio/EquitySummary";
 import { VenueCards } from "@/pages/portfolio/VenueCards";
+import { ExecutionSection } from "@/pages/portfolio/execution";
+import { JournalSection } from "@/pages/portfolio/journal";
+import { RiskSection } from "@/pages/portfolio/risk";
+import { WalletsSection } from "@/pages/portfolio/wallets";
+import { LpSection } from "@/pages/portfolio/wallets/lp";
 
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]';
 
@@ -68,7 +73,12 @@ function PortfolioBody() {
         <EquityChart />
       </div>
       <VenueCards venues={desk.venues} />
+      <WalletsSection />
+      <LpSection />
+      <RiskSection />
       <ActivitySections />
+      <ExecutionSection />
+      <JournalSection />
     </>
   );
 }
