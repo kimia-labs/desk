@@ -775,7 +775,7 @@ impl App {
 
     // ---------- trading ----------
 
-    async fn signer(&self, name: &'static str) -> Result<KeySigner> {
+    pub(crate) async fn signer(&self, name: &'static str) -> Result<KeySigner> {
         let w = self.wallet();
         if w.pubkey.is_none() {
             return Err(Error::Signer("no wallet".into()));

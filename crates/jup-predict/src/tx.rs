@@ -68,8 +68,9 @@ pub(crate) struct MessageInfo {
     pub num_signers: usize,
     /// Static account keys (lookup-table keys excluded).
     pub keys: Vec<[u8; 32]>,
-    /// (program index into static ++ loaded keys, instruction data) per top-level instruction.
-    pub ixs: Vec<(usize, Vec<u8>)>,
+    /// (program index, account indexes, data) per top-level instruction; indexes into
+    /// static ++ loaded keys.
+    pub ixs: Vec<(usize, Vec<u8>, Vec<u8>)>,
     pub lookups: Vec<Lookup>,
 }
 
@@ -172,9 +173,9 @@ impl Tx {
         for _ in 0..nix {
             let program = take(m, &mut pos, 1)?[0] as usize;
             let na = shortvec(m, &mut pos)?;
-            take(m, &mut pos, na)?;
+            let accounts = take(m, &mut pos, na)?.to_vec();
             let nd = shortvec(m, &mut pos)?;
-            ixs.push((program, take(m, &mut pos, nd)?.to_vec()));
+            ixs.push((program, accounts, take(m, &mut pos, nd)?.to_vec()));
         }
         let mut lookups = vec![];
         for _ in 0..if v0 { shortvec(m, &mut pos)? } else { 0 } {
@@ -242,7 +243,7 @@ impl Tx {
         if !loaded.is_empty() && loaded.len() != wanted {
             return reject(format!("{} loaded keys, tx loads {wanted}", loaded.len()));
         }
-        for (idx, data) in &info.ixs {
+        for (idx, _, data) in &info.ixs {
             let Some(p) = info.keys.iter().chain(loaded).nth(*idx) else {
                 return reject(format!("program index {idx} not resolved"));
             };
@@ -255,6 +256,34 @@ impl Tx {
             }
         }
         Ok(())
+    }
+
+    /// Top-level instructions of `program` as (account keys, data). `loaded` as in `verify`.
+    pub fn ixs_of(
+        &self,
+        program: &str,
+        loaded: &[[u8; 32]],
+    ) -> Result<Vec<(Vec<[u8; 32]>, Vec<u8>)>> {
+        let info = self.info()?;
+        let all: Vec<[u8; 32]> = info.keys.iter().chain(loaded).copied().collect();
+        let key = |i: &u8| {
+            all.get(*i as usize)
+                .copied()
+                .ok_or_else(|| bad("account not resolved"))
+        };
+        info.ixs
+            .iter()
+            .filter(|(p, ..)| {
+                all.get(*p)
+                    .is_some_and(|k| Pubkey(*k).to_string() == program)
+            })
+            .map(|(_, accounts, data)| {
+                Ok((
+                    accounts.iter().map(key).collect::<Result<_>>()?,
+                    data.clone(),
+                ))
+            })
+            .collect()
     }
 
     /// Sign the message into the user's slot (0). Nothing else is touched.
@@ -369,7 +398,14 @@ pub(crate) mod tests {
             PREDICTION_PROGRAM
         );
         assert_eq!(info.lookups[0].table, [9; 32]);
-        assert_eq!(info.ixs[2].1, vec![0xde, 0xad, 0xbe]);
+        assert_eq!(info.ixs[2].2, vec![0xde, 0xad, 0xbe]);
+        let jup = tx
+            .ixs_of("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4", &[])
+            .unwrap();
+        assert_eq!(
+            jup,
+            vec![(vec![user.0, pk(COSIGNER)], vec![0xde, 0xad, 0xbe])]
+        );
         assert!(Tx::from_bytes(&[2, 0, 0]).is_err());
     }
 
