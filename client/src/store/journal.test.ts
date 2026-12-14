@@ -2,15 +2,10 @@ import { beforeAll, expect, test } from "bun:test";
 import type { Fill, JournalEntry, OrderResult } from "@/model";
 
 let journal: typeof import("./journal");
-const saved = new Map<string, string>();
 
 beforeAll(async () => {
   globalThis.window ??= globalThis as never;
-  globalThis.localStorage ??= {
-    getItem: (k: string) => saved.get(k) ?? null,
-    setItem: (k: string, v: string) => saved.set(k, v),
-    removeItem: (k: string) => saved.delete(k),
-  } as never;
+  globalThis.localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} } as never;
   journal = await import("./journal");
 });
 
@@ -49,10 +44,11 @@ test("record joins the submit note by clientId, once", () => {
   expect(entries[0]).toMatchObject({ id: "c1", venue: "phoenix", side: "buy", size: 2, fillPx: 101, preMid: 100, preMark: 100.5, txSig: "sig" });
 });
 
-test("notes and tags persist", async () => {
+// partialize, not storage: persist.ts binds whichever localStorage stub the first test file set
+test("notes and tags persist", () => {
   journal.useJournal.getState().annotate("c1", { notes: "breakout", tags: ["sol"] });
-  const stored = await journal.useJournal.persist.getOptions().storage!.getItem("journal");
-  expect((stored!.state as { notes: Record<string, unknown> }).notes.c1).toEqual({ notes: "breakout", tags: ["sol"] });
+  const { partialize } = journal.useJournal.persist.getOptions();
+  expect(partialize!(journal.useJournal.getState()).notes.c1).toEqual({ notes: "breakout", tags: ["sol"] });
 });
 
 test("rows: venue fills carry their PnL, recorded fills on those venues are not doubled", () => {

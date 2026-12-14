@@ -748,7 +748,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             ))}
         {isPrediction && <p className="pt-1 text-[11px] text-faint">Fills at current ask · custodial via Jupiter</p>}
       </dl>
-      <PreTradeCheck market={market} side={isLong ? "buy" : "sell"} size={quote.size} price={quote.price} />
+      <PreTradeCheck market={market} side={isLong ? "buy" : "sell"} size={quote.size} price={quote.price} leverage={reviewLeverage(type, leverage)} />
 
       <div className="mt-auto flex flex-col gap-2">
         {flight?.phase === "checking" && (

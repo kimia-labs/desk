@@ -12,6 +12,7 @@ import { JournalSection } from "@/pages/portfolio/journal";
 import { RiskSection } from "@/pages/portfolio/risk";
 import { WalletsSection } from "@/pages/portfolio/wallets";
 import { LpSection } from "@/pages/portfolio/wallets/lp";
+import { useJournal } from "@/store/journal";
 
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]';
 
@@ -57,6 +58,7 @@ function PortfolioBody() {
   const walletLoaded = useAccount((s) => s.walletLoaded);
   const deskLoaded = useAccount((s) => s.desk !== null);
   const desk = useDesk();
+  const entries = useJournal((s) => s.entries);
 
   if (!walletLoaded) return <WidgetLoading />;
   if (!hasWallet(wallet))
@@ -77,7 +79,7 @@ function PortfolioBody() {
       <LpSection />
       <RiskSection />
       <ActivitySections />
-      <ExecutionSection />
+      <ExecutionSection entries={entries} />
       <JournalSection />
     </>
   );
