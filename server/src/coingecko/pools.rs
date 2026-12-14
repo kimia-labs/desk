@@ -51,12 +51,6 @@ pub async fn new_pools(cg: &CgClient, class: Class) -> Result<Vec<PoolInfo>> {
     fetch(cg, &path, &[include()], class).await
 }
 
-/// The network's trending pools (CoinGecko default window, 24h).
-pub async fn trending(cg: &CgClient, class: Class) -> Result<Vec<PoolInfo>> {
-    let path = ["onchain", "networks", NETWORK, "trending_pools"];
-    fetch(cg, &path, &[include()], class).await
-}
-
 pub async fn megafilter(
     cg: &CgClient,
     query: &[(&str, String)],

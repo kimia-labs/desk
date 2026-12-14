@@ -5,8 +5,11 @@ use axum::extract::State;
 use axum::routing::get;
 
 use super::{Cg, Reply, cached, on};
+use crate::coingecko::dto::PoolsDoc;
 use crate::coingecko::limit::Class;
 use crate::coingecko::pools;
+
+const PATH: [&str; 4] = ["onchain", "networks", "solana", "trending_pools"];
 
 pub fn routes() -> Router<Cg> {
     Router::new().route("/v1/cg/pools/trending", get(trending))
@@ -14,12 +17,12 @@ pub fn routes() -> Router<Cg> {
 
 async fn trending(State(cg): State<Cg>) -> Reply {
     let cg = on(&cg)?;
-    cached(
-        cg,
-        "trending".into(),
-        pools::trending(&cg.client, Class::Poll),
-    )
-    .await
+    let query = [("include", "base_token,quote_token,dex".to_owned())];
+    let fetch = async {
+        let doc: PoolsDoc = cg.client.get(&PATH, &query, Class::Poll).await?;
+        Ok(pools::infos(doc))
+    };
+    cached(cg, "trending".into(), fetch).await
 }
 
 #[cfg(test)]
