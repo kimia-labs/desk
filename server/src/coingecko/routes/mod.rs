@@ -62,14 +62,6 @@ pub fn router<S: Clone + Send + Sync + 'static>(cg: Cg, db: Option<PgPool>) -> R
         .with_state(cg)
 }
 
-async fn not_built() -> ApiError {
-    error(
-        StatusCode::NOT_IMPLEMENTED,
-        "not_built",
-        "lands with its slice",
-    )
-}
-
 fn error(status: StatusCode, code: &str, message: &str) -> ApiError {
     ApiError(
         status,
@@ -131,19 +123,6 @@ mod tests {
     pub async fn get_json(url: &str) -> (u16, Value) {
         let res = reqwest::get(url).await.unwrap();
         (res.status().as_u16(), res.json().await.unwrap())
-    }
-
-    #[tokio::test]
-    async fn every_slice_route_answers_501() {
-        let url = serve(None).await;
-        for path in ["/v1/cg/insights"] {
-            let (status, body) = get_json(&format!("{url}{path}")).await;
-            assert_eq!(
-                (status, body["code"].as_str()),
-                (501, Some("not_built")),
-                "{path}"
-            );
-        }
     }
 
     #[tokio::test]
