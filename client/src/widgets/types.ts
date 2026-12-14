@@ -29,6 +29,8 @@ export type WidgetModule<C> = {
   ownsHeader?: true;
   /** shows the "Data by CoinGecko" footer (CoinGecko attribution terms) */
   dataBy?: "coingecko";
+  /** not built yet: presets and the all-widgets board skip it */
+  placeholder?: true;
 };
 
 // Widget config is stored untyped on the board; each module owns its shape.

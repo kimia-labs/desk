@@ -28,10 +28,30 @@ import margin from "@/widgets/margin";
 import activity from "@/widgets/activity";
 import complexOrders from "@/widgets/complex-orders";
 import cli from "@/widgets/cli";
+import tokenSafety from "@/widgets/token-safety";
+import riskOverview from "@/widgets/risk-overview";
+import bestPrice from "@/widgets/best-price";
+import whaleAlerts from "@/widgets/whale-alerts";
+import buySellPressure from "@/widgets/buy-sell-pressure";
+import launchFeed from "@/widgets/launch-feed";
+import graduationRadar from "@/widgets/graduation-radar";
+import holders from "@/widgets/holders";
+import smartMoney from "@/widgets/smart-money";
+import walletTracker from "@/widgets/wallet-tracker";
+import liquidationWatch from "@/widgets/liquidation-watch";
+import alerts from "@/widgets/alerts";
+import lpPlanner from "@/widgets/lp-planner";
+import lpPositions from "@/widgets/lp-positions";
+import rwaPremium from "@/widgets/rwa-premium";
+import basis from "@/widgets/basis";
+import sectorMoves from "@/widgets/sector-moves";
+import virtuals from "@/widgets/virtuals";
+import trending from "@/widgets/trending";
 
 const MODULES: AnyWidgetModule[] = [
   ...[marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, algos, news, eventCard, openOrders, eventExplorer, calendar],
   ...[funding, fundingArb, oi, screener, fills, trades, liquidations, dom, market, aggr, tickers, margin, activity, complexOrders, cli],
+  ...[tokenSafety, riskOverview, bestPrice, whaleAlerts, buySellPressure, launchFeed, graduationRadar, holders, smartMoney, walletTracker, liquidationWatch, alerts, lpPlanner, lpPositions, rwaPremium, basis, sectorMoves, virtuals, trending],
 ];
 
 /** type → module. Types without one show "Coming soon" in the palette. */
@@ -68,4 +88,23 @@ export const CATALOG: { type: WidgetType; title: string; group: WidgetGroup; blu
   { type: "activity", title: "Activity", group: "Your activity", blurb: "Trades and order events" },
   { type: "cli", title: "CLI", group: "Tools", blurb: "Type orders: buy, scale, twap, alias" },
   { type: "trollbox", title: "Trollbox", group: "Tools", blurb: "Chat" },
+  { type: "token-safety", title: "Token safety", group: "Market data", blurb: "Authorities, holders, dev sells, liquidity" },
+  { type: "risk-overview", title: "Risk overview", group: "Your activity", blurb: "VaR, exposure, stress tests" },
+  { type: "best-price", title: "Best price", group: "Place trades", blurb: "Pool prices vs the Jupiter route" },
+  { type: "whale-alerts", title: "Whale alerts", group: "Market data", blurb: "Large trades on watched pools" },
+  { type: "buy-sell-pressure", title: "Buy/sell pressure", group: "Market data", blurb: "Buy vs sell USD and traders per window" },
+  { type: "launch-feed", title: "Launch feed", group: "Market data", blurb: "New tokens across Solana launchpads" },
+  { type: "graduation-radar", title: "Graduation radar", group: "Market data", blurb: "Bonding curves near graduation" },
+  { type: "holders", title: "Holders", group: "Market data", blurb: "Top holders and distribution" },
+  { type: "smart-money", title: "Smart money", group: "Market data", blurb: "Top traders and their recent trades" },
+  { type: "wallet-tracker", title: "Wallet tracker", group: "Tools", blurb: "Holdings, PnL and trades of a wallet" },
+  { type: "liquidation-watch", title: "Liquidation watch", group: "Your activity", blurb: "Your positions by distance to liquidation" },
+  { type: "alerts", title: "Alerts", group: "Tools", blurb: "Price, funding, whale, launch, liquidation rules" },
+  { type: "lp-planner", title: "LP planner", group: "Tools", blurb: "IL and fees by pool, pool comparison" },
+  { type: "lp-positions", title: "LP positions", group: "Your activity", blurb: "Orca positions, fees, range" },
+  { type: "rwa-premium", title: "RWA premium", group: "Market data", blurb: "Tokenized stocks vs their reference price" },
+  { type: "basis", title: "Basis monitor", group: "Market data", blurb: "Perp vs index and on-chain spot" },
+  { type: "sector-moves", title: "Sector moves", group: "Market data", blurb: "Category heatmap" },
+  { type: "virtuals", title: "Virtuals", group: "Market data", blurb: "Virtuals agent tokens on Solana" },
+  { type: "trending", title: "Trending", group: "Market data", blurb: "Trending Solana pools" },
 ];
