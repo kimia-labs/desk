@@ -18,7 +18,7 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
-import { INDICATORS, QUICK_TIMEFRAMES, TIMEFRAMES, type ChartConfig, type ChartType, type ConfigPatch } from "../chartConfig";
+import { INDICATORS, QUICK_TIMEFRAMES, type ChartConfig, type ChartType, type ConfigPatch } from "../chartConfig";
 import type { Fullscreen } from "./useFullscreen";
 
 export type ChartTab = "chart" | "funding";
@@ -29,12 +29,14 @@ type Props = {
   tab: ChartTab;
   onTab: (tab: ChartTab) => void;
   isPerp: boolean;
+  timeframes: Timeframe[];
   fullscreen: Fullscreen;
 };
+type Timeframe = { value: string; label: string };
 
 const CHIP = "h-6 min-w-0 rounded-chip px-2 text-[11px]";
 
-export function ChartToolbar({ config, update, tab, onTab, isPerp, fullscreen }: Props) {
+export function ChartToolbar({ config, update, tab, onTab, isPerp, timeframes, fullscreen }: Props) {
   const bookOn = config.bookPanel ?? false;
   return (
     <div className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto px-2 [scrollbar-width:none]">
@@ -50,7 +52,7 @@ export function ChartToolbar({ config, update, tab, onTab, isPerp, fullscreen }:
           </TabsList>
         </Tabs>
       )}
-      {tab === "chart" && <ChartControls config={config} update={update} isPerp={isPerp} />}
+      {tab === "chart" && <ChartControls config={config} update={update} isPerp={isPerp} timeframes={timeframes} />}
       <div className="ml-auto flex items-center gap-0.5">
         {isPerp && (
           <Button
@@ -79,10 +81,12 @@ export function ChartToolbar({ config, update, tab, onTab, isPerp, fullscreen }:
   );
 }
 
-function ChartControls({ config, update, isPerp }: { config: ChartConfig; update: (patch: ConfigPatch) => void; isPerp: boolean }) {
+type ControlProps = Pick<Props, "config" | "update" | "isPerp" | "timeframes">;
+
+function ChartControls({ config, update, isPerp, timeframes }: ControlProps) {
   return (
     <>
-      <IntervalPicker value={config.timeframe} onChange={(timeframe) => update({ timeframe })} />
+      <IntervalPicker value={config.timeframe} options={timeframes} onChange={(timeframe) => update({ timeframe })} />
       {isPerp && (
         <ToggleGroup
           type="single"
@@ -105,9 +109,9 @@ function ChartControls({ config, update, isPerp }: { config: ChartConfig; update
   );
 }
 
-function IntervalPicker({ value, onChange }: { value: string; onChange: (timeframe: string) => void }) {
-  const quick = TIMEFRAMES.filter((t) => QUICK_TIMEFRAMES.includes(t.value));
-  const other = TIMEFRAMES.find((t) => t.value === value && !QUICK_TIMEFRAMES.includes(t.value));
+function IntervalPicker({ value, options, onChange }: { value: string; options: Timeframe[]; onChange: (timeframe: string) => void }) {
+  const quick = options.filter((t) => QUICK_TIMEFRAMES.includes(t.value));
+  const other = options.find((t) => t.value === value && !QUICK_TIMEFRAMES.includes(t.value));
   return (
     <>
       <ToggleGroup type="single" size="sm" spacing={0} value={value} onValueChange={(v) => v && onChange(v)} aria-label="Timeframe">
@@ -126,7 +130,7 @@ function IntervalPicker({ value, onChange }: { value: string; onChange: (timefra
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start">
           <DropdownMenuRadioGroup value={value} onValueChange={onChange}>
-            {TIMEFRAMES.map((t) => (
+            {options.map((t) => (
               <DropdownMenuRadioItem key={t.value} value={t.value}>
                 {t.label}
               </DropdownMenuRadioItem>

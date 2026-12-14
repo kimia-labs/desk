@@ -2,11 +2,11 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { IconArrowDown, IconArrowUp, IconStar, IconStarFilled } from "@tabler/icons-react";
 import { formatCents, formatCompactUsd, formatNumber, formatPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Market, type MarketRef } from "@/model";
+import { VENUE_LABEL, type Market, type MarketKind, type MarketRef } from "@/model";
 import { changeAbs, type PickerRow, type Sort, type SortKey } from "./pickerRows";
 
 type Column = { key: SortKey; label: string };
-export type PickerView = "perps" | "predictions";
+export type PickerView = "perps" | "spot" | "predictions";
 
 const COLUMNS: Record<PickerView, Column[]> = {
   perps: [
@@ -17,6 +17,12 @@ const COLUMNS: Record<PickerView, Column[]> = {
     { key: "volume", label: "Volume" },
     { key: "oi", label: "Open Interest" },
   ],
+  spot: [
+    { key: "market", label: "Market" },
+    { key: "last", label: "Last Price" },
+    { key: "change", label: "24h Change" },
+    { key: "volume", label: "Volume" },
+  ],
   // Jupiter has no 24h change, funding or OI: only what it reports
   predictions: [
     { key: "market", label: "Market" },
@@ -25,8 +31,8 @@ const COLUMNS: Record<PickerView, Column[]> = {
     { key: "ends", label: "Ends" },
   ],
 };
-/** Perp-only stats on a prediction row in the mixed view: left blank, not "—". */
-const PERP_ONLY: SortKey[] = ["change", "funding", "oi"];
+/** Stats a kind doesn't have, left blank (not "—") in the mixed view. */
+const MISSING: Record<MarketKind, SortKey[]> = { perp: [], spot: ["funding", "oi"], prediction: ["change", "funding", "oi"] };
 const FUNDING_DECIMALS = 4;
 const NUM = "px-2 text-right font-mono tabular-nums whitespace-nowrap";
 const NONE = "—";
@@ -145,7 +151,7 @@ function MarketRow({ row, columns, index, support, active, current, favorite, on
 
 function statCell(row: PickerRow, key: SortKey): ReactNode {
   const { market, metrics } = row;
-  if (market?.kind === "prediction" && PERP_ONLY.includes(key)) return null;
+  if (market && MISSING[market.kind].includes(key)) return null;
   if (key === "last") return metrics.last === undefined || !market ? NONE : formatPrice(market, metrics.last);
   if (key === "change")
     return market && metrics.last !== undefined && metrics.change !== undefined ? <Change market={market} last={metrics.last} change={metrics.change} /> : NONE;

@@ -11,6 +11,7 @@ export const PROVIDER = "desk";
 const DEFAULT_BARS = 500;
 
 const INTERVALS: Record<string, { interval: Interval; s: number }> = {
+  "1S": { interval: "1s", s: 1 },
   "1": { interval: "1m", s: 60 },
   "5": { interval: "5m", s: 300 },
   "15": { interval: "15m", s: 900 },

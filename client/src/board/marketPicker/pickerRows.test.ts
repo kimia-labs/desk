@@ -95,3 +95,24 @@ test("8h funding from hourly; abs change from last and fraction", () => {
   expect(eth?.metrics.funding).toBeCloseTo(0.0008);
   expect(changeAbs(110, 0.1)).toBeCloseTo(10);
 });
+
+const MINT = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
+const hit = { mint: MINT, symbol: "Fartcoin", name: "Fartcoin", pool: "P1", dex: "raydium", priceUsd: 1.2, volume24hUsd: 5_000 };
+
+test("spot search hits not yet listed come after local matches, as spot rows", () => {
+  const rows = pickerRows({ ...BASE, query: "fart", spotHits: [hit] });
+  expect(rows.map((r) => r.key)).toEqual([`solana:${MINT}`]);
+  expect(rows[0].ref).toEqual({ symbol: MINT, venue: "solana" });
+  expect(rows[0].market?.kind).toBe("spot");
+  expect(rows[0].metrics).toEqual({ last: 1.2, volume: 5_000 });
+  expect(rows[0].market?.decimals).toBe(3);
+  expect(pickerRows({ ...BASE, query: "fart", spotHits: [{ ...hit, priceUsd: 0.0000004567 }] })[0].market?.decimals).toBe(10);
+  expect(keys({ category: "perps", spotHits: [hit] })).not.toContain(`solana:${MINT}`);
+});
+
+test("spot category; a listed token is not repeated by its hit", () => {
+  const listed = market("solana", MINT, "spot");
+  const rows = pickerRows({ ...BASE, markets: [...MARKETS, listed], category: "spot", spotHits: [hit] });
+  expect(rows.map((r) => r.key)).toEqual([`solana:${MINT}`]);
+  expect(rows[0].market).toBe(listed);
+});

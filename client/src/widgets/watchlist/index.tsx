@@ -9,15 +9,21 @@ import type { Market, MarketRef, Venue } from "@/model";
 import { MarketPicker } from "@/board/marketPicker/MarketPicker";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useBoards, useWidgetLink } from "@/store/boards";
-import { findMarket, useMarket } from "@/store/market";
+import { useResolvedMarket } from "@/board/marketPicker/useResolvedMarket";
+import { useMarket } from "@/store/market";
 import { tickerSub, useSubs } from "@/data/connect";
 import { ChangeWithArrow } from "@/widgets/ChangeWithArrow";
 import type { WidgetModule } from "@/widgets/types";
 
-type Tab = "perps" | "predictions";
-export type WatchlistConfig = { perps: MarketRef[]; predictions: MarketRef[]; tab: Tab };
+type Tab = "perps" | "spot" | "predictions";
+/** `spot` is absent in boards saved before spot tokens. */
+export type WatchlistConfig = { perps: MarketRef[]; spot?: MarketRef[]; predictions: MarketRef[]; tab: Tab };
 
-const TAB_KIND: Record<Tab, Market["kind"]> = { perps: "perp", predictions: "prediction" };
+const TABS: { value: Tab; label: string; kind: Market["kind"] }[] = [
+  { value: "perps", label: "Perps", kind: "perp" },
+  { value: "spot", label: "Spot", kind: "spot" },
+  { value: "predictions", label: "Predictions", kind: "prediction" },
+];
 const same = (a: MarketRef, b?: MarketRef) => !!b && a.symbol === b.symbol && a.venue === b.venue;
 
 function View({ id, config }: { id: string; config: WatchlistConfig }) {
@@ -28,7 +34,8 @@ function View({ id, config }: { id: string; config: WatchlistConfig }) {
   const addButton = useRef<HTMLButtonElement>(null);
 
   const tab = config.tab;
-  const refs = config[tab];
+  const refs = config[tab] ?? [];
+  const tabInfo = TABS.find((t) => t.value === tab)!;
   const selected = link === "none" ? localPick : linked;
   const save = (patch: Partial<WatchlistConfig>) => useBoards.getState().updateWidget(id, { config: { ...config, ...patch } });
   const setRefs = (next: MarketRef[]) => save({ [tab]: next });
@@ -49,7 +56,7 @@ function View({ id, config }: { id: string; config: WatchlistConfig }) {
     setRefs(next);
   };
   const supports = (m: Market) => {
-    if (m.kind !== TAB_KIND[tab]) return tab === "perps" ? "Predictions tab" : "Perps tab";
+    if (m.kind !== tabInfo.kind) return `${TABS.find((t) => t.kind === m.kind)?.label} tab`;
     return refs.some((r) => same(r, m)) ? "Already added" : true;
   };
 
@@ -60,12 +67,11 @@ function View({ id, config }: { id: string; config: WatchlistConfig }) {
       <div className="flex shrink-0 items-center justify-between gap-2 px-3 pt-2">
         <Tabs value={tab} onValueChange={(v) => save({ tab: v as Tab })}>
           <TabsList className="h-7">
-            <TabsTrigger value="perps" className="text-[12px]">
-              Perps
-            </TabsTrigger>
-            <TabsTrigger value="predictions" className="text-[12px]">
-              Predictions
-            </TabsTrigger>
+            {TABS.map((t) => (
+              <TabsTrigger key={t.value} value={t.value} className="text-[12px]">
+                {t.label}
+              </TabsTrigger>
+            ))}
           </TabsList>
         </Tabs>
         <MarketPicker onSelect={add} supports={supports}>
@@ -77,7 +83,7 @@ function View({ id, config }: { id: string; config: WatchlistConfig }) {
 
       {refs.length === 0 ? (
         <WidgetEmpty
-          message={`No ${tab === "perps" ? "perps" : "predictions"} in this watchlist.`}
+          message={`No ${tabInfo.label.toLowerCase()} in this watchlist.`}
           action={{ label: "Add market", onClick: () => addButton.current?.click() }}
         />
       ) : (
@@ -111,12 +117,12 @@ type RowProps = {
 };
 
 function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: RowProps) {
-  const market = findMarket(ref_);
+  const market = useResolvedMarket(ref_);
   useSubs(market ? [tickerSub(market)] : []);
   const ticker = useMarket((s) => (market ? s.tickers[market.id] : undefined));
   if (!market) return null;
   const isPrediction = market.kind === "prediction";
-  const label = isPrediction ? market.name : market.symbol;
+  const label = market.kind === "perp" ? market.symbol : market.name;
 
   return (
     <li
@@ -132,7 +138,7 @@ function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: Row
         aria-pressed={active}
         className="flex h-[var(--row-h)] w-full items-center gap-2 px-3 text-left text-[12px] hover:bg-panel-2"
       >
-        {isPrediction ? <VenueLogo venue={market.venue} size={16} /> : <CoinIcon symbol={market.symbol} size={18} />}
+        {isPrediction ? <VenueLogo venue={market.venue} size={16} /> : <CoinIcon symbol={label} src={market.image} size={18} />}
         <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
         {!isPrediction && <VenueLogo venue={market.venue} size={12} />}
         {ticker ? (

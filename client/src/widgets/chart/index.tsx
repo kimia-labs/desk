@@ -5,11 +5,11 @@ import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import type { Market, MarketRef } from "@/model";
 import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
+import { useResolvedMarket } from "@/board/marketPicker/useResolvedMarket";
 import { useBoards } from "@/store/boards";
-import { findMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 import { ChartPane } from "./ChartPane";
-import { DEFAULT_BOOK, TIMEFRAMES, type ChartConfig, type ChartType, type ConfigPatch } from "./chartConfig";
+import { DEFAULT_BOOK, TIMEFRAMES, timeframeFor, timeframesFor, type ChartConfig, type ChartType, type ConfigPatch } from "./chartConfig";
 import { BookPanel } from "./bookPanel/BookPanel";
 import { FundingTab } from "./funding/FundingTab";
 import { MarketHeaderRow } from "./header/MarketHeaderRow";
@@ -20,7 +20,7 @@ import { useFullscreen, type Fullscreen } from "./toolbar/useFullscreen";
 function View({ id, config, market: ref }: { id: string; config: ChartConfig; market: MarketRef }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const fullscreen = useFullscreen(rootRef);
-  const market = findMarket(ref);
+  const market = useResolvedMarket(ref);
   return (
     <div ref={rootRef} className="flex h-full flex-col bg-panel">
       <MarketHeaderRow market={market} marketRef={ref} />
@@ -40,16 +40,25 @@ function View({ id, config, market: ref }: { id: string; config: ChartConfig; ma
 type LayoutProps = { id: string; config: ChartConfig; market: Market; marketRef: MarketRef; fullscreen: Fullscreen };
 
 /** Toolbar, Chart | Funding, optional order book on the right. */
-function ChartLayout({ id, config, market, marketRef, fullscreen }: LayoutProps) {
+function ChartLayout({ id, config: saved, market, marketRef, fullscreen }: LayoutProps) {
   const [tab, setTab] = useState<ChartTab>("chart");
   const isPerp = market.kind === "perp";
   const shownTab = isPerp ? tab : "chart";
-  const update = (patch: ConfigPatch) => useBoards.getState().updateWidget(id, { config: { ...config, ...patch } });
+  const config = { ...saved, timeframe: timeframeFor(saved.timeframe, market.kind) };
+  const update = (patch: ConfigPatch) => useBoards.getState().updateWidget(id, { config: { ...saved, ...patch } });
 
   return (
     <div className="flex h-full">
       <div className="flex min-w-0 flex-1 flex-col">
-        <ChartToolbar config={config} update={update} tab={shownTab} onTab={setTab} isPerp={isPerp} fullscreen={fullscreen} />
+        <ChartToolbar
+          config={config}
+          update={update}
+          tab={shownTab}
+          onTab={setTab}
+          isPerp={isPerp}
+          timeframes={timeframesFor(market.kind)}
+          fullscreen={fullscreen}
+        />
         {/* hidden, not unmounted: switching tabs keeps the chart's view and drawings session */}
         <div className={cn("flex min-h-0 flex-1 flex-col", shownTab !== "chart" && "hidden")}>
           <ChartPane id={id} config={config} market={market} marketRef={marketRef} update={update} />
