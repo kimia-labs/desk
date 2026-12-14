@@ -22,6 +22,10 @@ impl Reply {
         Self::status(200, body)
     }
 
+    pub fn fixture(name: &str) -> Self {
+        Self::ok(super::dto::tests::fixture(name))
+    }
+
     pub fn status(status: u16, body: Value) -> Self {
         Self {
             status,

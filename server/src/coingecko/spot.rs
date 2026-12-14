@@ -161,20 +161,12 @@ mod tests {
 
     const FARTCOIN: &str = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
 
-    fn fixture(name: &str) -> Reply {
-        let path = format!(
-            "{}/tests/fixtures/cg/{name}.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        Reply::ok(serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
-    }
-
     #[tokio::test]
     async fn opened_token_becomes_market_with_ticker() {
         let fake = Fake::start().await;
         let token = format!("/onchain/networks/solana/tokens/{FARTCOIN}");
-        fake.reply(&format!("{token}/info"), [fixture("token_fartcoin")]);
-        fake.reply(&format!("{token}/pools"), [fixture("token_pools")]);
+        fake.reply(&format!("{token}/info"), [Reply::fixture("token_fartcoin")]);
+        fake.reply(&format!("{token}/pools"), [Reply::fixture("token_pools")]);
         let venue = SpotVenue::new(cg(&fake.url));
         assert!(venue.markets().await.unwrap().is_empty());
         assert!(venue.tickers().await.unwrap().is_empty());
@@ -186,7 +178,7 @@ mod tests {
         let pool = markets[0].pool.clone().unwrap();
         fake.reply(
             &format!("/onchain/networks/solana/pools/multi/{pool}"),
-            [fixture("pools_multi")],
+            [Reply::fixture("pools_multi")],
         );
         let venue = SpotVenue {
             tickers: TtlCache::new(TICKERS_TTL),

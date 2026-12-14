@@ -132,14 +132,6 @@ mod tests {
         (res.status().as_u16(), res.json().await.unwrap())
     }
 
-    pub fn fixture(name: &str) -> Upstream {
-        let path = format!(
-            "{}/tests/fixtures/cg/{name}.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        Upstream::ok(serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
-    }
-
     #[tokio::test]
     async fn every_slice_route_answers_501() {
         let url = serve(None).await;
@@ -206,8 +198,14 @@ mod tests {
     async fn token_overview_and_cached_pools() {
         let fake = Fake::start().await;
         let token = format!("/onchain/networks/solana/tokens/{MINT}");
-        fake.reply(&format!("{token}/info"), [fixture("token_fartcoin")]);
-        fake.reply(&format!("{token}/pools"), [fixture("token_pools")]);
+        fake.reply(
+            &format!("{token}/info"),
+            [Upstream::fixture("token_fartcoin")],
+        );
+        fake.reply(
+            &format!("{token}/pools"),
+            [Upstream::fixture("token_pools")],
+        );
         let url = serve(Some(cg(&fake.url))).await;
 
         let (status, body) = get_json(&format!("{url}/v1/cg/tokens/{MINT}")).await;
