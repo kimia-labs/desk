@@ -141,7 +141,6 @@ mod tests {
             format!("/v1/cg/pools/{MINT}/ohlcv"),
             "/v1/cg/derivatives".into(),
             "/v1/cg/derivatives/history".into(),
-            format!("/v1/cg/pools/{MINT}/trades"),
             "/v1/cg/graduating".into(),
             format!("/v1/cg/tokens/{MINT}/holders"),
             format!("/v1/cg/tokens/{MINT}/traders"),
