@@ -28,6 +28,7 @@ use desk_model::{Error, Result};
 use desk_wire::{ErrorDto, ErrorKind};
 use serde::Serialize;
 use serde_json::Value;
+use sqlx::PgPool;
 
 use super::CoinGecko;
 use crate::gateway::ApiError;
@@ -36,7 +37,7 @@ type Cg = Option<Arc<CoinGecko>>;
 type Q<T> = std::result::Result<Query<T>, QueryRejection>;
 type Reply = std::result::Result<Json<Value>, ApiError>;
 
-pub fn router<S: Clone + Send + Sync + 'static>(cg: Cg) -> Router<S> {
+pub fn router<S: Clone + Send + Sync + 'static>(cg: Cg, db: Option<PgPool>) -> Router<S> {
     Router::new()
         .route("/v1/cg/search", get(tokens::search))
         .route("/v1/cg/coins/{id}", get(tokens::coin))
@@ -48,7 +49,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(cg: Cg) -> Router<S> {
         .route("/v1/cg/wallets/{address}/holdings", get(wallets::holdings))
         .route("/v1/cg/wallets/{address}/pnl", get(wallets::pnl))
         .merge(safety::routes())
-        .merge(ohlcv::routes())
+        .merge(ohlcv::routes(db))
         .merge(deriv::routes())
         .merge(whale::routes())
         .merge(launch::routes())
@@ -120,7 +121,7 @@ mod tests {
     const MINT: &str = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
 
     pub async fn serve(cg: Cg) -> String {
-        let app: Router = router(cg);
+        let app: Router = router(cg, None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -138,7 +139,6 @@ mod tests {
         let wallet = "BbiDBH2wtancNy9d26bP79g1HaoKCrgR3bMA5UKrNKxo";
         let paths = [
             format!("/v1/cg/pools/{MINT}/ohlcv"),
-            "/v1/cg/cohort".into(),
             "/v1/cg/derivatives".into(),
             "/v1/cg/derivatives/history".into(),
             format!("/v1/cg/pools/{MINT}/trades"),

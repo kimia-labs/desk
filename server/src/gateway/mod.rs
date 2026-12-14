@@ -117,7 +117,7 @@ pub fn router(state: Arc<State>, cfg: &Config) -> Router {
         .route("/v1/history/candles", get(rest::history_candles))
         .route("/v1/history/funding", get(rest::history_funding))
         .route("/v1/stream", get(ws::upgrade))
-        .merge(coingecko::router(cg))
+        .merge(coingecko::router(cg, state.history.pool().cloned()))
         .layer(middleware::from_fn_with_state(guard, guard::check))
         // outside the guard: preflights carry no custom headers
         .layer(cors)

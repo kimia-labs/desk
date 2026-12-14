@@ -13,6 +13,7 @@
 //! - success: `result.json` = [`BacktestResult`], exit 0.
 //! - strategy error: `error.json` = [`BtError`], exit non-zero.
 
+pub mod cohort;
 pub mod data;
 pub mod lsp;
 pub mod run;
