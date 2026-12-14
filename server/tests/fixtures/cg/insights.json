@@ -1,0 +1,18 @@
+[
+  {
+    "title": "Pump.fun Briefly Exceeds FOMO Daily Volume on Solana",
+    "description": "Pump.fun's mobile app volume reached $18.5 million on December 12, surpassing FOMO's $16.5 million on Solana. FOMO maintained higher weekly volume with $133 million versus Pump.fun's $99 million.",
+    "related_coin_ids": [
+      "pump-fun"
+    ],
+    "posted_at": "2026-12-14T13:56:26.211085Z"
+  },
+  {
+    "title": "System Upgrade, Order Restrictions, PREDICT drops 20%",
+    "description": "Predict.fun announced the completion of its scheduled system upgrade. For five minutes, only post-only limit orders and cancellations were allowed; market orders were rejected.",
+    "related_coin_ids": [
+      "predict-fun"
+    ],
+    "posted_at": "2026-12-14T13:56:26.185838Z"
+  }
+]
