@@ -5,9 +5,9 @@ use std::sync::Arc;
 use desk_engine::algo::{AlgoSpec, AlgoState};
 use desk_engine::pair::{PairSpec, PairState};
 use desk_model::{
-    Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, Market, NewsItem, OrderRequest,
-    OrderResult, OrderSide, PredictionEvent, PredictionQuote, Side, Size, Ticker, TpSl,
-    VenueAccount, VenueId,
+    Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, LpPosition, Market, NewsItem,
+    OrderRequest, OrderResult, OrderSide, PredictionEvent, PredictionQuote, Side, Size, SpotQuote,
+    SpotQuoteRequest, Ticker, TpSl, VenueAccount, VenueId,
 };
 use desk_news::News;
 use tauri::State;
@@ -403,6 +403,28 @@ pub async fn prediction_quote(
     size: Size,
 ) -> R<PredictionQuote> {
     Ok(app.prediction_quote(&symbol, side, outcome, &size).await?)
+}
+
+#[tauri::command]
+pub async fn spot_quote(app: S<'_>, req: SpotQuoteRequest) -> R<SpotQuote> {
+    Ok(crate::spot::quote(&app, req).await?)
+}
+
+/// Swaps a quote from `spot_quote` (single use, expires).
+#[tauri::command]
+pub async fn spot_swap(app: S<'_>, quote_id: String) -> R<OrderResult> {
+    Ok(crate::spot::swap(&app, &quote_id).await?)
+}
+
+#[tauri::command]
+pub async fn lp_positions(app: S<'_>) -> R<Vec<LpPosition>> {
+    Ok(crate::lp::positions(&app).await?)
+}
+
+/// desk-server base URL for on-device spot reads (backtests).
+#[tauri::command]
+pub fn set_server_url(url: String) {
+    crate::server_venue::set_url(url);
 }
 
 // ---------- backtests ----------
