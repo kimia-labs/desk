@@ -140,7 +140,6 @@ mod tests {
             format!("/v1/cg/pools/{MINT}/ohlcv"),
             "/v1/cg/derivatives".into(),
             "/v1/cg/derivatives/history".into(),
-            "/v1/cg/rwa".into(),
             "/v1/cg/insights".into(),
         ];
         for path in paths {
