@@ -1,16 +1,16 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import { toast } from "sonner";
-import type { BacktestEvent, BacktestResult, RunSummary } from "@/gen";
+import type { BacktestEvent, BacktestResult, CohortSummary, RunSummary } from "@/gen";
 import { source, toErrorDto } from "@/data/source";
 import { persistStorage } from "@/lib/persist";
-import { specOf, type RunForm } from "./math";
+import { cohortSpecOf, specOf, type CohortForm, type RunForm } from "./math";
 
 // Backtest window state: the open strategy, the run form, the live run and the runs shown.
 
 export type LiveRun = {
   id?: string;
-  stage: "starting" | "fetching" | "waiting" | "running";
+  stage: "starting" | "fetching" | "waiting" | "running" | "cohort";
   market?: string;
   done?: number;
   total?: number;
@@ -32,6 +32,10 @@ type State = {
   /** what's on disk */
   saved: string;
   form: RunForm;
+  /** run the form's markets, or the strategy over recorded launches */
+  mode: "markets" | "cohort";
+  cohort: CohortForm;
+  cohortResult: CohortSummary | null;
   runOnSave: boolean;
   live: LiveRun | null;
   /** strategy `print` lines of the latest run */
@@ -60,6 +64,7 @@ def main():
 `;
 
 const DEFAULT_FORM: RunForm = { markets: [], interval: "1h", range: "90d", from: "", to: "", capital: "10000", slippageBps: "2" };
+const DEFAULT_COHORT: CohortForm = { from: "", to: "", horizon: "3d", maxPools: "20" };
 
 export const useBacktest = create<State>()(
   persist(
@@ -69,6 +74,9 @@ export const useBacktest = create<State>()(
       code: "",
       saved: "",
       form: DEFAULT_FORM,
+      mode: "markets",
+      cohort: DEFAULT_COHORT,
+      cohortResult: null,
       runOnSave: false,
       live: null,
       logs: [],
@@ -82,7 +90,7 @@ export const useBacktest = create<State>()(
       name: "backtest",
       storage: persistStorage,
       version: 1,
-      partialize: (s) => ({ form: s.form, runOnSave: s.runOnSave, name: s.name }),
+      partialize: (s) => ({ form: s.form, mode: s.mode, cohort: s.cohort, runOnSave: s.runOnSave, name: s.name }),
     },
   ),
 );
@@ -136,7 +144,7 @@ export async function save(opts: { andRun?: boolean } = {}): Promise<boolean> {
     fail("Save", e);
     return false;
   }
-  if (opts.andRun ?? get().runOnSave) void run();
+  if (opts.andRun ?? get().runOnSave) void autoRun();
   return true;
 }
 
@@ -157,7 +165,7 @@ export async function onExternalChange(modifiedMs: number) {
     return;
   }
   set({ code: disk, saved: disk });
-  if (get().runOnSave) void run();
+  if (get().runOnSave) void autoRun();
 }
 
 /** New strategy: a copy of `from` (a starter or any strategy), else a blank template. */
@@ -206,7 +214,13 @@ const saveIfDirty = async () => !isDirty(get()) || (await save({ andRun: false }
 
 export const setForm = (patch: Partial<RunForm>) => set((s) => ({ form: { ...s.form, ...patch } }));
 
+// cohorts spend CoinGecko credits: only an explicit Run starts one
+const autoRun = () => get().mode === "markets" && run();
+
+export const setCohort = (patch: Partial<CohortForm>) => set((s) => ({ cohort: { ...s.cohort, ...patch } }));
+
 export async function run() {
+  if (get().mode === "cohort") return runCohort();
   if (get().live) return;
   if (!(await saveIfDirty())) return;
   const spec = specOf(get().form, get().name, Date.now());
@@ -218,6 +232,21 @@ export async function run() {
   } catch (e) {
     set({ live: null });
     fail("Run", e);
+  }
+}
+
+async function runCohort() {
+  if (get().live) return;
+  if (!(await saveIfDirty())) return;
+  const spec = cohortSpecOf(get().form, get().cohort, get().name);
+  if (typeof spec === "string") return void toast.error(spec);
+  set({ live: { stage: "starting", progress: 0 }, logs: [], cohortResult: null });
+  try {
+    const id = await source.backtestCohort(spec, onEvent);
+    set((s) => (s.live ? { live: { ...s.live, id } } : {}));
+  } catch (e) {
+    set({ live: null });
+    fail("Cohort", e);
   }
 }
 
@@ -234,6 +263,11 @@ function onEvent(e: BacktestEvent) {
     case "done":
       set((s) => ({ live: null, runs: [e.summary, ...(s.runs ?? []).filter((r) => r.id !== e.summary.id)], compare: null }));
       return void showRun(e.summary.id, e.summary);
+    case "cohort":
+      return set((s) => ({ live: s.live && { ...s.live, stage: "cohort", done: e.done, total: e.total, progress: e.done / (e.total || 1) } }));
+    case "cohortDone":
+      set({ live: null, cohortResult: e.summary });
+      return void source.backtestRuns().then((runs) => set({ runs }), (err) => fail("Past runs", err));
   }
 }
 

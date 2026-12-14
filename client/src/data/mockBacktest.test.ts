@@ -57,3 +57,12 @@ test("strategy names are checked", async () => {
   await bt.strategyDelete("boom");
   expect(await bt.strategies()).toEqual(["sma_cross"]);
 });
+
+test("a cohort streams progress then one summary", async () => {
+  const events: BacktestEvent[] = [];
+  const spec = { strategy: "sma_cross", dexes: [], createdFrom: 0, createdTo: 86_400, horizonSecs: 86_400, interval: "1h", capital: 100, slippageBps: 2, maxPools: 5 };
+  await new Promise<void>((resolve) => void bt.backtestCohort(spec, (e) => (events.push(e), e.type === "cohortDone" && resolve())));
+  expect(events.map((e) => e.type)).toEqual(["cohort", "cohort", "cohort", "cohortDone"]);
+  const last = events.at(-1);
+  expect(last?.type === "cohortDone" && last.summary.done).toBe(3);
+});

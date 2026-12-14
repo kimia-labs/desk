@@ -35,7 +35,7 @@ pub async fn stats(cg: &CgClient, pools: &[&str]) -> Result<Vec<PoolStats>> {
     Ok(doc.data.iter().map(|p| pool_stats(p, at)).collect())
 }
 
-fn trade(a: &TradeAttrs) -> Option<Trade> {
+pub(crate) fn trade(a: &TradeAttrs) -> Option<Trade> {
     let (side, size, price) = match a.kind.as_str() {
         "buy" => (OrderSide::Buy, a.to_token_amount?, a.price_to_in_usd?),
         "sell" => (OrderSide::Sell, a.from_token_amount?, a.price_from_in_usd?),

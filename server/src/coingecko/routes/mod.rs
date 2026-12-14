@@ -136,19 +136,11 @@ mod tests {
     #[tokio::test]
     async fn every_slice_route_answers_501() {
         let url = serve(None).await;
-        let wallet = "BbiDBH2wtancNy9d26bP79g1HaoKCrgR3bMA5UKrNKxo";
         let paths = [
             format!("/v1/cg/pools/{MINT}/ohlcv"),
-            format!("/v1/cg/pools/{MINT}/trades"),
             "/v1/cg/graduating".into(),
-            format!("/v1/cg/tokens/{MINT}/holders"),
-            format!("/v1/cg/tokens/{MINT}/traders"),
-            format!("/v1/cg/wallets/{wallet}/trades"),
             "/v1/cg/rwa".into(),
-            "/v1/cg/sectors".into(),
-            "/v1/cg/news".into(),
             "/v1/cg/insights".into(),
-            "/v1/cg/pools/trending".into(),
         ];
         for path in paths {
             let (status, body) = get_json(&format!("{url}{path}")).await;

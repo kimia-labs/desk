@@ -2,7 +2,7 @@
 //! whenever the socket is down. Pool stats have no socket channel and are always polled.
 
 mod plan;
-mod poll;
+pub(crate) mod poll;
 mod socket;
 
 use std::collections::{BTreeSet, HashMap};
