@@ -13,7 +13,7 @@ const DERIV_MS = 60_000;
 const SPOT_MS = 30_000;
 const num = "px-2 text-right font-mono tabular-nums";
 
-const fmtBps = (v?: number) => (v === undefined ? "–" : `${v > 0 ? "+" : ""}${formatNumber(v, 1)}`);
+const fmtBps = (v?: number) => (v === undefined ? "–" : `${v < 0 ? "−" : "+"}${formatNumber(Math.abs(v), 1)}`);
 
 function View({ market }: { market: MarketRef }) {
   const all = useMarket((s) => s.markets);
