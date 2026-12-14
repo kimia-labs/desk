@@ -41,16 +41,18 @@ function View({ config, market }: { config: Config; market: MarketRef }) {
   const [attempt, retry] = useReducer((n: number) => n + 1, 0);
   const { data, error } = usePoll(() => load(market.symbol), POLL_MS, [market.symbol, attempt]);
   const { horizonDays: h, rangePct } = config;
-  const rows = useMemo(() => {
+  const { rows, skipped } = useMemo(() => {
+    const skipped: string[] = [];
     const planned = (data ?? []).flatMap(({ pool, candles }) => {
       const fee = feeFrac(pool);
       // shortcut: USD closes, exact only for stable-quoted pairs; use quote-denominated candles once the route serves them
       const poolFees = pool.reserveUsd ? (fee.frac * avgDailyVolume(candles) * h) / pool.reserveUsd : 0;
       const width = isConcentrated(pool) ? 1 + rangePct / 100 : undefined;
       const plan = planPool(candles.map((c) => c.close), h, poolFees, width);
+      if (!plan) skipped.push(pool.name);
       return plan ? [{ pool, fee, plan, short: shortHistory(candles) }] : [];
     });
-    return rank(planned);
+    return { rows: rank(planned), skipped };
   }, [data, h, rangePct]);
 
   if (!data) {
@@ -108,6 +110,7 @@ function View({ config, market }: { config: Config; market: MarketRef }) {
           ))}
         </tbody>
       </table>
+      {skipped.length > 0 && <p className="px-2 py-1 text-[10px] text-warn">Under {h} d history, not planned: {skipped.join(", ")}</p>}
     </div>
   );
 }
