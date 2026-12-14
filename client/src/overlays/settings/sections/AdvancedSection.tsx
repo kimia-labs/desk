@@ -9,6 +9,7 @@ import {
   DEV_ORDER_STATES,
   source,
   type DataSourceKind,
+  type DevCgState,
   type DevOrderState,
   type DevVenueState,
 } from "@/data/source";
@@ -34,6 +35,8 @@ const ORDER_STATE_LABEL: Record<DevOrderState, string> = {
   rate_limited: "Rate limited",
   signer: "Touch ID cancelled",
 };
+
+const CG_STATE_LABEL: Record<DevCgState, string> = { data: "Data", empty: "Empty", loading: "Loading", off: "Off (no key)" };
 
 const SOURCE_LABEL: Record<DataSourceKind, string> = { server: "Server", rust: "Direct", mock: "Mock" };
 const SOURCE_KINDS = Object.keys(SOURCE_LABEL) as DataSourceKind[];
@@ -76,24 +79,25 @@ export function AdvancedSection() {
   );
 }
 
-/** Typed freely; on blur/Enter a valid http(s) URL is saved and the data layer restarts, anything else reverts. */
+/** Typed freely; on blur/Enter a valid http(s) URL (or empty = default) is saved and the data layer restarts. */
 function ServerUrlRow() {
   const serverUrl = useSettings((s) => s.serverUrl);
   const [draft, setDraft] = useState<string | null>(null);
   const commit = () => {
     const url = draft?.trim();
     setDraft(null);
-    if (!url || url === serverUrl) return;
-    if (!HTTP_URL_RE.test(url)) return void toast.error("Server URL must start with http:// or https://");
+    if (url === undefined || url === serverUrl) return;
+    if (url && !HTTP_URL_RE.test(url)) return void toast.error("Server URL must start with http:// or https://");
     useSettings.getState().set({ serverUrl: url });
     restartDataLayer();
   };
   return (
-    <SettingRow icon={IconServer} title="Server URL" description={`Used when the data source is Server. Default ${DEFAULT_SERVER_URL}`}>
+    <SettingRow icon={IconServer} title="Server URL" description={`Used when the data source is Server. Empty = ${DEFAULT_SERVER_URL}`}>
       <Input
         aria-label="Server URL"
         spellCheck={false}
         value={draft ?? serverUrl}
+        placeholder={DEFAULT_SERVER_URL}
         onChange={(e) => setDraft(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => (e.key === "Enter" ? commit() : null)}
@@ -115,6 +119,11 @@ function DevControls({ dev }: { dev: NonNullable<typeof source.dev> }) {
     dev.forceOrder(v as DevOrderState);
     setForcedOrder(v as DevOrderState);
   };
+  const [cgState, setCgState] = useState<DevCgState>("data");
+  const forceCg = (v: string) => {
+    dev.setCg(v as DevCgState);
+    setCgState(v as DevCgState);
+  };
   return (
     <>
       <SettingRow icon={IconBug} title="Force order result" description="Every order ends in this state until set back to None">
@@ -123,6 +132,16 @@ function DevControls({ dev }: { dev: NonNullable<typeof source.dev> }) {
           <SelectContent>
             {DEV_ORDER_STATES.map((s) => (
               <SelectItem key={s} value={s}>{ORDER_STATE_LABEL[s]}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </SettingRow>
+      <SettingRow icon={IconBug} title="CoinGecko" description="Every CoinGecko widget answers with this">
+        <Select value={cgState} onValueChange={forceCg}>
+          <SelectTrigger className="w-40" aria-label="CoinGecko state"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            {(Object.keys(CG_STATE_LABEL) as DevCgState[]).map((s) => (
+              <SelectItem key={s} value={s}>{CG_STATE_LABEL[s]}</SelectItem>
             ))}
           </SelectContent>
         </Select>

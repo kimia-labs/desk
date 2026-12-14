@@ -27,6 +27,7 @@ import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/t
 import type { OrderKind, TpSl } from "@/model";
 import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome, PairLeg, PairState } from "@/gen";
 import { mockBacktests } from "./mockBacktest";
+import { mockCg, setCgState } from "./mockCg";
 import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
@@ -652,6 +653,7 @@ const live = async (venue: Venue) => {
 export const mockSource: DataSource = {
   kind: "mock",
   ...mockBacktests,
+  ...mockCg,
 
   async markets(venue) {
     await live(venue);
@@ -1115,5 +1117,6 @@ export const mockSource: DataSource = {
       forcedOrder = state;
     },
     forcedOrder: () => forcedOrder,
+    setCg: setCgState,
   },
 };

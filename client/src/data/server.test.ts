@@ -159,3 +159,19 @@ test("launches sub is forwarded to the server, never to local", () => {
   expect(r.sockets[0].sent.at(-1)).toEqual({ op: "set", subs: [launches] });
   expect(r.local.setSubs).toHaveBeenLastCalledWith([JUP]);
 });
+
+test("CoinGecko reads go to /v1/cg with the client header; /health gives cgStatus", async () => {
+  const r = rig();
+  await r.src.tokenOverview("Mint1");
+  await r.src.poolFilter({ dexes: ["pump-fun", "moonshot"], fdvMin: 30_000 });
+  const [[overview, init], [filter]] = r.fetchFn.mock.calls as unknown as [string, RequestInit][];
+  expect(overview).toBe("http://srv:8080/v1/cg/tokens/Mint1?");
+  expect(init.headers).toEqual({ "x-desk-client": "desk" });
+  expect(filter).toBe("http://srv:8080/v1/cg/pools/filter?dexes=pump-fun%2Cmoonshot&fdv_min=30000");
+
+  r.fetchFn.mockImplementation(async () => new Response(JSON.stringify({ status: "ok" })));
+  expect(await r.src.cgStatus()).toEqual({ status: "off" });
+  const cg = { status: "exhausted", spentToday: 9, budgetToday: 9 };
+  r.fetchFn.mockImplementation(async () => new Response(JSON.stringify({ status: "ok", coingecko: cg })));
+  expect(await r.src.cgStatus()).toEqual(cg);
+});
