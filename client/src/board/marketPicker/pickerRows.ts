@@ -102,6 +102,9 @@ function marketRow(market: Market, ticker?: Ticker): PickerRow {
   };
 }
 
+// server's spot rule: 4 significant digits, 2..12 decimals
+const priceDecimals = (p?: number) => (p && p > 0 ? Math.min(12, Math.max(2, 3 - Math.floor(Math.log10(p)))) : 2);
+
 function hitRow(hit: SpotHit): PickerRow & { market: Market } {
   const market: Market = {
     id: `solana:${hit.mint}`,
@@ -109,7 +112,7 @@ function hitRow(hit: SpotHit): PickerRow & { market: Market } {
     kind: "spot",
     symbol: hit.mint,
     name: `${hit.symbol.toUpperCase()}-SPOT`,
-    decimals: 6,
+    decimals: priceDecimals(hit.priceUsd),
     tick: 0,
     isolatedOnly: false,
     address: hit.mint,

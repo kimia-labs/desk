@@ -105,6 +105,8 @@ test("spot search hits not yet listed come after local matches, as spot rows", (
   expect(rows[0].ref).toEqual({ symbol: MINT, venue: "solana" });
   expect(rows[0].market?.kind).toBe("spot");
   expect(rows[0].metrics).toEqual({ last: 1.2, volume: 5_000 });
+  expect(rows[0].market?.decimals).toBe(3);
+  expect(pickerRows({ ...BASE, query: "fart", spotHits: [{ ...hit, priceUsd: 0.0000004567 }] })[0].market?.decimals).toBe(10);
   expect(keys({ category: "perps", spotHits: [hit] })).not.toContain(`solana:${MINT}`);
 });
 
