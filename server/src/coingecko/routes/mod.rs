@@ -140,7 +140,6 @@ mod tests {
             format!("/v1/cg/pools/{MINT}/ohlcv"),
             "/v1/cg/derivatives".into(),
             "/v1/cg/derivatives/history".into(),
-            format!("/v1/cg/pools/{MINT}/trades"),
             "/v1/cg/graduating".into(),
             "/v1/cg/rwa".into(),
             "/v1/cg/insights".into(),
