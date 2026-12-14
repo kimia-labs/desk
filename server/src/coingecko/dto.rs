@@ -259,7 +259,7 @@ pub struct Derivative {
 }
 
 /// CoinGecko sends many decimals as strings (and some as numbers); null stays `None`.
-fn de_f64_str<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+pub(super) fn de_f64_str<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Raw {

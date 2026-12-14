@@ -49,8 +49,8 @@ pub fn router<S: Clone + Send + Sync + 'static>(cg: Cg, db: Option<PgPool>) -> R
         .route("/v1/cg/wallets/{address}/holdings", get(wallets::holdings))
         .route("/v1/cg/wallets/{address}/pnl", get(wallets::pnl))
         .merge(safety::routes())
-        .merge(ohlcv::routes(db))
-        .merge(deriv::routes())
+        .merge(ohlcv::routes(db.clone()))
+        .merge(deriv::routes(db))
         .merge(whale::routes())
         .merge(launch::routes())
         .merge(graduating::routes())
@@ -139,8 +139,6 @@ mod tests {
         let wallet = "BbiDBH2wtancNy9d26bP79g1HaoKCrgR3bMA5UKrNKxo";
         let paths = [
             format!("/v1/cg/pools/{MINT}/ohlcv"),
-            "/v1/cg/derivatives".into(),
-            "/v1/cg/derivatives/history".into(),
             format!("/v1/cg/pools/{MINT}/trades"),
             "/v1/cg/graduating".into(),
             format!("/v1/cg/tokens/{MINT}/holders"),
