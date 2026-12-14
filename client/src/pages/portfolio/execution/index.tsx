@@ -10,7 +10,6 @@ import { Panel } from "@/pages/portfolio/Panel";
 
 // Past bars never change; refetch rarely.
 const POLL_MS = 10 * 60_000;
-const NO_ENTRIES: JournalEntry[] = [];
 
 const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
 const td = "px-2 whitespace-nowrap";
@@ -30,8 +29,7 @@ async function spotCandles(entries: JournalEntry[]): Promise<Record<string, Cand
   return Object.fromEntries(pairs);
 }
 
-// shortcut: portfolio mounts this without entries until journal #72 exposes them.
-export function ExecutionSection({ entries = NO_ENTRIES }: { entries?: JournalEntry[] }) {
+export function ExecutionSection({ entries }: { entries: JournalEntry[] }) {
   const [retry, setRetry] = useState(0);
   const candles = usePoll(() => spotCandles(entries), POLL_MS, [entries, retry]);
   const report = executionReport(entries, (e) => candles.data?.[e.id] ?? []);
