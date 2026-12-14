@@ -4,6 +4,7 @@ import { IconAlertTriangle, IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { VenueLogo } from "@/components/market";
+import { useSubs } from "@/data/connect";
 import { source, toErrorDto } from "@/data/source";
 import type { PairState } from "@/gen";
 import { formatNumber, formatSignedUsd } from "@/lib/format";
@@ -54,6 +55,7 @@ export function PairsSection({ pairs }: { pairs: PairState[] }) {
 function PairsTable({ pairs, onClose }: { pairs: PairState[]; onClose: (p: PairState) => void }) {
   const positions = usePositions();
   const tickers = useSampledTickers();
+  useSubs(pairs.flatMap((p) => (p.long.venue === "solana" ? [{ type: "ticker" as const, venue: p.long.venue, symbol: p.long.symbol }] : [])));
   return (
     <table className="mb-4 w-full">
       <caption className="pb-1 text-left text-muted-foreground">Funding pairs</caption>

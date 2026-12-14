@@ -648,7 +648,12 @@ leverage: number, maxSlippageBps: number,
 /**
  * Close both legs at an hour boundary once the funding spread turns against the pair.
  */
-autoClose: boolean, };
+autoClose: boolean, 
+/**
+ * CoinGecko id resolved when the spot leg was picked; must match the spot market's.
+ * Legs are also matched by symbol (`ALIASES`).
+ */
+coinId?: string | null, };
 
 export type PairStatus = "opening" | "open" | "closing" | "closed" | "failed" | "unhedged";
 

@@ -1,3 +1,4 @@
+import type { DataSource } from "@/data/source";
 import type { PairLeg, PairState } from "@/gen";
 import { VENUE_LABEL, type Market, type Position, type Ticker } from "@/model";
 import { TAKER_FEE } from "@/lib/trading";
@@ -112,11 +113,13 @@ const marketId = (l: PairLeg) => `${l.venue}:${l.symbol}`;
 function legMetrics(leg: PairLeg, side: "long" | "short", positions: Position[], tickers: Record<string, Ticker>): LegMetrics {
   const size = Number(leg.size);
   const position = positions.find((p) => p.venue === leg.venue && p.symbol === leg.symbol && p.side === side);
+  // spot is tokens in the wallet, not a position
+  const held = leg.venue === "solana" ? size : Math.min(size, position?.size ?? 0);
   const mark = tickers[marketId(leg)]?.mark ?? position?.mark;
   const sign = side === "long" ? 1 : -1;
   const uPnl = mark !== undefined && leg.entry != null ? (mark - leg.entry) * size * sign : 0;
   const liqDistance = position?.liqPx && mark ? Math.abs(mark - position.liqPx) / mark : undefined;
-  return { leg, mark, uPnl, held: Math.min(size, position?.size ?? 0), liqDistance };
+  return { leg, mark, uPnl, held, liqDistance };
 }
 
 export function pairMetrics(pair: PairState, positions: Position[], tickers: Record<string, Ticker>): PairMetrics {
@@ -124,7 +127,7 @@ export function pairMetrics(pair: PairState, positions: Position[], tickers: Rec
   const short = legMetrics(pair.short, "short", positions, tickers);
   const netDelta = long.held - short.held;
   const largest = Math.max(Number(pair.long.size), Number(pair.short.size));
-  const rLong = tickers[marketId(pair.long)]?.fundingLong;
+  const rLong = pair.long.venue === "solana" ? 0 : tickers[marketId(pair.long)]?.fundingLong;
   const rShort = tickers[marketId(pair.short)]?.fundingLong;
   return {
     long,
@@ -154,8 +157,19 @@ export function pairAlerts(m: PairMetrics): PairAlert[] {
   return alerts;
 }
 
-/** Coin label: the Pacifica symbol (XAU, not GOLD). */
-export const pairCoin = (p: PairState) => (p.short.venue === "pacifica" ? p.short : p.long).symbol;
+/** Coin label: the Pacifica symbol (XAU, not GOLD); the perp's for a spot long (keyed by mint). */
+export const pairCoin = (p: PairState) => (p.short.venue === "pacifica" || p.long.venue === "solana" ? p.short : p.long).symbol;
+
+/** Spot long leg for a perp coin: the token CoinGecko lists as that coin's Solana mint, so a same-ticker copycat never matches. */
+export async function spotLeg(coin: string, src: Pick<DataSource, "spotSearch" | "tokenOverview" | "coin">): Promise<{ market: Market; coinId: string }> {
+  const hits = (await src.spotSearch(coin)).filter((h) => h.symbol.toUpperCase() === coin).slice(0, 3);
+  for (const h of hits) {
+    const { market, coinId } = await src.tokenOverview(h.mint);
+    const ref = coinId ? await src.coin(coinId) : undefined;
+    if (ref?.solanaMint === h.mint) return { market, coinId: ref.id };
+  }
+  throw new Error(`No CoinGecko-listed Solana token for ${coin}`);
+}
 
 /** Pairs holding something (shown in Positions, watched for alerts). */
 export const isHeld = (p: PairState) => p.status === "open" || p.status === "unhedged" || p.status === "opening" || p.status === "closing";

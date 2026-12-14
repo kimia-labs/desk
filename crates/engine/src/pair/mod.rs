@@ -9,6 +9,8 @@
 //!   guess: the pair goes `Unhedged` for the user to check. So does a failed trim.
 //! - Funding per leg: the venue's own payments where it has them, else an hourly estimate.
 //! - `auto_close` (opt-in): the app closes an open pair once `spread_flipped`.
+//! - The long leg may be spot (venue `solana`, a Jupiter swap): no leverage or margin check, no
+//!   funding, and its trim/close is a plain sell of the tokens held.
 
 #[cfg(test)]
 mod tests;
@@ -52,7 +54,7 @@ pub struct PairLegSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields = nullable))]
 pub struct PairSpec {
     pub long: PairLegSpec,
     pub short: PairLegSpec,
@@ -66,6 +68,10 @@ pub struct PairSpec {
     /// Close both legs at an hour boundary once the funding spread turns against the pair.
     #[serde(default)]
     pub auto_close: bool,
+    /// CoinGecko id resolved when the spot leg was picked; must match the spot market's.
+    /// Legs are also matched by symbol (`ALIASES`).
+    #[serde(default)]
+    pub coin_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,21 +178,36 @@ fn venue_name(v: VenueId) -> &'static str {
     }
 }
 
+fn is_spot(m: &Market) -> bool {
+    m.kind == MarketKind::Spot
+}
+
+/// Spot markets are keyed by mint; their coin is the "BONK" of "BONK-SPOT".
+fn coin(m: &Market) -> &str {
+    if is_spot(m) {
+        m.name.trim_end_matches("-SPOT")
+    } else {
+        &m.symbol
+    }
+}
+
 fn check_market(m: &Market, leverage: u32) -> Result<Decimal> {
-    let name = venue_name(m.venue);
-    check(m.kind == MarketKind::Perp, || {
-        format!("{} is not a perp", m.id)
-    })?;
-    check(!m.isolated_only, || {
-        format!(
-            "{name} {} is isolated-margin only; Desk trades cross margin",
-            m.symbol
-        )
-    })?;
-    let max = m.max_leverage.unwrap_or(1);
-    check((1..=max).contains(&leverage), || {
-        format!("leverage {leverage}x: {name} {} allows 1–{max}x", m.symbol)
-    })?;
+    if !is_spot(m) {
+        let name = venue_name(m.venue);
+        check(m.kind == MarketKind::Perp, || {
+            format!("{} is not a perp", m.id)
+        })?;
+        check(!m.isolated_only, || {
+            format!(
+                "{name} {} is isolated-margin only; Desk trades cross margin",
+                m.symbol
+            )
+        })?;
+        let max = m.max_leverage.unwrap_or(1);
+        check((1..=max).contains(&leverage), || {
+            format!("leverage {leverage}x: {name} {} allows 1–{max}x", m.symbol)
+        })?;
+    }
     m.lot
         .map(dec)
         .filter(|l| *l > Decimal::ZERO)
@@ -199,8 +220,11 @@ pub async fn prepare(spec: &PairSpec, x: &PairExec) -> Result<Decimal> {
     check(spec.long.venue != spec.short.venue, || {
         "long and short must be on different venues".into()
     })?;
-    check(same_coin(&lm.symbol, &sm.symbol), || {
-        format!("{} and {} are not the same asset", lm.symbol, sm.symbol)
+    check(!is_spot(sm), || "spot only as the long leg".into())?;
+    // coin_id pins the spot token to CoinGecko's canonical mint; the symbol still pins the perp.
+    let canonical = !is_spot(lm) || spec.coin_id.is_none() || lm.coin_id == spec.coin_id;
+    check(canonical && same_coin(coin(lm), coin(sm)), || {
+        format!("{} and {} are not the same asset", coin(lm), coin(sm))
     })?;
     check(
         (1..=MAX_SLIPPAGE_BPS).contains(&spec.max_slippage_bps),
@@ -224,34 +248,49 @@ pub async fn prepare(spec: &PairSpec, x: &PairExec) -> Result<Decimal> {
             )
         })?;
     }
-    let (lb, sb, la, sa) = tokio::join!(
-        x.long.venue.book(&lm.symbol),
-        x.short.venue.book(&sm.symbol),
-        x.long.venue.account(&x.owner),
-        x.short.venue.account(&x.owner),
+    let (l, s) = tokio::join!(
+        check_margin(&x.long, &x.owner, true, size, spec.leverage),
+        check_margin(&x.short, &x.owner, false, size, spec.leverage),
     );
-    let ask = lb?.asks.first().map(|l| l.price);
-    let bid = sb?.bids.first().map(|l| l.price);
-    for (m, px, acct) in [(lm, ask, la), (sm, bid, sa)] {
-        let name = venue_name(m.venue);
-        let px = px.ok_or_else(|| reject(format!("{name} {} has no book", m.symbol)))?;
-        let acct = acct.map_err(|e| match e {
-            Error::NotOnboarded => reject(format!("{name}: no account yet, set it up first")),
-            e => e,
-        })?;
-        let notional = float(size) * px;
-        let min = m.min_notional_usd.unwrap_or(0.0);
-        check(notional >= min, || {
-            format!("{name}: ${notional:.2} is below the ${min} minimum order")
-        })?;
-        let fee = m.costs.map_or(FALLBACK_TAKER_FEE, |c| c.taker_fee);
-        let need = notional / f64::from(spec.leverage) + notional * fee;
-        let free = acct.available_usd.unwrap_or(0.0);
-        check(free >= need, || {
-            format!("{name}: needs ${need:.2} free margin, has ${free:.2}")
-        })?;
+    l.and(s).map(|_| size)
+}
+
+/// Perp legs: venue minimum and free margin at the touch. Spot legs skip it: Jupiter's quote
+/// and simulation refuse a swap the wallet can't pay for.
+async fn check_margin(
+    leg: &LegExec,
+    owner: &Pubkey,
+    buy: bool,
+    size: Decimal,
+    leverage: u32,
+) -> Result<()> {
+    let m = &leg.market;
+    if is_spot(m) {
+        return Ok(());
     }
-    Ok(size)
+    let name = venue_name(m.venue);
+    let (book, acct) = tokio::join!(leg.venue.book(&m.symbol), leg.venue.account(owner));
+    let book = book?;
+    let touch = if buy { &book.asks } else { &book.bids };
+    let px = touch
+        .first()
+        .map(|l| l.price)
+        .ok_or_else(|| reject(format!("{name} {} has no book", m.symbol)))?;
+    let acct = acct.map_err(|e| match e {
+        Error::NotOnboarded => reject(format!("{name}: no account yet, set it up first")),
+        e => e,
+    })?;
+    let notional = float(size) * px;
+    let min = m.min_notional_usd.unwrap_or(0.0);
+    check(notional >= min, || {
+        format!("{name}: ${notional:.2} is below the ${min} minimum order")
+    })?;
+    let fee = m.costs.map_or(FALLBACK_TAKER_FEE, |c| c.taker_fee);
+    let need = notional / f64::from(leverage) + notional * fee;
+    let free = acct.available_usd.unwrap_or(0.0);
+    check(free >= need, || {
+        format!("{name}: needs ${need:.2} free margin, has ${free:.2}")
+    })
 }
 
 /// What one order did. `Err` = still unknown after `order_status`: never re-send.
@@ -342,6 +381,8 @@ impl PairState {
         }
         let client_id = child_id(&self.id, self.orders);
         self.orders += 1;
+        // Spot holds tokens, not a position: a sell just sells them.
+        let reduce_only = reduce_only && !is_spot(market);
         Some(OrderRequest {
             client_id,
             symbol: market.symbol.clone(),
@@ -352,7 +393,7 @@ impl PairState {
             },
             size: Size::Base(size),
             reduce_only,
-            leverage: (!reduce_only).then_some(self.leverage),
+            leverage: (!reduce_only && !is_spot(market)).then_some(self.leverage),
             take_profit: None,
             stop_loss: None,
         })
@@ -574,7 +615,7 @@ pub async fn accrue_funding(
     }
     let (opened_at, since) = (s.opened_at, s.funding_hour);
     for (leg, venue, sign) in [(&mut s.long, long, 1.0), (&mut s.short, short, -1.0)] {
-        if leg.size.is_zero() {
+        if leg.size.is_zero() || leg.venue == VenueId::Solana {
             continue;
         }
         match venue.funding_payments(owner, opened_at).await {
@@ -623,8 +664,16 @@ async fn rate_and_mark(venue: &dyn Venue, leg: &PairLeg) -> Option<(f64, f64)> {
     Some((t.funding_long?, t.mark.unwrap_or(t.last)))
 }
 
-/// Pair now pays funding on net (long rate above short). Unknown rates: not flipped.
+/// Pair now pays funding on net (long rate above short; spot pays none). Unknown rates: not
+/// flipped.
 pub async fn spread_flipped(s: &PairState, long: &dyn Venue, short: &dyn Venue) -> bool {
-    let (l, r) = tokio::join!(rate_and_mark(long, &s.long), rate_and_mark(short, &s.short));
-    matches!((l, r), (Some((l, _)), Some((r, _))) if l > r)
+    let l = async {
+        if s.long.venue == VenueId::Solana {
+            Some(0.0)
+        } else {
+            rate_and_mark(long, &s.long).await.map(|(r, _)| r)
+        }
+    };
+    let (l, r) = tokio::join!(l, rate_and_mark(short, &s.short));
+    matches!((l, r), (Some(l), Some((r, _))) if l > r)
 }
