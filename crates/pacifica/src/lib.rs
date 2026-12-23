@@ -3,10 +3,11 @@
 
 mod canonical;
 mod funds;
-mod intents;
+mod margin;
 mod order;
 mod parse;
 mod rest;
+mod stream;
 mod ws;
 
 use std::collections::HashMap;
@@ -16,10 +17,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use desk_model::candles::{fill_gaps, interval_secs};
+use desk_model::intents;
 use desk_model::{
-    Book, Candle, Decimal, Error, Event, Fill, FundingPayment, FundingRate, Market, OrderKind,
-    OrderRequest, OrderResult, OrderStatus, Pubkey, Result, Side, SignPurpose, Signer,
-    Subscription, Ticker, TpSl, Venue, VenueAccount, VenueId,
+    Book, Candle, Decimal, Error, Event, Fill, FillHistory, FundingPayment, FundingRate,
+    MarginMode, Market, OnBook, OrderKind, OrderRequest, OrderResult, OrderStatus, Pubkey, Result,
+    Side, SignPurpose, Signer, Subscription, Ticker, TimeInForce, TpSl, Transfer, Venue,
+    VenueAccount, VenueId,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -42,7 +45,7 @@ const EXPIRY_MS: i64 = 60_000;
 /// Rows per `/funding_rate/history` page (the endpoint's max): ~41 days of hourly rates.
 const FUNDING_PAGE: u32 = 1_000;
 /// Safety cap on funding pages per call: 200k hours (~22 years).
-const FUNDING_MAX_PAGES: usize = 200;
+const FUNDING_MAX_PAGES: usize = if cfg!(test) { 5 } else { 200 };
 /// `/kline` refuses ranges over 4000 bars.
 const KLINE_MAX: i64 = 4_000;
 const MARKETS_TTL: Duration = Duration::from_secs(3600);
@@ -85,19 +88,70 @@ pub struct Pacifica {
     /// Main wallet the agent key trades for. None → the signer is the main wallet.
     main_account: RwLock<Option<Pubkey>>,
     intents: intents::Intents,
+    pub(crate) live: stream::Live,
     /// Prices feed has no 24h high/low; filled from 1h candles.
     pub(crate) hilo: desk_model::HiLoCache,
 }
 
 impl Pacifica {
+    async fn history<T>(
+        &self,
+        path: &str,
+        owner: &Pubkey,
+        since: i64,
+        parse: fn(&Value, i64) -> Result<Vec<T>>,
+    ) -> Result<Vec<T>> {
+        match self.pages(path, owner, since, parse).await? {
+            (rows, None) => Ok(rows),
+            // half a history would be a wrong total
+            _ => Err(Error::too_long(path)),
+        }
+    }
+
+    /// Rows of an account history, newest first: follow `next_cursor` until a page reaches
+    /// `since` (or history ends). Second: the oldest row read, when there was more than fits.
+    async fn pages<T>(
+        &self,
+        path: &str,
+        owner: &Pubkey,
+        since: i64,
+        parse: fn(&Value, i64) -> Result<Vec<T>>,
+    ) -> Result<(Vec<T>, Option<i64>)> {
+        let mut out = vec![];
+        let mut reached = None;
+        let mut cursor: Option<String> = None;
+        for _ in 0..FUNDING_MAX_PAGES {
+            let mut q = vec![
+                ("account", owner.to_string()),
+                ("limit", FUNDING_PAGE.to_string()),
+            ];
+            q.extend(cursor.take().map(|c| ("cursor", c)));
+            let page = match self.rest.get_envelope(path, &q).await {
+                Err(Error::NotOnboarded) => return Ok((out, None)),
+                r => r?,
+            };
+            let rows = page["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let oldest = rows.iter().filter_map(|r| r["created_at"].as_i64()).min();
+            out.extend(parse(&page["data"], since)?);
+            let more = page["has_more"].as_bool().unwrap_or(false);
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if !more || cursor.is_none() || oldest.is_none_or(|t| t < since) {
+                return Ok((out, None));
+            }
+            reached = oldest;
+        }
+        Ok((out, reached))
+    }
+
     pub fn new(cfg: Config) -> Self {
         Self {
             rest: Rest::new(&cfg.rest_url, cfg.api_key.as_deref()),
-            intents: intents::Intents::load(cfg.state_dir.clone()),
+            intents: intents::Intents::load(cfg.state_dir.clone(), "pacifica-intents.json"),
             cfg,
             markets: Default::default(),
             main_account: RwLock::new(None),
             hilo: Default::default(),
+            live: Default::default(),
         }
     }
 
@@ -161,6 +215,9 @@ impl Pacifica {
     }
 
     async fn mark(&self, symbol: &str) -> Result<Decimal> {
+        if let Some(mark) = self.live.mark(symbol) {
+            return Ok(mark);
+        }
         let prices = self.rest.get("/info/prices", &[]).await?;
         prices
             .as_array()
@@ -229,12 +286,13 @@ impl Pacifica {
             self.intents
                 .record(cid, ts + EXPIRY_MS, self.rest.now_ms())?;
         }
-        self.rest.post(req.path, body).await
+        self.deliver(req, body).await
     }
 
     /// Full REST account state (also seeds the WS account stream).
     pub(crate) async fn account_state(&self, owner: &Pubkey) -> Result<parse::AccountState> {
         let q = [("account", owner.to_string())];
+        let changes = self.live.changes();
         let (info, positions, prices, settings, orders) = tokio::join!(
             self.rest.get("/account", &q),
             self.rest.get("/positions", &q),
@@ -243,6 +301,9 @@ impl Pacifica {
             self.rest.get("/orders", &q),
         );
         let info = parse::info_rest(&info?);
+        if let Ok(s) = &settings {
+            self.live.set_settings(owner, s, changes);
+        }
         let positions = parse::positions_rest(&positions?)?;
         let orders = parse::orders_rest(&orders?)?;
         let mut leverage: HashMap<String, f64> = self
@@ -275,6 +336,9 @@ impl Pacifica {
     /// Stops and TP/SL cancel through their own op. If the lookup fails, falls back to a plain
     /// cancel: right for every non-trigger order, and the venue refuses it for a trigger.
     async fn is_trigger_order(&self, account: &Pubkey, venue_order_id: &str) -> bool {
+        if let Some(known) = self.live.is_trigger(account, venue_order_id) {
+            return known;
+        }
         let Ok(rows) = self
             .rest
             .get("/orders", &[("account", account.to_string())])
@@ -297,18 +361,29 @@ impl Pacifica {
         settings: &mut Option<Value>,
     ) -> Result<Prepared> {
         let m = self.meta(&req.symbol).await?;
-        let mark = match req.kind {
-            OrderKind::Market { .. } => self.mark(&m.symbol).await?,
-            _ => Decimal::ZERO,
+        // Lowering leverage on an open position is refused: a close must never depend on it.
+        let want_leverage = req.leverage.filter(|_| !req.reduce_only);
+        if settings.is_none() && want_leverage.is_some() {
+            *settings = self.live.settings(account);
+        }
+        let mark = async {
+            match req.kind {
+                OrderKind::Market { .. } => self.mark(&m.symbol).await,
+                _ => Ok(Decimal::ZERO),
+            }
         };
+        let read = async {
+            if settings.is_none() && want_leverage.is_some() {
+                let q = [("account", account.to_string())];
+                *settings = Some(self.rest.get("/account/settings", &q).await?);
+            }
+            Ok(())
+        };
+        let (mark, ()) = tokio::try_join!(mark, read)?;
         let order = order::build(req, &m, mark, self.cfg.builder_code.as_deref())?;
-        let leverage = match req.leverage {
+        let leverage = match want_leverage {
             Some(want) => {
-                if settings.is_none() {
-                    let q = [("account", account.to_string())];
-                    *settings = Some(self.rest.get("/account/settings", &q).await?);
-                }
-                let s = settings.as_ref().expect("fetched above");
+                let s = settings.as_ref().expect("read above");
                 order::build_leverage(&m, want, s)?.map(|(op, cur)| LeverageChange {
                     op,
                     cur,
@@ -320,7 +395,7 @@ impl Pacifica {
         Ok(Prepared {
             order,
             symbol: m.symbol,
-            want_leverage: req.leverage,
+            want_leverage,
             leverage,
             reduce_only: req.reduce_only,
         })
@@ -367,8 +442,13 @@ impl Pacifica {
         let (change_bodies, order_bodies) = bodies.split_at(changes.len());
         let mut refused: HashMap<&str, Error> = HashMap::new();
         for (c, body) in changes.iter().zip(change_bodies) {
-            if let Err(e) = self.rest.post(c.op.path, body).await {
-                let symbol = c.op.data["symbol"].as_str().unwrap_or_default();
+            let symbol = c.op.data["symbol"].as_str().unwrap_or_default();
+            self.live.leverage_changed(symbol, None);
+            let sent = self.rest.post(c.op.path, body).await;
+            if sent.is_ok() {
+                self.live.leverage_landed(symbol, c.want);
+            }
+            if let Err(e) = sent {
                 refused.insert(symbol, leverage_error(e, c.cur, c.want));
             }
         }
@@ -647,6 +727,20 @@ impl Venue for Pacifica {
         parse::fills(&self.rest.get("/trades/history", &q).await?)
     }
 
+    async fn fills_since(&self, owner: &Pubkey, since: i64) -> Result<FillHistory> {
+        let parse = |page: &Value, since| {
+            let mut fills = parse::fills(page)?;
+            fills.retain(|f| f.at >= since);
+            Ok(fills)
+        };
+        let (fills, cut) = self.pages("/trades/history", owner, since, parse).await?;
+        Ok(FillHistory {
+            fills,
+            // more fills may share the oldest one's time
+            complete_from: cut.map_or(since, |t| t + 1),
+        })
+    }
+
     /// Hourly settlements. The endpoint ignores time filters and pages newest first: follow
     /// `next_cursor` until a page reaches `from` (or history ends).
     async fn funding_history(&self, symbol: &str, from: i64, to: i64) -> Result<Vec<FundingRate>> {
@@ -673,30 +767,14 @@ impl Venue for Pacifica {
         Ok(out)
     }
 
-    /// Newest first: follow `next_cursor` until a page reaches `since` (or history ends).
     async fn funding_payments(&self, owner: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
-        let mut out = vec![];
-        let mut cursor: Option<String> = None;
-        for _ in 0..FUNDING_MAX_PAGES {
-            let mut q = vec![
-                ("account", owner.to_string()),
-                ("limit", FUNDING_PAGE.to_string()),
-            ];
-            q.extend(cursor.take().map(|c| ("cursor", c)));
-            let page = match self.rest.get_envelope("/funding/history", &q).await {
-                Err(Error::NotOnboarded) => break,
-                r => r?,
-            };
-            let rows = parse::funding_payments(&page["data"], i64::MIN)?;
-            let oldest = rows.iter().map(|r| r.at).min();
-            out.extend(rows.into_iter().filter(|r| r.at >= since));
-            let more = page["has_more"].as_bool().unwrap_or(false);
-            cursor = page["next_cursor"].as_str().map(str::to_owned);
-            if !more || cursor.is_none() || oldest.is_none_or(|t| t < since) {
-                break;
-            }
-        }
-        Ok(out)
+        self.history("/funding/history", owner, since, parse::funding_payments)
+            .await
+    }
+
+    async fn transfers(&self, owner: &Pubkey, since: i64) -> Result<Vec<Transfer>> {
+        self.history("/account/balance/history", owner, since, parse::transfers)
+            .await
     }
 
     async fn run(
@@ -748,6 +826,83 @@ impl Venue for Pacifica {
         Ok(())
     }
 
+    async fn on_book(
+        &self,
+        owner: &Pubkey,
+        _symbol: &str,
+        venue_order_id: &str,
+    ) -> Result<Option<OnBook>> {
+        let acct = owner.to_string();
+        let open = (self.rest)
+            .get("/orders", &[("account", acct.clone())])
+            .await?;
+        if let Some(o) = parse::on_book(&open, venue_order_id)? {
+            return Ok(Some(o));
+        }
+        let q = [("account", acct), ("limit", "100".to_string())];
+        parse::on_book(&self.rest.get("/orders/history", &q).await?, venue_order_id)
+    }
+
+    /// Post-only orders without exits: the venue makes every edited order post-only, and its docs
+    /// don't say that a take-profit / stop-loss comes along.
+    async fn move_order(
+        &self,
+        venue_order_id: &str,
+        req: &OrderRequest,
+        signer: &dyn Signer,
+    ) -> Result<Option<OrderResult>> {
+        let is_post_only = matches!(
+            req.kind,
+            OrderKind::Limit {
+                tif: TimeInForce::PostOnly,
+                ..
+            }
+        );
+        if !is_post_only || req.take_profit.is_some() || req.stop_loss.is_some() {
+            return Ok(None);
+        }
+        let account = self.account_for(signer);
+        let m = self.meta(&req.symbol).await?;
+        let op = order::build_edit(req, &m, venue_order_id)?;
+        let answer = self
+            .signed_post(op, account, signer, SignPurpose::Trade, Prio::Write)
+            .await?;
+        let id = (answer.get("order_id").map(parse::id_string))
+            .ok_or_else(|| Error::Unknown("the edit answer names no order".into()))?;
+        let mut out = OrderResult {
+            client_id: req.client_id.clone(),
+            venue_order_id: Some(id.clone()),
+            status: OrderStatus::Pending,
+            filled_size: 0.0,
+            avg_price: None,
+            tx_signature: None,
+            message: Some("accepted; not yet visible in order history".into()),
+        };
+        // Accepted isn't resting: a post-only price that crosses is refused a moment later. The
+        // new order keeps the old client id, so only its own id finds it.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let Ok(Some(now)) = self.on_book(&account, &req.symbol, &id).await else {
+                continue;
+            };
+            out.message = None;
+            if now.is_open {
+                out.status = OrderStatus::Open;
+            } else if now.left.is_zero() {
+                out.status = OrderStatus::Filled;
+                out.filled_size = match &req.size {
+                    desk_model::Size::Base(b) => (*b).try_into().unwrap_or_default(),
+                    desk_model::Size::Usd(_) => 0.0,
+                };
+            } else {
+                out.status = OrderStatus::Rejected;
+                out.message = Some("the venue didn't keep it at the new price".into());
+            }
+            break;
+        }
+        Ok(Some(out))
+    }
+
     async fn set_position_tpsl(
         &self,
         symbol: &str,
@@ -770,21 +925,65 @@ impl Venue for Pacifica {
         Ok(())
     }
 
+    /// Order by order, under one signature prompt: the docs don't say whether the venue's own
+    /// cancel-all would take a position's TP/SL too.
     async fn cancel_all(&self, symbol: Option<&str>, signer: &dyn Signer) -> Result<u32> {
         let account = self.account_for(signer);
-        let res = self
-            .signed_post(
-                order::build_cancel_all(symbol),
-                account,
-                signer,
-                SignPurpose::Trade,
-                Prio::Critical,
-            )
+        let q = [("account", account.to_string())];
+        let ops = parse::orders_rest(&self.rest.get("/orders", &q).await?)?
+            .iter()
+            .filter(|o| !o.is_protective() && symbol.is_none_or(|s| s == o.symbol))
+            .map(|o| order::build_cancel(&o.symbol, &o.venue_order_id, o.order_type.is_trigger()))
+            .collect::<Result<Vec<_>>>()?;
+        if ops.is_empty() {
+            return Ok(0);
+        }
+        let refs: Vec<&Built> = ops.iter().collect();
+        let (bodies, _) = self
+            .sign_ops(&refs, account, signer, SignPurpose::Trade, Prio::Critical)
             .await?;
-        Ok(res
-            .get("cancelled_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32)
+        let sent = ops.iter().zip(&bodies);
+        let sent = sent.map(|(op, body)| self.deliver(op, body));
+        let answers = futures_util::future::join_all(sent).await;
+        let done = answers.iter().filter(|r| r.is_ok()).count();
+        match answers.into_iter().find_map(Result::err) {
+            Some(e) => Err(Error::Other(format!(
+                "cancelled {done} of {} orders: {e}",
+                ops.len()
+            ))),
+            None => Ok(done as u32),
+        }
+    }
+
+    async fn leverage(&self, owner: &Pubkey, symbol: &str) -> Result<Option<u32>> {
+        let m = self.meta(symbol).await?;
+        let q = [("account", owner.to_string())];
+        let settings = self.rest.get("/account/settings", &q).await?;
+        Ok(Some(order::current_leverage(&settings, &m)))
+    }
+
+    async fn margin_mode(&self, owner: &Pubkey, symbol: &str) -> Result<Option<MarginMode>> {
+        let m = self.meta(symbol).await?;
+        self.mode_of(&m, owner).await.map(Some)
+    }
+
+    async fn set_margin_mode(
+        &self,
+        symbol: &str,
+        mode: MarginMode,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        self.change_mode(symbol, mode, signer).await
+    }
+
+    async fn move_margin(
+        &self,
+        symbol: &str,
+        position_side: Side,
+        usd: Decimal,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        self.add_margin(symbol, position_side, usd, signer).await
     }
 
     /// `Ok(None)` only after this client id's signature expired (+ history lag) with no trace.
@@ -875,6 +1074,228 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fills_page_back_to_since_and_a_bad_row_is_an_error() {
+        let row = |id: i64, at: i64| {
+            json!({"history_id":id,"symbol":"SOL","amount":"1","entry_price":"140","fee":"0.1",
+                "pnl":"1","side":"close_long","created_at":at})
+        };
+        let page =
+            |rows: Value| json!({"success":true,"data":rows,"next_cursor":"c","has_more":true});
+        let pages = [
+            page(json!([row(5, 500), row(4, 400)])),
+            page(json!([row(3, 300), row(2, 100)])),
+        ];
+        let (p, _) = fake(&[("/trades/history", &pages)]).await;
+        let h = p.fills_since(&Pubkey([1; 32]), 200).await.unwrap();
+        let ids: Vec<_> = h.fills.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!((ids, h.complete_from), (vec!["5", "4", "3"], 200));
+
+        // never ends: what was not reached is said
+        let (p, _) = fake(&[("/trades/history", &pages[..1])]).await;
+        let h = p.fills_since(&Pubkey([1; 32]), 0).await.unwrap();
+        assert_eq!(h.complete_from, 401);
+        let bad = [page(json!([{"history_id": 9}]))];
+        let (p, _) = fake(&[("/trades/history", &bad)]).await;
+        assert!(p.fills_since(&Pubkey([1; 32]), 0).await.is_err());
+    }
+
+    /// Answers by path (each queue's last one repeats) and records what was posted.
+    pub(crate) async fn fake(
+        answers: &[(&'static str, &[Value])],
+    ) -> (
+        Pacifica,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let mut answers: HashMap<_, _> = answers.iter().map(|(p, a)| (*p, a.to_vec())).collect();
+        let sent: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> = Default::default();
+        let log = sent.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let mut buf = vec![];
+                let (path, body) = loop {
+                    let mut chunk = [0; 4096];
+                    let n = c.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let lower = head.to_lowercase();
+                    let len = lower.split("content-length: ").nth(1);
+                    let len = len.and_then(|r| r.lines().next()?.parse().ok());
+                    if body.len() >= len.unwrap_or(0) {
+                        let target = head.split(' ').nth(1).unwrap();
+                        let path = target.split('?').next().unwrap().to_owned();
+                        break (path, body.to_owned());
+                    }
+                };
+                if let Ok(body) = serde_json::from_str(&body) {
+                    log.lock().unwrap().push((path.clone(), body));
+                }
+                let q = answers.get_mut(path.as_str()).expect("scripted path");
+                let a = if q.len() > 1 {
+                    q.remove(0)
+                } else {
+                    q[0].clone()
+                };
+                let a = a.to_string();
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+                let out = format!("{head}\r\nContent-Length: {}\r\n\r\n{a}", a.len());
+                c.write_all(out.as_bytes()).await.unwrap();
+            }
+        });
+        let p = Pacifica::new(Config {
+            rest_url: url,
+            ..Config::default()
+        });
+        (p, sent)
+    }
+
+    pub(crate) fn ok(data: Value) -> Value {
+        json!({"success": true, "data": data})
+    }
+
+    /// The stream only sends changes: an order whose end was missed must not stay forever.
+    #[tokio::test]
+    async fn open_orders_are_read_again() {
+        let row = json!({"order_id":1,"symbol":"SOL","side":"ask","initial_amount":"1"});
+        let (mut p, _) = fake(&[
+            ("/account", &[ok(json!({}))]),
+            ("/positions", &[ok(json!([]))]),
+            ("/info", &[ok(json!([]))]),
+            ("/info/prices", &[ok(json!([]))]),
+            ("/account/settings", &[ok(json!({}))]),
+            ("/orders", &[ok(json!([row])), ok(json!([]))]),
+        ])
+        .await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        p.cfg.ws_url = format!("ws://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (c, _) = l.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(c).await.unwrap();
+            while futures_util::StreamExt::next(&mut ws).await.is_some() {}
+        });
+        let owner = Pubkey([1; 32]);
+        let (_subs, rx) = watch::channel(vec![Subscription::Account { owner }]);
+        let (tx, mut events) = mpsc::channel(64);
+        tokio::spawn(async move { p.run(rx, tx).await });
+        let mut open = vec![];
+        while open.len() < 2 {
+            let e = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+            if let Some(Event::Account(a)) = e.expect("orders not read again") {
+                open.push(a.open_orders.len());
+            }
+        }
+        assert_eq!(open, [1, 0]);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_keeps_exits_and_reports_refusals() {
+        let row = |id: u64, kind: &str, reduce: bool| {
+            json!({"order_id":id,"symbol":"SOL","side":"ask","price":"1","initial_amount":"1",
+                   "filled_amount":"0","cancelled_amount":"0","stop_price":"100","order_type":kind,
+                   "reduce_only":reduce})
+        };
+        let orders = ok(json!([
+            row(1, "limit", false),
+            row(2, "stop_loss_market", true),
+            row(3, "stop_market", false),
+            row(4, "take_profit_limit", true),
+            row(5, "stop_market", true)
+        ]));
+        let refused = json!({"success": false, "error": "Too busy", "code": 9});
+        let (p, sent) = fake(&[
+            ("/orders", &[orders]),
+            ("/orders/cancel", &[ok(json!({})), refused]),
+            ("/orders/stop/cancel", &[ok(json!({}))]),
+        ])
+        .await;
+        let s = PromptCounter(canonical::tests::FakeSigner::main(), Default::default());
+        assert_eq!(p.cancel_all(None, &s).await.unwrap(), 2);
+        assert_eq!(*s.1.lock().unwrap(), vec![2], "one prompt");
+        let mut ids: Vec<_> = (sent.lock().unwrap().iter())
+            .map(|(path, b)| (path.clone(), b["order_id"].as_u64().unwrap()))
+            .collect();
+        ids.sort();
+        let want = [("/orders/cancel", 1), ("/orders/stop/cancel", 3)];
+        assert_eq!(ids, want.map(|(p, n)| (p.to_owned(), n)));
+        let e = p.cancel_all(None, &s).await.unwrap_err().to_string();
+        assert!(e.contains("1 of 2") && e.contains("Too busy"), "{e}");
+    }
+
+    /// The answer to an edit isn't its outcome: a crossing price is refused a moment later.
+    #[tokio::test]
+    async fn an_edit_is_followed_to_the_book() {
+        const ID: &str = "0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a61";
+        let info = json!([{"symbol":"SOL","tick_size":"0.01","lot_size":"0.01","min_order_size":"10",
+            "max_order_size":"100000","max_leverage":20,"min_tick":"0.01","max_tick":"100000"}]);
+        let old = json!({"order_id":7,"symbol":"SOL","side":"bid","initial_amount":"2","filled_amount":"0.5"});
+        let new = json!({"order_id":8,"symbol":"SOL","side":"bid","initial_amount":"1","filled_amount":"0"});
+        let refused = json!({"order_id":8,"symbol":"SOL","side":"bid","amount":"1","filled_amount":"0",
+            "order_status":"rejected"});
+        let (p, sent) = fake(&[
+            ("/info", &[ok(info)]),
+            (
+                "/orders",
+                &[ok(json!([old])), ok(json!([new])), ok(json!([]))],
+            ),
+            ("/orders/history", &[ok(json!([refused]))]),
+            ("/orders/edit", &[json!({"order_id": 8})]),
+        ])
+        .await;
+        let s = canonical::tests::FakeSigner::main();
+        let now = p
+            .on_book(&Pubkey([1; 32]), "SOL", "7")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((now.is_open, now.left), (true, Decimal::new(15, 1)));
+        let mut req = limit_req(ID, 60);
+        assert_eq!(p.move_order("7", &req, &s).await.unwrap(), None, "GTC");
+        req.kind = OrderKind::Limit {
+            price: Decimal::from(60),
+            tif: TimeInForce::PostOnly,
+        };
+        let r = p.move_order("7", &req, &s).await.unwrap().unwrap();
+        assert_eq!(
+            (r.status, r.venue_order_id.as_deref()),
+            (OrderStatus::Open, Some("8"))
+        );
+        let r = p.move_order("7", &req, &s).await.unwrap().unwrap();
+        assert_eq!(r.status, OrderStatus::Rejected);
+        let (path, body) = sent.lock().unwrap()[0].clone();
+        assert_eq!(path, "/orders/edit");
+        assert_eq!(
+            (&body["order_id"], &body["price"], &body["amount"]),
+            (&json!(7), &json!("60"), &json!("1"))
+        );
+        assert!(body.get("client_order_id").is_none() && body.get("side").is_none());
+    }
+
+    /// Pacifica refuses to lower leverage on an open position, which used to block closing it.
+    #[tokio::test]
+    async fn a_close_never_touches_leverage() {
+        let settings = ok(json!({"margin_settings":[{"symbol":"SOL","leverage":7}]}));
+        let (p, _) = fake(&[("/account/settings", &[settings])]).await;
+        let m = sol_meta();
+        *p.markets.write().await = (
+            HashMap::from([(m.symbol.clone(), m)]),
+            Some(std::time::Instant::now()),
+        );
+        let mut req = limit_req("00000000-0000-0000-0000-00000000000a", 100);
+        let me = Pubkey([1; 32]);
+        let open = p.prepare(&req, &me, &mut None).await.unwrap();
+        assert!(open.leverage.is_some());
+        req.reduce_only = true;
+        let close = p.prepare(&req, &me, &mut None).await.unwrap();
+        assert!(close.leverage.is_none() && close.want_leverage.is_none());
+        assert_eq!(p.leverage(&me, "SOL").await.unwrap(), Some(7));
+    }
+
+    #[tokio::test]
     async fn hilo_cached_and_filled() {
         let p = Pacifica::new(Config {
             rest_url: "http://127.0.0.1:9".into(),
@@ -907,7 +1328,7 @@ mod tests {
         );
     }
 
-    fn sol_meta() -> MarketMeta {
+    pub(crate) fn sol_meta() -> MarketMeta {
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         MarketMeta {
             symbol: "SOL".into(),

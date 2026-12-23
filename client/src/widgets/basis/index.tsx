@@ -3,6 +3,7 @@ import { tickerSub, useSubs } from "@/data/connect";
 import { source } from "@/data/source";
 import { formatNumber, formatPct } from "@/lib/format";
 import { usePoll } from "@/lib/usePoll";
+import { ExchangeLogo } from "@/components/market";
 import { VENUE_LABEL, type MarketRef, type Venue } from "@/model";
 import { useMarket } from "@/store/market";
 import { useSampledTickers } from "@/store/useSampledTickers";
@@ -11,7 +12,7 @@ import { OWN_VENUES, baseOf, basisRows } from "./basis";
 
 const DERIV_MS = 60_000;
 const SPOT_MS = 30_000;
-const num = "px-2 text-right font-mono tabular-nums";
+const num = "px-2 text-right tabular-nums";
 
 const fmtBps = (v?: number) => (v === undefined ? "–" : `${v < 0 ? "−" : "+"}${formatNumber(Math.abs(v), 1)}`);
 
@@ -46,7 +47,7 @@ function View({ market }: { market: MarketRef }) {
     <div className="flex h-full flex-col overflow-auto text-[12px]">
       <p className="flex shrink-0 justify-between px-3 py-1.5 text-muted-foreground">
         <span>Solana spot</span>
-        <span className="font-mono text-foreground tabular-nums">{spot.data ? `$${spot.data.toPrecision(6)}` : "no Solana spot"}</span>
+        <span className="tabular-nums text-foreground">{spot.data ? `$${spot.data.toPrecision(6)}` : "no Solana spot"}</span>
       </p>
       <table className="w-full">
         <thead className="sticky top-0 border-y border-line bg-panel text-muted-foreground">
@@ -62,6 +63,7 @@ function View({ market }: { market: MarketRef }) {
           {rows.map((r) => (
             <tr key={`${r.exchange}:${r.symbol}`} className="border-b border-line/50">
               <td className="truncate px-2 py-1">
+                <ExchangeLogo exchange={r.exchange} className="mr-1.5 inline-flex align-[-2px]" />
                 {VENUE_LABEL[r.exchange as Venue] ?? r.exchange} · {r.symbol}
               </td>
               <td className={num}>{r.perpPx.toPrecision(6)}</td>

@@ -1,3 +1,5 @@
+import { iconOf, isToken } from "@/lib/venueSpot";
+import { TokenIcon } from "@/components/TokenIcon";
 import { CoinIcon, VenueLogo } from "@/components/market";
 import type { Market, MarketRef } from "@/model";
 import { FeedGate, WidgetEmpty, WidgetLoading } from "@/board/WidgetStates";
@@ -30,12 +32,12 @@ function Header({ market }: { market: Market }) {
       {market.kind === "prediction" ? (
         <VenueLogo venue={market.venue} size={56} className="rounded-[16px]" />
       ) : (
-        <CoinIcon symbol={market.kind === "spot" ? market.name : market.symbol} src={market.image} size={56} />
+        isToken(market) ? <TokenIcon mint={market.symbol} symbol={market.name} size={56} className="" /> : <CoinIcon {...iconOf(market)} size={56} />
       )}
       <span className="text-[15px]">
         <LastPrice market={market} ticker={ticker} className="inline-block min-w-[10ch] text-[40px] leading-none font-semibold" />
       </span>
-      {market.kind === "spot" && <SafetyBadge mint={market.symbol} />}
+      {isToken(market) && <SafetyBadge mint={market.symbol} />}
       <MarketStats market={market} ticker={ticker} />
     </div>
   );

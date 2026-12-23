@@ -26,3 +26,16 @@ export function fundingBars(points: FundingPoint[]): { bars: FundingBar[]; zeroY
   });
   return { bars, zeroY };
 }
+
+const MIN_TICK_GAP = 8;
+
+/** Axis labels: zero always, then the extremes and halfway to them where they don't overlap. */
+export function fundingTicks(points: FundingPoint[]): { rate: number; y: number }[] {
+  const { min, max } = fundingDomain(points);
+  const ticks: { rate: number; y: number }[] = [];
+  for (const rate of [0, max, min, max / 2, min / 2]) {
+    const y = ((max - rate) / (max - min || 1)) * VIEW;
+    if (ticks.every((t) => Math.abs(t.y - y) >= MIN_TICK_GAP)) ticks.push({ rate, y });
+  }
+  return ticks;
+}

@@ -12,7 +12,7 @@ export function SensitiveConfirmDialog() {
     <Dialog open={!!request} onOpenChange={(open) => !open && request?.finish(false)}>
       <DialogContent showCloseButton={false} className="flex w-80 flex-col items-center gap-4 pt-7 text-center">
         <DialogTitle className="text-[15px]">Confirm it's you</DialogTitle>
-        <DialogDescription className="text-[12px]">{request?.reason}</DialogDescription>
+        <DialogDescription className="text-[12px] wrap-anywhere">{request?.reason}</DialogDescription>
         {request && <AuthPrompt key={request.id} canUseTouchId={canUseTouchId && !request.passwordOnly} run={request.run} onDone={request.finish} submitLabel="Confirm" />}
       </DialogContent>
     </Dialog>

@@ -1,14 +1,14 @@
 import { useState, type ReactNode } from "react";
 import { IconArrowsExchange, IconFocusCentered, IconLoader2, IconRefresh, IconSnowflake } from "@tabler/icons-react";
 import { NumericInput } from "@/components/ui/numeric-input";
-import { formatNumber } from "@/lib/format";
 import { stepDecimals } from "@/lib/trading";
 import { cn } from "@/lib/utils";
-import type { DomConfig } from "./config";
+import type { Market } from "@/model";
+import { sizeWire } from "./actions";
+import type { DomConfig, LotSize } from "./config";
 import type { DomAction } from "./controlActions";
 
 const LOT_STEPS = [1, 2, 5, 10];
-const SIZE_DECIMALS = 4;
 const LOTS_DECIMALS = 0;
 
 type Tone = "pos" | "neg" | "warn";
@@ -35,10 +35,10 @@ const MARKET_ACTIONS: ActionButton[] = [
 type Props = {
   config: DomConfig;
   patch: (p: Partial<DomConfig>) => void;
+  lots: LotSize;
+  patchLots: (p: Partial<LotSize>) => void;
   size: number;
-  symbol: string;
-  /** market size step; unknown = any precision */
-  lot?: number;
+  market: Market;
   frozen: boolean;
   flight: { phase: "sending" | "checking" } | null;
   refreshing: boolean;
@@ -64,28 +64,28 @@ export function DomControls(p: Props) {
 /** min width lets both groups sit side by side at the default widget size */
 const group = "min-w-[9.5rem] max-w-[20rem] flex-1 gap-[3px]";
 
-function SizeGroup({ config, patch, size, symbol, lot, onAction }: Props) {
+function SizeGroup({ lots: { lots, multiplier }, patchLots, size, market, onAction }: Props) {
   return (
     <div className={cn(group, "flex flex-col")}>
       <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-1 text-[10px] uppercase tracking-wide text-muted-foreground">
-        <LabelledNumber label="Lots" decimals={LOTS_DECIMALS} value={config.lots} onCommit={(lots) => patch({ lots })} />
+        <LabelledNumber label="Lots" decimals={LOTS_DECIMALS} value={lots} onCommit={(n) => patchLots({ lots: n })} />
         <span aria-hidden className="pb-1">
           ×
         </span>
-        <LabelledNumber label="Multiplier" decimals={lot ? stepDecimals(lot, 0) : undefined} value={config.multiplier} onCommit={(multiplier) => patch({ multiplier })} />
+        <LabelledNumber label="Multiplier" decimals={market.lot ? stepDecimals(market.lot, 0) : undefined} value={multiplier} onCommit={(n) => patchLots({ multiplier: n })} />
       </div>
       <div className="grid grid-cols-5 gap-[3px]">
         {LOT_STEPS.map((n) => (
-          <button key={n} type="button" className={stepChip} onClick={() => patch({ lots: config.lots + n })}>
+          <button key={n} type="button" className={stepChip} onClick={() => patchLots({ lots: lots + n })}>
             +{n}
           </button>
         ))}
-        <button type="button" className={stepChip} onClick={() => patch({ lots: 0 })}>
+        <button type="button" className={stepChip} onClick={() => patchLots({ lots: 0 })}>
           Clr
         </button>
       </div>
       <p className="truncate text-[10px] uppercase tracking-wide text-muted-foreground" title="Order size: lots × multiplier">
-        Lots: <span className="normal-case text-foreground">{size > 0 ? `${formatNumber(size, SIZE_DECIMALS)} ${symbol}` : "-"}</span>
+        Lots: <span className="normal-case text-foreground">{size > 0 ? `${sizeWire(size, market)} ${market.symbol}` : "-"}</span>
       </p>
       <MarketActions onAction={onAction} />
     </div>
@@ -165,7 +165,7 @@ function LabelledNumber({ label, decimals, value, onCommit }: { label: string; d
         decimals={decimals}
         value={draft}
         onChange={change}
-        className="h-[22px] w-full min-w-0 rounded-sm border border-line bg-surface px-1 text-right font-mono text-[11px] text-foreground tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-ring md:text-[11px] dark:bg-surface"
+        className="h-[22px] w-full min-w-0 rounded-sm border border-line bg-surface px-1 text-right tabular-nums text-[11px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring md:text-[11px] dark:bg-surface"
       />
     </label>
   );

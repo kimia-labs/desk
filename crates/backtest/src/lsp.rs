@@ -161,11 +161,11 @@ pub fn profile(p: &LspPaths) -> String {
 }
 
 /// Canonical path (the sandbox matches resolved paths: /tmp → /private/tmp); as-is if missing.
-fn real(p: &Path) -> PathBuf {
+pub(crate) fn real(p: &Path) -> PathBuf {
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn quote(p: &Path) -> String {
+pub(crate) fn quote(p: &Path) -> String {
     let s = p.to_string_lossy();
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }

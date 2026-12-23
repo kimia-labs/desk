@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { MarketRef } from "@/model";
-import { persistStorage } from "@/lib/persist";
+import { keepSame, persistStorage } from "@/lib/persist";
+import type { Frame } from "@/lib/windows";
 import { compactUp, findFreeSlot, trimTopGap } from "@/store/boardLayout";
 
 export type LinkColor = "none" | "red" | "blue" | "green" | "yellow";
@@ -55,7 +56,8 @@ export type WidgetType =
   | "basis"
   | "sector-moves"
   | "virtuals"
-  | "trending";
+  | "trending"
+  | "copy-trading";
 
 export type WidgetInstance = {
   id: string;
@@ -66,10 +68,21 @@ export type WidgetInstance = {
 
 export type GridItem = { i: string; x: number; y: number; w: number; h: number };
 
-export type Board = { id: string; name: string; widgets: WidgetInstance[]; layout: GridItem[] };
+export type Board = {
+  id: string;
+  name: string;
+  widgets: WidgetInstance[];
+  layout: GridItem[];
+  /** One-screen boards: this many rows fill the window, so nothing scrolls. Absent = fixed row height. */
+  fitRows?: number;
+};
+
+/** A widget in its own window: off its board, and back to its old spot when the window closes. */
+export type PoppedWidget = { widget: WidgetInstance; item: GridItem; boardId: string; frame?: Frame };
 
 type BoardsStore = {
   boards: Board[];
+  popped: PoppedWidget[];
   activeBoardId: string | null;
   linkGroups: Record<Exclude<LinkColor, "none">, MarketRef>;
   /** last clicked widget; ⌘K "jump to market" targets its link group */
@@ -89,6 +102,10 @@ type BoardsStore = {
   /** Undo for removeWidget: puts the widget back on its board at its old spot. */
   restoreWidget: (widget: WidgetInstance, item: GridItem, boardId: string) => void;
   duplicateWidget: (id: string) => void;
+  popOut: (id: string) => void;
+  /** Undo for popOut; on the open board when its own is gone. */
+  putBack: (id: string) => void;
+  setPoppedFrame: (id: string, frame: Frame) => void;
   setLinkMarket: (link: LinkColor, market: MarketRef) => void;
   focusWidget: (id: string) => void;
 };
@@ -105,14 +122,21 @@ function withoutMarketHeader(board: Board): Board {
   };
 }
 
+/** Every widget on screen: the open board's and those in their own window. */
+export const openWidgets = (s: Pick<BoardsStore, "boards" | "activeBoardId" | "popped">): WidgetInstance[] => [
+  ...(s.boards.find((b) => b.id === s.activeBoardId)?.widgets ?? []),
+  ...s.popped.map((p) => p.widget),
+];
+
 function updateActive(s: BoardsStore, fn: (b: Board) => Board): Partial<BoardsStore> {
   return { boards: s.boards.map((b) => (b.id === s.activeBoardId ? fn(b) : b)) };
 }
 
 export const useBoards = create<BoardsStore>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       boards: [],
+      popped: [],
       activeBoardId: null,
       linkGroups: {
         red: { symbol: "SOL", venue: "phoenix" },
@@ -144,7 +168,11 @@ export const useBoards = create<BoardsStore>()(
           placedWidgetId: widget.id,
         })),
       updateWidget: (id, patch) =>
-        set((s) => updateActive(s, (b) => ({ ...b, widgets: b.widgets.map((w) => (w.id === id ? { ...w, ...patch } : w)) }))),
+        set((s) =>
+          s.popped.some((p) => p.widget.id === id)
+            ? { popped: s.popped.map((p) => (p.widget.id === id ? { ...p, widget: { ...p.widget, ...patch } } : p)) }
+            : updateActive(s, (b) => ({ ...b, widgets: b.widgets.map((w) => (w.id === id ? { ...w, ...patch } : w)) })),
+        ),
       removeWidget: (id) =>
         set((s) =>
           updateActive(s, (b) => ({
@@ -181,6 +209,27 @@ export const useBoards = create<BoardsStore>()(
             placedWidgetId: copyId,
           };
         }),
+      popOut: (id) =>
+        set((s) => {
+          const board = s.boards.find((b) => b.id === s.activeBoardId);
+          const [widget, item] = [board?.widgets.find((w) => w.id === id), board?.layout.find((l) => l.i === id)];
+          if (!board || !widget || !item) return s;
+          return {
+            ...updateActive(s, (b) => ({ ...b, widgets: b.widgets.filter((w) => w.id !== id), layout: b.layout.filter((l) => l.i !== id) })),
+            popped: [...s.popped, { widget, item, boardId: board.id }],
+          };
+        }),
+      putBack: (id) => {
+        const entry = get().popped.find((p) => p.widget.id === id);
+        if (!entry) return;
+        const { boards, activeBoardId, restoreWidget } = get();
+        const home = boards.find((b) => b.id === entry.boardId) ?? boards.find((b) => b.id === activeBoardId);
+        // no board to go to: it stays popped out until there is one
+        if (!home) return;
+        restoreWidget(entry.widget, entry.item, home.id);
+        set((s) => ({ popped: s.popped.filter((p) => p.widget.id !== id) }));
+      },
+      setPoppedFrame: (id, frame) => set((s) => ({ popped: s.popped.map((p) => (p.widget.id === id ? { ...p, frame } : p)) })),
       setLinkMarket: (link, market) =>
         set((s) => (link === "none" ? s : { linkGroups: { ...s.linkGroups, [link]: market } })),
       focusWidget: (focusedWidgetId) => set({ focusedWidgetId }),
@@ -188,7 +237,12 @@ export const useBoards = create<BoardsStore>()(
     {
       name: "boards",
       storage: persistStorage,
-      partialize: (s) => ({ boards: s.boards, activeBoardId: s.activeBoardId, linkGroups: s.linkGroups }),
+      partialize: (s) => ({ boards: s.boards, popped: s.popped, activeBoardId: s.activeBoardId, linkGroups: s.linkGroups }),
+      merge: (saved, current) => {
+        const next = (saved ?? {}) as Partial<BoardsStore>;
+        const { boards, popped, linkGroups } = current;
+        return { ...current, ...next, ...keepSame({ boards, popped, linkGroups }, { boards: next.boards ?? boards, popped: next.popped ?? popped, linkGroups: next.linkGroups ?? linkGroups }) };
+      },
       // v1: market header folded into the chart's stats strip (ui-brief C0). v2: pinned coin chips removed (ui-brief-3).
       // v3: empty rows above the first widget dropped (blank strip under the top nav).
       version: 3,
@@ -206,10 +260,10 @@ export function useActiveBoard() {
   return useBoards((s) => s.boards.find((b) => b.id === s.activeBoardId) ?? null);
 }
 
-/** Link colour of a widget instance on the active board. */
+/** Link colour of a widget instance on the active board or in its own window. */
 export function useWidgetLink(id: string): LinkColor {
   return useBoards(
-    (s) => s.boards.find((b) => b.id === s.activeBoardId)?.widgets.find((w) => w.id === id)?.link ?? "none",
+    (s) => openWidgets(s).find((w) => w.id === id)?.link ?? "none",
   );
 }
 

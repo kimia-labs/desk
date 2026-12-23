@@ -201,6 +201,48 @@ fn approval_is_single_use_and_expires() {
     assert!(r.ks.confirm(Some("wrong password!")).is_err());
 }
 
+#[tokio::test]
+async fn one_password_covers_only_the_listed_orders_once() {
+    let r = FileRig::new(false);
+    r.ks.create(MAIN).unwrap();
+    let ids = || ["a", "b"].map(String::from).into();
+    assert!(
+        r.ks.confirm_orders(Some(PW), ids()).is_err(),
+        "session mode"
+    );
+    r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
+    assert!(r.ks.confirm_orders(Some("wrong password!"), ids()).is_err());
+    let order = |id: &str| r.ks.signer(MAIN).unwrap().with_order_approval(id);
+    let trade = SignPurpose::Trade;
+
+    r.ks.confirm_orders(Some(PW), ids()).unwrap();
+    assert_eq!(err(r.sign(trade)), PASSWORD_REQUIRED, "a plain trade");
+    assert!(order("c").sign(b"m", trade).await.is_err(), "not listed");
+    let a = order("a");
+    // one order may need several signatures
+    a.sign(b"m", trade).await.unwrap();
+    a.sign_many(&[b"m".to_vec()], trade).await.unwrap();
+    for sensitive in [
+        SignPurpose::Withdraw,
+        SignPurpose::Deposit,
+        SignPurpose::Approve,
+    ] {
+        assert!(a.sign(b"m", sensitive).await.is_err());
+    }
+    assert!(order("a").sign(b"m", trade).await.is_err(), "used up");
+    order("b").sign(b"m", trade).await.unwrap();
+
+    r.ks.confirm_orders(Some(PW), ids()).unwrap();
+    r.advance_secs(APPROVAL_TTL.as_secs());
+    assert!(order("a").sign(b"m", trade).await.is_err(), "expired");
+    r.ks.confirm_orders(Some(PW), ids()).unwrap();
+    r.ks.lock();
+    assert!(
+        order("a").sign(b"m", trade).await.is_err(),
+        "lock clears it"
+    );
+}
+
 #[test]
 fn phrase_and_private_key_import_and_export() {
     let r = FileRig::new(false);
@@ -280,4 +322,47 @@ fn migration_keeps_watch_only() {
     legacy.ks.migrate_into(&r.ks, PW).unwrap();
     assert_eq!(r.ks.pubkey(MAIN).unwrap(), Some(pk));
     assert!(!r.ks.can_sign(MAIN).unwrap());
+}
+
+#[test]
+fn wallets_share_a_file_but_not_keys() {
+    let r = FileRig::new(false);
+    let file = &r.file;
+    let wallet = |id: &str| Keystore::new(Box::new(file.slot(id)), Box::new(SystemClock));
+    let verifies = |pk: &Pubkey, sig: &Signature| {
+        let vk = VerifyingKey::from_bytes(&pk.0).unwrap();
+        vk.verify(b"m", &ed25519_dalek::Signature::from_bytes(&sig.0))
+            .is_ok()
+    };
+    let (first, second) = (wallet(MAIN), wallet("w2"));
+    let a = first.create(MAIN).unwrap();
+    assert!(!second.has_pubkey(MAIN).unwrap());
+    let b = second.create(MAIN).unwrap();
+    second.create(PACIFICA_AGENT).unwrap();
+    assert_eq!(file.slots(), ["w2"]);
+    let unlocked = |ks: &Keystore| {
+        ks.unlock(Some(PW)).unwrap();
+        ks.sign_blocking(MAIN, b"m", SignPurpose::Trade).unwrap()
+    };
+    assert!(verifies(&a, &unlocked(&first)));
+    assert!(verifies(&b, &unlocked(&second)));
+    second.delete(PACIFICA_AGENT).unwrap();
+    second.delete(MAIN).unwrap();
+    assert_eq!(first.pubkey(MAIN).unwrap(), Some(a));
+    assert!(file.slots().is_empty() && !file.is_empty());
+}
+
+#[test]
+fn keys_stored_at_the_same_time_are_all_kept() {
+    let r = FileRig::new(false);
+    let file = &r.file;
+    std::thread::scope(|s| {
+        for n in 2..10 {
+            let ks = Keystore::new(Box::new(file.slot(&format!("w{n}"))), Box::new(SystemClock));
+            s.spawn(move || ks.create(MAIN).unwrap());
+        }
+    });
+    let mut r = r;
+    r.reopen();
+    assert_eq!(r.file.slots().len(), 8);
 }

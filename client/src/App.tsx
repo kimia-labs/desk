@@ -1,101 +1,58 @@
 import { useCallback, useEffect, useState } from "react";
 import { MotionConfig } from "motion/react";
-import { toast } from "sonner";
-import { Toaster } from "@/components/ui/sonner";
+import { DeskToaster } from "@/components/DeskToaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Board } from "@/board/Board";
-import { createDefaultBoard } from "@/board/defaultBoard";
-import { startData } from "@/data/connect";
-import { attachSession } from "@/store/session";
-import { toErrorDto, type DataSourceKind } from "@/data/source";
+import { WidgetError } from "@/board/WidgetStates";
+import { seedFirstBoard } from "@/board/presets";
 import { useBoards } from "@/store/boards";
 import { usePairWatch } from "@/store/pairs";
-import { useSettings } from "@/store/settings";
+import { useAccount } from "@/store/account";
 import { useUi } from "@/store/ui";
 import { TopNav } from "@/shell/TopNav";
+import { useDeskData } from "@/shell/useDeskData";
+import { usePopouts } from "@/shell/usePopouts";
 import { useShortcuts } from "@/shell/useShortcuts";
+import { Watchdogs } from "@/shell/Watchdogs";
 import { TradingHotkeyConfirm } from "@/shell/tradingHotkeys";
 import { CommandPalette } from "@/overlays/CommandPalette";
 import { Onboarding } from "@/overlays/Onboarding";
 import { SettingsModal } from "@/overlays/settings/SettingsModal";
+import { SwitchWalletDialog } from "@/overlays/SwitchWalletDialog";
 import { FundsDialog } from "@/overlays/FundsDialog";
+import { SendDialog } from "@/overlays/SendDialog";
 import { SensitiveConfirmDialog } from "@/overlays/touchId/SensitiveConfirmDialog";
+import { GuideStrip } from "@/shell/GuideStrip";
 import { MigrationBanner } from "@/shell/MigrationBanner";
+import { ServerDownBanner } from "@/shell/ServerDownBanner";
 import { UnlockDialog } from "@/overlays/touchId/UnlockDialog";
 import { useSessionActivity } from "@/lib/useSessionActivity";
 import { WidgetPalette } from "@/overlays/WidgetPalette";
 import { PortfolioPage } from "@/pages/portfolio";
 
-/** First run: give the user an editable copy of the Default board. */
-function seedDefaultBoard() {
-  const { boards, addBoard } = useBoards.getState();
-  if (boards.length === 0) addBoard(createDefaultBoard());
-}
-
 const showBoard = () => useUi.getState().set({ view: "board" });
 
 export default function App() {
+  const { isDataReady, error, retry } = useDeskData();
   const [closingBoardId, setClosingBoardId] = useState<string | null>(null);
   const closingBoard = useBoards((s) => s.boards.find((b) => b.id === closingBoardId));
   const requestCloseBoard = useCallback((id: string) => setClosingBoardId(id), []);
   useShortcuts(requestCloseBoard);
   useSessionActivity();
   usePairWatch();
+  usePopouts();
 
   useEffect(() => {
-    let stop: (() => void) | undefined;
-    let alive = true;
-    let started = false;
-    // once per run: hasHydrated() and onFinishHydration can both fire
-    const start = () => {
-      if (started) return;
-      started = true;
-      const boot = (kind: DataSourceKind): Promise<void> =>
-        startData(kind, useSettings.getState().serverUrl).then((stopData) => {
-          const detachSession = attachSession();
-          const stopAll = () => {
-            detachSession();
-            stopData();
-          };
-          if (alive) stop = stopAll;
-          else stopAll();
-        });
-      void boot(useSettings.getState().dataSource).catch((e) => {
-        toast.error(`Data source failed: ${toErrorDto(e).message}`);
-        // Server / Rust unreachable: fall back to mock for this session only (not saved, so the
-        // next launch tries the chosen source again)
-        if (useSettings.getState().dataSource === "mock") return;
-        return boot("mock");
-      });
-    };
-    // dataSource is persisted (async in Tauri): read it only after hydration
-    if (useSettings.persist.hasHydrated()) start();
-    const off = useSettings.persist.onFinishHydration(start);
-    return () => {
-      alive = false;
-      off();
-      stop?.();
-    };
-  }, []);
-
-  const compact = useSettings((s) => s.compact);
-  const colorblind = useSettings((s) => s.colorblind);
-  useEffect(() => {
-    const root = document.documentElement.dataset;
-    root.density = compact ? "compact" : "comfortable";
-    root.palette = colorblind ? "cb" : "default";
-  }, [compact, colorblind]);
-
-  useEffect(() => {
-    if (useBoards.persist.hasHydrated()) seedDefaultBoard();
-    return useBoards.persist.onFinishHydration(seedDefaultBoard);
+    if (useBoards.persist.hasHydrated()) seedFirstBoard();
+    return useBoards.persist.onFinishHydration(seedFirstBoard);
   }, []);
 
   // any board switch (tabs, ⌘1-9, ⌘K, new board) leaves the Portfolio page
   useEffect(() => useBoards.subscribe((s, prev) => void (s.activeBoardId !== prev.activeBoardId && showBoard())), []);
 
   const view = useUi((s) => s.view);
+  const walletEpoch = useAccount((s) => s.walletEpoch);
 
   return (
     <MotionConfig reducedMotion="user">
@@ -107,9 +64,16 @@ export default function App() {
             <TopNav onCloseBoard={requestCloseBoard} />
           </div>
           <MigrationBanner />
+          <ServerDownBanner />
+          <GuideStrip />
           <div className="min-h-0 flex-1 px-2 pb-2">
             <div className="flex h-full min-w-0 flex-col overflow-hidden rounded-window bg-surface p-2">
-              {view === "portfolio" ? <PortfolioPage onBack={showBoard} /> : <Board />}
+              {error !== undefined ? (
+                <WidgetError
+                  message={`Desk couldn't start: ${error}. No prices or balances are shown. Your open orders and positions are still on the venue.`}
+                  onRetry={retry}
+                />
+              ) : view === "portfolio" ? <PortfolioPage key={walletEpoch} onBack={showBoard} /> : <Board key={walletEpoch} />}
             </div>
           </div>
         </div>
@@ -118,11 +82,14 @@ export default function App() {
         <WidgetPalette />
         <SettingsModal />
         <FundsDialog />
+        <SendDialog />
+        <SwitchWalletDialog />
         <Onboarding />
         <SensitiveConfirmDialog />
         <UnlockDialog />
         <TradingHotkeyConfirm />
-        <Toaster position="bottom-right" duration={4000} />
+        {isDataReady && <Watchdogs />}
+        <DeskToaster />
         <ConfirmDialog
           open={!!closingBoard}
           onOpenChange={(open) => !open && setClosingBoardId(null)}

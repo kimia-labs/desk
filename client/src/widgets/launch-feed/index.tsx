@@ -1,3 +1,6 @@
+import { QuickBuyButton } from "@/components/QuickBuyButton";
+import { QuickBuyRow } from "@/overlays/settings/sections/QuickBuyRow";
+import { TokenIcon } from "@/components/TokenIcon";
 import { useReducer, useState } from "react";
 import { Toggle } from "@/components/ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -65,17 +68,18 @@ function View({ id, config }: { id: string; config: Filter }) {
       {body() ?? (
         <ul className="min-h-0 flex-1 overflow-y-auto">
           {rows.map((r) => (
-            <li key={r.mint}>
+            <li key={r.mint} className="flex items-center pr-2 hover:bg-panel-2">
               <button
                 type="button"
                 disabled={link === "none"}
                 onClick={() => link !== "none" && useBoards.getState().setLinkMarket(link, { venue: "solana", symbol: r.mint })}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-panel-2 disabled:cursor-default"
+                className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left disabled:cursor-default"
               >
-                <span className="min-w-0 flex-1 truncate font-medium">{r.symbol ?? r.mint.slice(0, 6)}</span>
+                <span className="min-w-0 flex-1 truncate font-medium"><TokenIcon mint={r.mint} symbol={r.symbol ?? r.mint} />{r.symbol ?? r.mint.slice(0, 6)}</span>
                 <span className="rounded bg-panel-2 px-1.5 text-[10px] text-muted-foreground">{LAUNCHPADS[r.dex!]}</span>
-                <span className="w-[5ch] text-right font-mono text-muted-foreground tabular-nums">{formatTimeAgo(r.at * 1000, now)}</span>
+                <span className="w-[5ch] text-right tabular-nums text-muted-foreground">{formatTimeAgo(r.at * 1000, now)}</span>
               </button>
+              <QuickBuyButton mint={r.mint} ticker={r.symbol ?? r.mint.slice(0, 6)} />
             </li>
           ))}
         </ul>
@@ -85,7 +89,12 @@ function View({ id, config }: { id: string; config: Filter }) {
 }
 
 function Settings(_: { config: Filter; onChange: (c: Filter) => void }) {
-  return <p className="text-[12px] text-muted-foreground">Row click opens the token in the linked group.</p>;
+  return (
+    <>
+      <p className="text-[12px] text-muted-foreground">Row click opens the token in the linked group.</p>
+      <QuickBuyRow isStacked />
+    </>
+  );
 }
 
 const launchFeed: WidgetModule<Filter> = {

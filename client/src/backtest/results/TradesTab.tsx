@@ -3,10 +3,11 @@ import { Vela, type TimelineMark } from "@luxalgo/vela";
 import type { BacktestResult, BtStats, BtTrade, RunSpec } from "@/gen";
 import { formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { NEG, NEUTRAL_400, POS, UP, WARN } from "@/widgets/chart/colors";
+import { NEG, MUTED, POS, UP, WARN } from "@/widgets/chart/colors";
 import { PROVIDER, deskProvider, toSymbol } from "@/widgets/chart/provider";
 import { TIMEFRAMES } from "@/widgets/chart/chartConfig";
 import { INTERVAL_S, marketShort, outcomeOf } from "../math";
+import { MarketLogo } from "../MarketLogo";
 import { useBacktest } from "../useBacktest";
 import { Card } from "./Card";
 
@@ -14,7 +15,14 @@ import { Card } from "./Card";
 export function TradesTab({ spec, result }: { spec: RunSpec; result: BacktestResult }) {
   return (
     <>
-      <Card title={marketShort(spec.markets[0])} caption={`${result.trades.length} trades marked`}>
+      <Card
+        title={
+          <span className="flex items-center gap-2">
+            <MarketLogo id={spec.markets[0]} size={18} withVenue /> {marketShort(spec.markets[0])}
+          </span>
+        }
+        caption={`${result.trades.length} trades marked`}
+      >
         <TradesChart spec={spec} trades={result.trades} />
       </Card>
       <Card title="Stats">
@@ -30,9 +38,9 @@ export function TradesTab({ spec, result }: { spec: RunSpec; result: BacktestRes
 
 // ---------- chart ----------
 
-const LINE = "#404040";
-const FONT = '"Manrope Variable", system-ui, sans-serif';
-const THEME = { background: "#262626" /* panel, as the desk chart */, textColor: NEUTRAL_400, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
+const LINE = "#353637";
+const FONT = '"Figtree Variable", system-ui, sans-serif';
+const THEME = { background: "#212223" /* panel, as the desk chart */, textColor: MUTED, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
 const GROUP = "trades";
 const timeframeOf = (interval: string) => TIMEFRAMES.find((t) => t.label.toLowerCase() === interval.toLowerCase())?.value ?? "60";
 
@@ -68,7 +76,7 @@ const barsFor = (spec: RunSpec) => Math.min(Math.ceil((spec.to - spec.from) / ((
 
 const outcomeColor = (t: BtTrade) => {
   const out = outcomeOf(t);
-  return out === "liquidated" ? WARN : out === "open" ? NEUTRAL_400 : t.pnl > 0 ? POS : NEG;
+  return out === "liquidated" ? WARN : out === "open" ? MUTED : t.pnl > 0 ? POS : NEG;
 };
 
 /** Entry → exit at the fill prices, coloured by outcome; locked so the user can't drag them. */
@@ -145,7 +153,7 @@ function StatsGrid({ stats: s }: { stats: BtStats }) {
       {items.map(([label, value, sign]) => (
         <div key={label}>
           <dt className="text-[11px] text-faint">{label}</dt>
-          <dd className={cn("font-mono text-[14px]", sign === undefined || sign === null || sign === 0 ? "text-foreground" : sign > 0 ? "text-pos" : "text-neg")}>{value}</dd>
+          <dd className={cn("tabular-nums text-[14px]", sign === undefined || sign === null || sign === 0 ? "text-foreground" : sign > 0 ? "text-pos" : "text-neg")}>{value}</dd>
         </div>
       ))}
     </dl>
@@ -173,7 +181,7 @@ function TradesTable({ trades }: { trades: BtTrade[] }) {
             <th className="px-1 py-1 text-right font-normal">Funding</th>
           </tr>
         </thead>
-        <tbody className="font-mono">
+        <tbody className="tabular-nums">
           {rows.map((t, i) => (
             <tr key={i} className="border-t border-line align-top">
               <td className={cn("px-1 py-1.5 font-sans", t.side === "long" ? "text-pos" : "text-neg")}>

@@ -30,6 +30,8 @@ const PING_EVERY: Duration = Duration::from_secs(15);
 const STALE_AFTER: Duration = Duration::from_secs(20);
 const DEAD_AFTER: Duration = Duration::from_secs(60);
 const ACCOUNT_MIN_GAP: Duration = Duration::from_secs(3);
+/// An account known to have changed but still unread after this can't be shown as live.
+const ACCOUNT_STALE_AFTER: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 15 });
 const ACCOUNT_RECONCILE: Duration = Duration::from_secs(60);
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
@@ -38,9 +40,15 @@ const HEALTHY_FOR: Duration = Duration::from_secs(30);
 const ACCOUNT_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Min gap between market-meta loads kicked by books with unknown units.
 const META_MIN_GAP: Duration = Duration::from_secs(10);
+/// Under the 90 s after which an unused RPC connection is dropped.
+const WARM_EVERY: Duration = Duration::from_secs(60);
 
 type AccountFetch<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Vec<Result<desk_model::VenueAccount>>> + Send + 'a>,
+    Box<
+        dyn std::future::Future<Output = Vec<(Pubkey, Result<desk_model::VenueAccount>)>>
+            + Send
+            + 'a,
+    >,
 >;
 type MetaFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
 
@@ -399,6 +407,8 @@ async fn session(
     // Account refresh bookkeeping: owners needing a REST re-read, and when we last read.
     let mut dirty: HashSet<Pubkey> = want.owners.clone();
     let mut last_account = Instant::now() - ACCOUNT_RECONCILE;
+    // When the read that hasn't succeeded yet was first tried.
+    let mut unread_since: Option<Instant> = None;
     // Runs concurrently with the socket so slow/429'd REST never stalls WS reads.
     let mut fetching: Option<AccountFetch<'_>> = None;
     // Single-flight meta load; books drop until units cached.
@@ -407,6 +417,8 @@ async fn session(
     let mut last_meta: Option<Instant> = None;
     // Single-flight 24h high/low refresh, one symbol at a time.
     let mut hilo_fetch: Option<MetaFetch<'_>> = None;
+    let mut warming: Option<MetaFetch<'_>> = None;
+    let mut last_warm: Option<Instant> = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
@@ -449,23 +461,30 @@ async fn session(
             _ = tick.tick() => {
                 let idle = last_msg.elapsed();
                 if idle > DEAD_AFTER { return Exit::Reconnect; }
-                if idle > STALE_AFTER && !stale {
-                    stale = true;
-                    emit!(status(VenueStatus::Stale));
+                // prices flowing says nothing about the account, which is read over REST
+                let now_stale = idle > STALE_AFTER
+                    || !want.owners.is_empty() && unread_since.is_some_and(|t| t.elapsed() > ACCOUNT_STALE_AFTER);
+                if healthy && std::mem::replace(&mut stale, now_stale) != now_stale {
+                    emit!(status(if now_stale { VenueStatus::Stale } else { VenueStatus::Ok }));
                 }
                 if last_account.elapsed() >= ACCOUNT_RECONCILE {
                     dirty.extend(want.owners.iter().copied());
+                }
+                if !want.owners.is_empty() && warming.is_none() && last_warm.is_none_or(|t| t.elapsed() >= WARM_EVERY) {
+                    last_warm = Some(Instant::now());
+                    warming = Some(Box::pin(async { px.rpc.warm().await; Ok(()) }));
                 }
                 if hilo_fetch.is_none() && let Some(sym) = px.hilo.stale(&want.tickers) {
                     hilo_fetch = Some(Box::pin(background(px.refresh_hilo(sym))));
                 }
                 if fetching.is_none() && !dirty.is_empty() && last_account.elapsed() >= ACCOUNT_MIN_GAP {
                     last_account = Instant::now();
+                    unread_since.get_or_insert(last_account);
                     let owners: Vec<Pubkey> = std::mem::take(&mut dirty).into_iter().filter(|o| want.owners.contains(o)).collect();
                     fetching = Some(Box::pin(async move {
                         let mut out = Vec::with_capacity(owners.len());
                         for o in owners {
-                            out.push(tokio::time::timeout(ACCOUNT_FETCH_TIMEOUT, px.fetch_account(&o)).await.unwrap_or(Err(Error::Timeout)));
+                            out.push((o, tokio::time::timeout(ACCOUNT_FETCH_TIMEOUT, px.fetch_account(&o)).await.unwrap_or(Err(Error::Timeout))));
                         }
                         out
                     }));
@@ -479,22 +498,27 @@ async fn session(
                 hilo_fetch = None;
                 if let Err(e) = r { tracing::debug!(%e, "phoenix 24h high/low load failed"); }
             }
+            _ = async { warming.as_mut().expect("guarded").await }, if warming.is_some() => warming = None,
             accounts = async { fetching.as_mut().expect("guarded").await }, if fetching.is_some() => {
                 fetching = None;
-                for r in accounts {
+                let mut failed = false;
+                for (owner, r) in accounts {
                     match r {
                         Ok(a) => emit!(Event::Account(a)),
                         Err(Error::NotOnboarded) => {}
-                        Err(e) => tracing::warn!(%e, "phoenix account refresh failed"),
+                        Err(e) => {
+                            tracing::warn!(%e, "phoenix account refresh failed; retrying");
+                            failed = true;
+                            dirty.insert(owner);
+                        }
                     }
                 }
+                if !failed { unread_since = None; }
             }
             m = stream.next() => {
                 let Some(Ok(m)) = m else { return Exit::Reconnect; };
                 last_msg = Instant::now();
-                if !healthy || stale {
-                    healthy = true;
-                    stale = false;
+                if !std::mem::replace(&mut healthy, true) {
                     emit!(status(VenueStatus::Ok));
                 }
                 let text = match m {
@@ -545,6 +569,15 @@ fn handle(
             }
             let now = now_ms();
             let book = book_to_model(&bids, &asks, &u, now);
+            let best =
+                |side: &[desk_model::Level]| side.first().and_then(|l| u.f64_to_ticks(l.price));
+            let top = crate::Top {
+                bid: best(&book.bids),
+                ask: best(&book.asks),
+                slot,
+                at: std::time::Instant::now(),
+            };
+            px.tops().insert(coin.clone(), top);
             let ticker = want
                 .tickers
                 .contains(&coin)
@@ -822,6 +855,56 @@ mod tests {
             _ = run(&px, srx, tx) => panic!("run exited"),
             r = tokio::time::timeout(Duration::from_secs(4), count) => r.expect("ticker stream stalled behind account REST"),
         }
+    }
+
+    /// A failed account read is tried again soon, and meanwhile the account must not look live.
+    #[tokio::test]
+    async fn a_failed_account_read_is_retried_and_turns_stale() {
+        let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", api.local_addr().unwrap());
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = reads.clone();
+        tokio::spawn(async move {
+            loop {
+                drop(api.accept().await);
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            while ws.send(Message::Text("{}".into())).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let px = Phoenix::new(crate::Config {
+            ws_url: format!("ws://{addr}"),
+            api_url,
+            ..Default::default()
+        });
+        let (_keep, srx) = watch::channel(vec![Subscription::Account {
+            owner: Pubkey([2; 32]),
+        }]);
+        let (tx, mut rx) = mpsc::channel(64);
+        let stale = async {
+            loop {
+                if let Some(Event::Status { status, .. }) = rx.recv().await
+                    && status == VenueStatus::Stale
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = run(&px, srx, tx) => panic!("run exited"),
+            r = tokio::time::timeout(Duration::from_secs(12), stale) => r.expect("never stale"),
+        }
+        assert!(
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "retried"
+        );
     }
 
     /// Meta REST hangs; a burst of books must start at most one load and not stall the socket.

@@ -1,4 +1,4 @@
-import { VenueLogo } from "@/components/market";
+import { CoinIcon, VenueLogo } from "@/components/market";
 import { FeedGate, WalletGate } from "@/board/WidgetStates";
 import { formatNumber, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -11,7 +11,7 @@ import { closestToLiquidation, liqHealth, marginUsagePct, usageHealth, type Heal
 
 type Config = Record<string, never>;
 
-const MARGIN_VENUES: Venue[] = ["pacifica", "phoenix"];
+const MARGIN_VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid"];
 const MASK = "••••";
 const HEALTH_TEXT: Record<Health, string> = { ok: "text-pos", warn: "text-warn", danger: "text-neg" };
 const HEALTH_BAR: Record<Health, string> = { ok: "bg-pos", warn: "bg-warn", danger: "bg-neg" };
@@ -41,7 +41,7 @@ function VenueMargin({ account }: { account: VenueAccount }) {
       <div className="flex items-center gap-2">
         <VenueLogo venue={account.venue} />
         <span className="font-medium">{VENUE_LABEL[account.venue]}</span>
-        <span className="ml-auto font-mono font-medium tabular-nums">{money(account.equityUsd)}</span>
+        <span className="ml-auto tabular-nums font-medium">{money(account.equityUsd)}</span>
       </div>
       <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1">
         <Stat label="Margin used" value={money(account.marginUsedUsd)} />
@@ -59,7 +59,7 @@ function UsageBar({ venue, pct }: { venue: Venue; pct: number | null }) {
     <div className="mt-2 flex flex-col gap-1">
       <div className="flex justify-between">
         <span className="text-muted-foreground">Margin usage</span>
-        <span className={cn("font-mono tabular-nums", HEALTH_TEXT[health])}>{pct === null ? "—" : `${formatNumber(pct, 1)}%`}</span>
+        <span className={cn("tabular-nums", HEALTH_TEXT[health])}>{pct === null ? "—" : `${formatNumber(pct, 1)}%`}</span>
       </div>
       <div
         role="meter"
@@ -86,9 +86,9 @@ function LiquidationRisk({ account }: { account: VenueAccount }) {
   return (
     <div className="mt-2 flex justify-between">
       <span className="text-muted-foreground">
-        Closest to liq: <span className="text-foreground">{name}</span> <span className="capitalize">{position.side}</span>
+        Closest to liq: <CoinIcon symbol={position.symbol} size={14} className="mr-1 inline-flex align-middle" /><span className="text-foreground">{name}</span> <span className="capitalize">{position.side}</span>
       </span>
-      <span className={cn("font-mono tabular-nums", HEALTH_TEXT[liqHealth(distance)])}>{formatNumber(distance * 100, 1)}% away</span>
+      <span className={cn("tabular-nums", HEALTH_TEXT[liqHealth(distance)])}>{formatNumber(distance * 100, 1)}% away</span>
     </div>
   );
 }
@@ -97,7 +97,7 @@ function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex justify-between">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="font-mono tabular-nums">{value}</dd>
+      <dd className="tabular-nums">{value}</dd>
     </div>
   );
 }

@@ -47,11 +47,12 @@ import basis from "@/widgets/basis";
 import sectorMoves from "@/widgets/sector-moves";
 import virtuals from "@/widgets/virtuals";
 import trending from "@/widgets/trending";
+import copyTrading from "@/widgets/copy-trading";
 
 const MODULES: AnyWidgetModule[] = [
   ...[marketHeader, chart, orderbook, watchlist, positions, balances, orderTicket, algos, news, eventCard, openOrders, eventExplorer, calendar],
   ...[funding, fundingArb, oi, screener, fills, trades, liquidations, dom, market, aggr, tickers, margin, activity, complexOrders, cli],
-  ...[tokenSafety, riskOverview, bestPrice, whaleAlerts, buySellPressure, launchFeed, graduationRadar, holders, smartMoney, walletTracker, liquidationWatch, alerts, lpPlanner, lpPositions, rwaPremium, basis, sectorMoves, virtuals, trending],
+  ...[tokenSafety, riskOverview, bestPrice, whaleAlerts, buySellPressure, launchFeed, graduationRadar, holders, smartMoney, walletTracker, liquidationWatch, alerts, lpPlanner, lpPositions, rwaPremium, basis, sectorMoves, virtuals, trending, copyTrading],
 ];
 
 /** type → module. Types without one show "Coming soon" in the palette. */
@@ -63,6 +64,7 @@ export const CATALOG: { type: WidgetType; title: string; group: WidgetGroup; blu
   { type: "complex-orders", title: "Complex orders", group: "Place trades", blurb: "Bracket entry, OCO exit (TP/SL)" },
   { type: "dom", title: "DOM", group: "Place trades", blurb: "Price ladder, click to place" },
   { type: "algos", title: "Algos", group: "Place trades", blurb: "TWAP, Chase, Swarm: pause, resume, cancel" },
+  { type: "copy-trading", title: "Copy trading", group: "Place trades", blurb: "Repeat a wallet's trades within hard limits" },
   { type: "chart", title: "Chart", group: "Market data", blurb: "Candles, volume, indicators" },
   { type: "orderbook", title: "Orderbook", group: "Market data", blurb: "Per venue or merged ladder" },
   { type: "trades", title: "Trades tape", group: "Market data", blurb: "Recent fills" },

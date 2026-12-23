@@ -6,7 +6,7 @@ import { runCli, type CliContext } from "@/lib/cli/run";
 import { cn } from "@/lib/utils";
 import type { Market, MarketRef } from "@/model";
 import { useCli } from "@/store/cli";
-import { findMarket } from "@/store/market";
+import { findMarket, spotTicker } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
 
 type Config = { market?: MarketRef };
@@ -51,9 +51,10 @@ function Cli({ market }: { market: Market }) {
   const [browsing, setBrowsing] = useState<number | null>(null);
   const [answer, setAnswer] = useState<((yes: boolean) => void) | null>(null);
   const nextId = useRef(0);
-  const logEnd = useRef<HTMLDivElement>(null);
+  const logBox = useRef<HTMLDivElement>(null);
 
-  useEffect(() => logEnd.current?.scrollIntoView({ block: "end" }), [log]);
+  // not scrollIntoView: it also scrolls the board, and newer Chrome returns a promise from it
+  useEffect(() => void logBox.current?.scrollTo(0, logBox.current.scrollHeight), [log]);
   // an unanswered review would hold the CLI's in-flight lock forever
   useEffect(() => () => answer?.(false), [answer]);
 
@@ -113,18 +114,17 @@ function Cli({ market }: { market: Market }) {
 
   return (
     <div className="flex h-full flex-col font-mono text-[12px]">
-      <div role="log" aria-label="CLI output" className="min-h-0 flex-1 overflow-auto px-3 py-2">
+      <div ref={logBox} role="log" aria-label="CLI output" className="min-h-0 flex-1 overflow-auto px-3 py-2">
         {log.map((entry) => (
           <p key={entry.id} className={cn("whitespace-pre-wrap break-words", ENTRY_TONE[entry.kind])}>
             {entry.kind === "input" ? `> ${entry.text}` : entry.text}
           </p>
         ))}
-        <div ref={logEnd} />
       </div>
       <form onSubmit={submit} className="border-t border-line px-3 py-2">
         <label className="flex items-center gap-2">
           <span className="text-muted-foreground" aria-hidden>
-            {market.symbol} &gt;
+            {market.kind === "spot" ? spotTicker(market) : market.symbol} &gt;
           </span>
           <input
             value={input}

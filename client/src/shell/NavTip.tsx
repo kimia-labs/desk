@@ -6,7 +6,7 @@ export function NavTip({ label, keys, children }: { label: string; keys?: string
     <Tooltip>
       <TooltipTrigger asChild>{children}</TooltipTrigger>
       <TooltipContent>
-        {label} {keys && <kbd className="font-mono">{keys}</kbd>}
+        {label} {keys && <kbd className="tabular-nums">{keys}</kbd>}
       </TooltipContent>
     </Tooltip>
   );

@@ -36,3 +36,13 @@ pub enum Error {
     #[error("{0}")]
     Other(String),
 }
+
+impl Error {
+    /// An account history with more rows than Desk reads in one go.
+    pub fn too_long(what: &str) -> Self {
+        Self::Rejected {
+            code: "too_long".into(),
+            message: format!("{what}: too many rows to read"),
+        }
+    }
+}

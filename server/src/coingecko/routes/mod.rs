@@ -2,7 +2,7 @@
 //! its slice lands. Path params are validated before any upstream call.
 
 mod deriv;
-mod graduating;
+pub(super) mod graduating;
 mod holders;
 pub(super) mod launch;
 mod news;
@@ -23,19 +23,23 @@ use axum::Router;
 use axum::extract::Query;
 use axum::extract::rejection::QueryRejection;
 use axum::http::StatusCode;
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::routing::get;
 use desk_model::{Error, Result};
 use desk_wire::{ErrorDto, ErrorKind};
 use serde::Serialize;
-use serde_json::Value;
 use sqlx::PgPool;
 
 use super::CoinGecko;
+use crate::cache::Old;
 use crate::gateway::ApiError;
 
 type Cg = Option<Arc<CoinGecko>>;
 type Q<T> = std::result::Result<Query<T>, QueryRejection>;
-type Reply = std::result::Result<Json<Value>, ApiError>;
+type Reply = std::result::Result<Response, ApiError>;
+/// Age in seconds of an answer from before the credits ran out, with `Retry-After` for when they
+/// are back; absent on a current one.
+pub const OLD_HEADER: &str = "x-desk-old";
 
 pub fn router<S: Clone + Send + Sync + 'static>(cg: Cg, db: Option<PgPool>) -> Router<S> {
     Router::new()
@@ -95,18 +99,30 @@ async fn cached<T: Serialize>(
     key: String,
     fetch: impl Future<Output = Result<T>>,
 ) -> Reply {
-    let value = cg
+    let (value, old) = cg
         .replies
-        .get_or_fetch(key, || async {
+        .get_or_old(key, || async {
             serde_json::to_value(fetch.await?).map_err(|e| Error::Decode(e.to_string()))
         })
         .await?;
-    Ok(Json(value))
+    Ok(answer(value, old))
+}
+
+fn answer(body: impl Serialize, old: Option<Old>) -> Response {
+    let headers = old.map(|o| {
+        [
+            (OLD_HEADER, o.age.as_secs().to_string()),
+            ("retry-after", o.retry_after.as_secs().to_string()),
+        ]
+    });
+    (headers.map(AppendHeaders), Json(body)).into_response()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
     use crate::coingecko::fake::{Fake, Reply as Upstream};
     use crate::coingecko::tests::cg;
 
@@ -153,6 +169,29 @@ mod tests {
             assert_eq!(status, 400, "{path}");
         }
         assert!(fake.uris().is_empty(), "{:?}", fake.uris());
+    }
+
+    #[tokio::test]
+    async fn old_answers_say_so_when_the_credits_are_out() {
+        let fake = Fake::start().await;
+        let path = format!("/onchain/networks/solana/tokens/{MINT}/pools");
+        let limited = Upstream::status(429, serde_json::json!({})).retry_after(3_600);
+        fake.reply(&path, [Upstream::fixture("token_pools"), limited]);
+        let cg = cg(&fake.url);
+        let url = format!(
+            "{}/v1/cg/tokens/{MINT}/pools",
+            serve(Some(cg.clone())).await
+        );
+        let fresh = reqwest::get(&url).await.unwrap();
+        assert!(fresh.headers().get(OLD_HEADER).is_none());
+        let body: Value = fresh.json().await.unwrap();
+
+        cg.replies.expire_all();
+        let old = reqwest::get(&url).await.unwrap();
+        assert_eq!(old.status(), 200);
+        assert_eq!(old.headers()[OLD_HEADER], "0");
+        assert_eq!(old.headers()["retry-after"], "3600");
+        assert_eq!(old.json::<Value>().await.unwrap(), body);
     }
 
     #[tokio::test]

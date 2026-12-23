@@ -31,7 +31,11 @@ enum Answer {
     /// Fills this fraction of the request.
     Fill(f64),
     Reject,
+    /// The answer is lost; this fraction of it filled.
     Unknown,
+    Lost(f64),
+    /// Accepted, nothing filled yet.
+    Pending,
 }
 
 struct Fake {
@@ -44,6 +48,8 @@ struct Fake {
     payments: Option<Vec<FundingPayment>>,
     history: Option<Vec<FundingRate>>,
     funding: f64,
+    /// Net position: longs positive.
+    net: Mutex<f64>,
 }
 
 impl Fake {
@@ -57,6 +63,7 @@ impl Fake {
             payments: None,
             history: None,
             funding: 0.0,
+            net: Mutex::default(),
         }
     }
     fn answer(self, a: &[Answer]) -> Self {
@@ -82,6 +89,29 @@ fn result(req: &OrderRequest, filled: f64) -> OrderResult {
         tx_signature: None,
         message: None,
     }
+}
+
+fn position(venue: VenueId, net: f64) -> Vec<Position> {
+    let is_spot = venue == VenueId::Solana;
+    let p = Position {
+        venue,
+        kind: MarketKind::Perp,
+        symbol: if is_spot { WSOL } else { "SOL" }.into(),
+        side: if net > 0.0 { Side::Long } else { Side::Short },
+        size: net.abs(),
+        entry: 100.0,
+        mark: 100.0,
+        u_pnl: 0.0,
+        margin: 0.0,
+        liq_px: None,
+        equity_usd: 0.0,
+        claimable: None,
+        position_pubkey: None,
+        take_profit: None,
+        stop_loss: None,
+        margin_mode: None,
+    };
+    if net.abs() < 1e-9 { vec![] } else { vec![p] }
 }
 
 #[async_trait]
@@ -134,11 +164,14 @@ impl Venue for Fake {
             status: VenueStatus::Ok,
             equity_usd: available_usd,
             u_pnl: 0.0,
-            positions: vec![],
+            positions: position(self.id, *self.net.lock().unwrap()),
             open_orders: vec![],
             collateral_usd: None,
             available_usd: Some(available_usd),
             margin_used_usd: None,
+            balances: vec![],
+            pools: vec![],
+            twaps: vec![],
         })
     }
     async fn funding_payments(&self, _: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
@@ -168,6 +201,14 @@ impl Venue for Fake {
         self.sent.lock().unwrap().push(req.clone());
         let Size::Base(size) = req.size else { panic!() };
         let size = float(size);
+        let fills = |f: f64| {
+            let sign = if req.side == OrderSide::Buy {
+                1.0
+            } else {
+                -1.0
+            };
+            *self.net.lock().unwrap() += sign * size * f;
+        };
         match self
             .answers
             .lock()
@@ -175,7 +216,18 @@ impl Venue for Fake {
             .pop_front()
             .unwrap_or(Answer::Fill(1.0))
         {
-            Answer::Fill(f) => Ok(result(req, size * f)),
+            Answer::Fill(f) => {
+                fills(f);
+                Ok(result(req, size * f))
+            }
+            Answer::Lost(f) => {
+                fills(f);
+                Err(Error::Unknown("timeout".into()))
+            }
+            Answer::Pending => Ok(OrderResult {
+                status: OrderStatus::Pending,
+                ..result(req, 0.0)
+            }),
             Answer::Reject => Err(Error::Rejected {
                 code: "margin".into(),
                 message: "insufficient margin".into(),
@@ -283,14 +335,14 @@ fn sizes(s: &PairState) -> (Decimal, Decimal) {
     (s.long.size, s.short.size)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn prepare_rounds_to_the_coarser_lot() {
     let (x, l, s) = venues(&[], &[]);
     assert_eq!(prepare(&spec("1.2345"), &x).await.unwrap(), d("1.23"));
     assert!(l.sent().is_empty() && s.sent().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn prepare_refusals_send_nothing() {
     type Tweak = fn(&mut PairExec, &mut PairSpec);
     let cases: [(Tweak, &str); 8] = [
@@ -313,7 +365,7 @@ async fn prepare_refusals_send_nothing() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn prepare_checks_free_margin_and_accounts() {
     let mut poor = Fake::new(VenueId::Phoenix);
     poor.available = Some(10.0); // short sells at the 99.9 bid: 19.98 margin + 0.04 fee
@@ -337,7 +389,7 @@ fn aliases_match_both_ways_only() {
     assert!(!same_coin("SKHYNIX", "SKHY") && !same_coin("XAU", "SILVER"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn both_legs_fill_and_open() {
     let (x, l, s) = venues(&[], &[]);
     let (p, seen) = run_open(&x).await;
@@ -357,7 +409,7 @@ async fn both_legs_fill_and_open() {
     assert_ne!(lo.client_id, so.client_id);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rejected_leg_is_retried_once() {
     let (x, l, s) = venues(&[], &[Answer::Reject]);
     let (p, _) = run_open(&x).await;
@@ -367,7 +419,7 @@ async fn rejected_leg_is_retried_once() {
     assert_ne!(s.sent()[0].client_id, s.sent()[1].client_id);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn leg_failing_twice_closes_the_filled_leg() {
     let (x, l, s) = venues(&[], &[Answer::Reject, Answer::Reject]);
     let (p, _) = run_open(&x).await;
@@ -380,7 +432,7 @@ async fn leg_failing_twice_closes_the_filled_leg() {
     assert!(p.message.unwrap().contains("insufficient margin"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn partial_fill_trims_the_other_leg() {
     let (x, l, s) = venues(&[], &[Answer::Fill(0.6)]);
     let (p, _) = run_open(&x).await;
@@ -392,7 +444,7 @@ async fn partial_fill_trims_the_other_leg() {
     assert_eq!(s.sent().len(), 1, "partial is not retried");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn trim_is_whole_lots_and_a_sub_lot_residual_stays_open() {
     // Short (lot 0.001) fills 0.605; long (lot 0.01) can only trim 0.39.
     let (x, l, _) = venues(&[], &[Answer::Fill(0.605)]);
@@ -403,7 +455,7 @@ async fn trim_is_whole_lots_and_a_sub_lot_residual_stays_open() {
     assert!(p.message.unwrap().contains("residual delta 0.005"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn failed_unwind_leaves_the_pair_unhedged() {
     let (x, l, _) = venues(
         &[Answer::Fill(1.0), Answer::Reject],
@@ -415,7 +467,7 @@ async fn failed_unwind_leaves_the_pair_unhedged() {
     assert_eq!(l.sent().len(), 2, "unwind tried once, never again");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unknown_result_is_reconciled_before_acting() {
     // Long timed out but did fill: no retry, no unwind.
     let long = Fake::new(VenueId::Pacifica).answer(&[Answer::Unknown]);
@@ -434,7 +486,7 @@ async fn unknown_result_is_reconciled_before_acting() {
     assert_eq!(l.sent().len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unresolved_unknown_never_resends_or_unwinds() {
     let (x, l, s) = venues(&[Answer::Unknown], &[]);
     let (p, _) = run_open(&x).await;
@@ -448,7 +500,7 @@ async fn opened(x: &PairExec) -> PairState {
     run_open(x).await.0
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn close_sends_both_reduce_only() {
     let (x, l, s) = venues(&[], &[]);
     let p = opened(&x).await;
@@ -462,7 +514,7 @@ async fn close_sends_both_reduce_only() {
     assert_eq!((sc.side, sc.reduce_only), (OrderSide::Buy, true));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn close_retries_a_failed_leg_once_then_goes_unhedged() {
     let (x, _, s) = venues(&[], &[Answer::Fill(1.0), Answer::Reject]);
     let p = close(opened(&x).await, &x, &|_| {}).await;
@@ -485,7 +537,7 @@ async fn close_retries_a_failed_leg_once_then_goes_unhedged() {
     assert_eq!((l.sent().len(), s.sent().len()), (2, 4));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn close_with_unknown_result_stops() {
     let (x, l, _) = venues(&[Answer::Fill(1.0), Answer::Unknown], &[]);
     let p = close(opened(&x).await, &x, &|_| {}).await;
@@ -493,7 +545,7 @@ async fn close_with_unknown_result_stops() {
     assert_eq!(l.sent().len(), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn funding_uses_payments_or_hourly_estimate_once_per_hour() {
     let mut pac = Fake::new(VenueId::Pacifica);
     let mut phx = Fake::new(VenueId::Phoenix);
@@ -539,7 +591,7 @@ async fn funding_uses_payments_or_hourly_estimate_once_per_hour() {
     assert_eq!(p.long.funding_usd, -0.25, "payments re-summed, not added");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn estimate_covers_hours_missed_while_closed() {
     let pac = Fake::new(VenueId::Pacifica);
     let mut phx = Fake::new(VenueId::Phoenix);
@@ -564,7 +616,7 @@ async fn estimate_covers_hours_missed_while_closed() {
     assert_eq!(p.funding_hour, 3 * hour);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spread_flips_when_long_rate_tops_short() {
     let (x0, ..) = venues(&[], &[]);
     let p = opened(&x0).await;
@@ -595,10 +647,10 @@ fn pair_state_round_trips_json() {
 const WSOL: &str = "So11111111111111111111111111111111111111112";
 
 /// Spot SOL long (Jupiter, lot 1e-5) against a Phoenix perp short. The spot fake has no
-/// account, so any margin check on it would fail.
+/// free margin, so any margin check on it would fail.
 fn spot_venues(long: &[Answer], short: &[Answer]) -> (PairExec, PairSpec, Arc<Fake>, Arc<Fake>) {
     let mut spot = Fake::new(VenueId::Solana).answer(long);
-    spot.available = None;
+    spot.available = Some(0.0);
     let (mut x, l, s) = exec(spot, Fake::new(VenueId::Phoenix).answer(short));
     x.long.market = Market {
         id: Market::make_id(VenueId::Solana, WSOL),
@@ -622,7 +674,7 @@ fn spot_venues(long: &[Answer], short: &[Answer]) -> (PairExec, PairSpec, Arc<Fa
     (x, sp, l, s)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spot_long_opens_with_plain_swaps() {
     let (x, sp, l, s) = spot_venues(&[], &[]);
     assert_eq!(prepare(&sp, &x).await.unwrap(), d("1"));
@@ -642,10 +694,18 @@ async fn spot_long_opens_with_plain_swaps() {
     assert!(s.sent()[1].reduce_only);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spot_refusals_send_nothing() {
     type Tweak = fn(&mut PairExec, &mut PairSpec);
-    let cases: [(Tweak, &str); 5] = [
+    let cases: [(Tweak, &str); 6] = [
+        (
+            // a venue's own spot book is no swap: its balance would never be read as the leg
+            |x, _| {
+                let m = &mut x.long.market;
+                (m.venue, m.symbol) = (VenueId::Hyperliquid, "SOL".into());
+            },
+            "is not a perp",
+        ),
         (
             |x, _| std::mem::swap(&mut x.long, &mut x.short),
             "spot only as the long leg",
@@ -671,7 +731,7 @@ async fn spot_refusals_send_nothing() {
     assert!(prepare(&sp, &x).await.is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn partial_perp_fill_trims_by_selling_spot() {
     let (x, sp, l, _) = spot_venues(&[], &[Answer::Fill(0.6)]);
     let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
@@ -682,7 +742,7 @@ async fn partial_perp_fill_trims_by_selling_spot() {
     assert_eq!(trim.size, Size::Base(d("0.4")));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unknown_swap_leaves_the_pair_unhedged() {
     let (x, sp, l, _) = spot_venues(&[Answer::Unknown], &[]);
     let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
@@ -690,7 +750,7 @@ async fn unknown_swap_leaves_the_pair_unhedged() {
     assert_eq!(l.sent().len(), 1, "never re-sent");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn spot_leg_earns_no_funding() {
     let (x, sp, ..) = spot_venues(&[], &[]);
     let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
@@ -704,4 +764,110 @@ async fn spot_leg_earns_no_funding() {
     assert!(accrue_funding(&mut q, &spot, &phx, &x.owner, next).await);
     assert_eq!(q.long.funding_usd, 0.0);
     assert!(q.short.funding_usd != 0.0);
+}
+
+// ---------- unknown results ----------
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_but_unfilled_answer_is_looked_up_not_sent_again() {
+    let long = Fake::new(VenueId::Pacifica).answer(&[Answer::Pending]);
+    long.statuses.lock().unwrap().push_back(Ok(Some(1.0)));
+    let (x, l, s) = exec(long, Fake::new(VenueId::Phoenix));
+    let (p, _) = run_open(&x).await;
+    assert_eq!((p.status, sizes(&p)), (PairStatus::Open, (d("1"), d("1"))));
+    assert_eq!((l.sent().len(), s.sent().len()), (1, 1));
+
+    // it never settles: unknown, not a reason to double it
+    let (x, l, _) = venues(&[Answer::Pending], &[]);
+    let (p, _) = run_open(&x).await;
+    assert_eq!(p.status, PairStatus::Unhedged);
+    assert_eq!(l.sent().len(), 1);
+}
+
+/// As restored after a crash or a lost answer, `minutes` later.
+fn later(mut p: PairState, minutes: i64) -> PairState {
+    for l in [&mut p.long, &mut p.short] {
+        if let Some(o) = &mut l.pending {
+            o.at -= minutes * 60_000;
+        }
+    }
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_finds_and_closes_a_leg_whose_open_was_unknown() {
+    // the lost order did fill; the wallet also holds 2 of its own
+    let (x, l, _) = venues(&[Answer::Lost(1.0)], &[]);
+    *l.net.lock().unwrap() = 2.0;
+    let p = opened(&x).await;
+    assert_eq!(p.status, PairStatus::Unhedged);
+    assert!(p.long.pending.is_some());
+    let p = close(p, &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Closed, "{p:?}");
+    assert_eq!(l.sent()[1].size, Size::Base(d("1")));
+    assert!((*l.net.lock().unwrap() - 2.0).abs() < 1e-9, "own size kept");
+
+    // it never landed: too early to say, later it is certain
+    let (x, l, s) = venues(&[Answer::Lost(0.0)], &[]);
+    let p = close(opened(&x).await, &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Unhedged, "not closed on a guess");
+    assert_eq!(s.sent().len(), 2, "the known leg still closes");
+    let p = close(later(p, 6), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Closed, "{p:?}");
+    assert_eq!(l.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn orders_are_on_record_before_they_are_sent() {
+    // a crash right after sending: only what was published is left
+    let (x, l, s) = venues(&[], &[]);
+    let (_, seen) = run_open(&x).await;
+    let mut saved = (seen.into_iter())
+        .find(|p| p.long.pending.is_some() && p.short.pending.is_some())
+        .unwrap();
+    saved.status = PairStatus::Unhedged;
+    let p = close(saved, &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Closed, "{p:?}");
+    assert_eq!((l.sent().len(), s.sent().len()), (2, 2));
+    assert!(l.net.lock().unwrap().abs() < 1e-9 && s.net.lock().unwrap().abs() < 1e-9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_record_is_checked_against_the_venue() {
+    // saved by an older Desk: opening, no sizes, no order on record
+    let old = || {
+        let mut p = PairState::new("p".into(), &spec("1"));
+        p.status = PairStatus::Unhedged;
+        p
+    };
+    let (x, l, _) = venues(&[], &[]);
+    *l.net.lock().unwrap() = 1.0;
+    let p = close(old(), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Unhedged);
+    assert!(p.message.unwrap().contains("Pacifica holds 1 SOL"));
+    assert!(l.sent().is_empty(), "not sold: it may be the user's own");
+    *l.net.lock().unwrap() = 0.0;
+    let p = close(old(), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leg_already_gone_on_the_venue_does_not_block_the_close() {
+    let (x, _, s) = venues(&[], &[Answer::Fill(1.0), Answer::Reject, Answer::Reject]);
+    let p = opened(&x).await;
+    *s.net.lock().unwrap() = 0.0; // liquidated
+    assert_eq!(close(p, &x, &|_| {}).await.status, PairStatus::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_spot_sell_is_not_sold_twice() {
+    let (x, sp, l, _) = spot_venues(&[Answer::Fill(1.0), Answer::Lost(0.999)], &[]);
+    let p = open("p1".into(), &sp, d("1"), &x, &|_| {}).await;
+    // other SOL of the user, and balances that can be read
+    *l.net.lock().unwrap() += 5.0;
+    let p = close(p, &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Unhedged);
+    let p = close(later(p, 6), &x, &|_| {}).await;
+    assert_eq!(p.status, PairStatus::Closed, "{p:?}");
+    assert_eq!(l.sent().len(), 2, "one buy, one sell");
 }

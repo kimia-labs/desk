@@ -74,9 +74,9 @@ function View({ id }: { id: string }) {
                     <span>{e.category}</span>
                     <span>{e.outcomes.length} outcomes</span>
                     <span>
-                      Vol <span className="font-mono text-foreground">{formatCompactUsd(e.volumeUsd)}</span>
+                      Vol <span className="tabular-nums text-foreground">{formatCompactUsd(e.volumeUsd)}</span>
                     </span>
-                    <span className="ml-auto font-mono">{formatCountdown(e.endsAt, now)}</span>
+                    <span className="ml-auto tabular-nums">{formatCountdown(e.endsAt, now)}</span>
                   </span>
                 </button>
               </li>

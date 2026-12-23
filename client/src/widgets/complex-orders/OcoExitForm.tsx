@@ -1,13 +1,17 @@
 import { useState, type FormEvent } from "react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { WidgetEmpty } from "@/board/WidgetStates";
+import { sizeText } from "@/lib/bestVenue";
 import { formatNumber } from "@/lib/format";
 import { setTpsl } from "@/lib/tradeActions";
 import { stepDecimals } from "@/lib/trading";
 import type { Market, Position } from "@/model";
 import { canTrade, useAccount, usePositions } from "@/store/account";
+import { lock, lockKey, unlock, useFlights } from "@/store/flights";
 import { NumberField, Segmented } from "@/widgets/order-ticket/fields";
-import { EMPTY_EXIT, exitErrors, exitLegs, type ExitDraft } from "./complexOrders";
+import { liqOfHeld } from "@/widgets/order-ticket/liq";
+import { EMPTY_EXIT, exitErrors, exitLegs, exitNote, type ExitDraft } from "./complexOrders";
 
 const isOn = (market: Market) => (p: Position) => p.kind === "perp" && p.venue === market.venue && p.symbol === market.symbol;
 
@@ -34,25 +38,35 @@ export function OcoExitForm({ id, market }: { id: string; market: Market }) {
 function ExitLegsForm({ id, position, market }: { id: string; position: Position; market: Market }) {
   const decimals = stepDecimals(market.tick, market.decimals);
   const [draft, setDraft] = useState<ExitDraft>(EMPTY_EXIT);
-  const [saving, setSaving] = useState(false);
+  // in the store, so a board or tab switch can't free a send that is still out
+  const key = lockKey(`${id}:exit`, useAccount((s) => s.wallet.pubkey));
+  const saving = useFlights((s) => s.locks[key] !== undefined);
   const errors = exitErrors(position, draft);
   const isTouched = draft.takeProfit !== "" || draft.stopLoss !== "";
   const canSave = !saving && Object.keys(errors).length === 0;
   const price = (n: number | undefined) => (n === undefined ? "—" : formatNumber(n, market.decimals));
 
-  const save = async (e: FormEvent) => {
+  const [confirming, setConfirming] = useState(false);
+  const note = exitNote(position, draft, liqOfHeld(position));
+
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!canSave) return;
-    setSaving(true);
-    const saved = await setTpsl(position, exitLegs(draft, decimals));
-    setSaving(false);
-    if (saved) setDraft(EMPTY_EXIT);
+    if (note && canSave) return setConfirming(true);
+    void save();
+  };
+  const save = async () => {
+    if (!canSave || !lock(key)) return;
+    try {
+      if (await setTpsl(position, exitLegs(draft, decimals))) setDraft(EMPTY_EXIT);
+    } finally {
+      unlock(key);
+    }
   };
 
   return (
-    <form onSubmit={save} className="flex flex-col gap-3">
+    <form onSubmit={submit} className="flex flex-col gap-3">
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-control bg-background/40 p-3">
-        <Row label="Position" value={`${position.side} ${formatNumber(position.size, position.size < 1 ? 4 : 2)}`} />
+        <Row label="Position" value={`${position.side} ${sizeText(position.size, market)}`} />
         <Row label="Mark" value={price(position.mark)} />
         <Row label="Current TP" value={price(position.takeProfit)} />
         <Row label="Current SL" value={price(position.stopLoss)} />
@@ -62,9 +76,10 @@ function ExitLegsForm({ id, position, market }: { id: string; position: Position
         <LegInput id={`${id}-exit-sl`} label="Stop loss" decimals={decimals} value={draft.stopLoss} error={isTouched ? errors.stopLoss : undefined} onChange={(stopLoss) => setDraft((d) => ({ ...d, stopLoss }))} />
       </div>
       <p className="text-[11px] text-muted-foreground">Both legs trigger at market and replace any current TP / SL. When one fills, the other is cancelled with the position.</p>
-      <Button type="submit" disabled={!canSave} className="h-10 rounded-control font-semibold">
+      <Button type="submit" disabled={!canSave} size="cta">
         {saving ? "Setting…" : "Set TP + SL"}
       </Button>
+      <ConfirmDialog open={confirming} onOpenChange={setConfirming} title="Check the price" description={`${note}. Set it anyway?`} confirmLabel="Set anyway" onConfirm={() => void save()} />
     </form>
   );
 }
@@ -86,7 +101,7 @@ function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex justify-between">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="font-mono capitalize tabular-nums">{value}</dd>
+      <dd className="tabular-nums capitalize">{value}</dd>
     </div>
   );
 }

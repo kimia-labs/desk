@@ -8,7 +8,7 @@ import type { OpenOrder } from "@/model";
 export async function cancelOrders(orders: OpenOrder[], reason: string): Promise<void> {
   if (orders.length === 0) return void toast.info(`${reason}: no orders`);
   if (!(await authorize(reason))) return void toast.info(`${reason}: cancelled`);
-  const results = await Promise.allSettled(orders.map((o) => source.cancelOrder(o.venue, o.symbol, o.venueOrderId)));
+  const results = await Promise.allSettled(orders.map((o) => source.cancelOrder(o.venue, o.symbol, o.venueOrderId, "ladder")));
   const failures = results.flatMap((r) => (r.status === "rejected" ? [toErrorDto(r.reason)] : []));
   const done = orders.length - failures.length;
   if (done > 0) toast.success(`${reason}: cancelled ${plural(done, "order")}`);

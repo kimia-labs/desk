@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Which venue. Serialized as "pacifica" | "phoenix" | "jupiter_predict" | "solana".
+/// Which venue. Serialized as "pacifica" | "phoenix" | "jupiter_predict" | "hyperliquid" | "solana".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -8,6 +8,7 @@ pub enum VenueId {
     Pacifica,
     Phoenix,
     JupiterPredict,
+    Hyperliquid,
     /// Spot tokens: a data venue served by desk-server; it never takes orders there.
     Solana,
 }
@@ -72,6 +73,66 @@ pub struct Position {
     pub take_profit: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_loss: Option<f64>,
+    /// Perps: None = the venue doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mode: Option<MarginMode>,
+}
+
+/// Cross: the whole account backs the position. Isolated: only the margin set aside for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum MarginMode {
+    Cross,
+    Isolated,
+}
+
+/// A token held in a venue's spot account. Never a position: no side, margin or liquidation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
+pub struct SpotBalance {
+    /// "HYPE", "USDC".
+    pub token: String,
+    pub total: f64,
+    /// Part of `total` held by open orders (or, on a unified account, by positions).
+    pub held: f64,
+    /// None when Desk has no price for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
+    /// The venue's own market that sells it for dollars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+}
+
+/// Money that only backs one group of a venue's markets: Hyperliquid keeps a separate balance per
+/// builder-deployed exchange, whose markets are named "group:COIN".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MarginPool {
+    pub group: String,
+    pub equity_usd: f64,
+    pub available_usd: f64,
+}
+
+/// A TWAP the venue itself runs: it goes on while Desk is closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
+pub struct VenueTwap {
+    pub venue: VenueId,
+    pub id: String,
+    pub symbol: String,
+    pub side: crate::OrderSide,
+    pub size: f64,
+    pub filled: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_price: Option<f64>,
+    pub minutes: u32,
+    pub reduce_only: bool,
+    /// Unix ms.
+    pub started_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,12 +177,37 @@ pub struct OpenOrder {
     /// Trigger orders: the price that fires them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_price: Option<f64>,
+    /// Can only close a position. A trigger order without it OPENS one.
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// What a replacement must carry over. None = not known, so it can't be re-placed safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms: Option<OrderTerms>,
     pub venue_order_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     /// Unix ms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
+}
+
+/// The parts of a resting limit that its price and size don't show.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields = nullable))]
+pub struct OrderTerms {
+    pub post_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub take_profit: Option<crate::TpSl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_loss: Option<crate::TpSl>,
+}
+
+impl OpenOrder {
+    /// A take-profit / stop-loss guarding a position, as opposed to a stop that opens one.
+    pub fn is_protective(&self) -> bool {
+        self.reduce_only && self.order_type.is_trigger()
+    }
 }
 
 /// One own trade execution.
@@ -141,6 +227,12 @@ pub struct Fill {
     pub pnl_usd: Option<f64>,
     /// Unix ms.
     pub at: i64,
+    /// The venue's id of the order it filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    /// On-chain venues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_sig: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -160,6 +252,17 @@ pub struct VenueAccount {
     pub available_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margin_used_usd: Option<f64>,
+    /// Venues with a spot side (Hyperliquid).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<SpotBalance>>", optional))]
+    pub balances: Vec<SpotBalance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<MarginPool>>", optional))]
+    pub pools: Vec<MarginPool>,
+    /// Running TWAPs the venue works itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<VenueTwap>>", optional))]
+    pub twaps: Vec<VenueTwap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -195,7 +298,7 @@ pub struct Market {
     pub max_leverage: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
-    /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+    /// Isolated-margin only: some Phoenix and Hyperliquid builder perps.
     #[serde(default)]
     pub isolated_only: bool,
     /// Smallest opening order in USD notional, where the venue has one (Pacifica).
@@ -252,12 +355,16 @@ impl VenueId {
             VenueId::Pacifica => "pacifica",
             VenueId::Phoenix => "phoenix",
             VenueId::JupiterPredict => "jupiter_predict",
+            VenueId::Hyperliquid => "hyperliquid",
             VenueId::Solana => "solana",
         }
     }
 
     pub fn is_perp(self) -> bool {
-        matches!(self, VenueId::Pacifica | VenueId::Phoenix)
+        matches!(
+            self,
+            VenueId::Pacifica | VenueId::Phoenix | VenueId::Hyperliquid
+        )
     }
 }
 
@@ -353,8 +460,46 @@ pub struct FundingRate {
     pub rate: f64,
 }
 
+/// Own fills from a point in time on, read page by page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FillHistory {
+    /// Any order.
+    pub fills: Vec<Fill>,
+    /// Unix ms: no fill since then is missing. Later than asked when the venue keeps no more.
+    pub complete_from: i64,
+}
+
+/// Money that came into (positive) or left (negative) an own venue account: deposits,
+/// withdrawals and transfers to or from other accounts, not trading results.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Transfer {
+    pub kind: TransferKind,
+    /// USD when it moved.
+    pub usd: f64,
+    pub asset: String,
+    /// Of `asset`, signed like `usd`.
+    pub amount: f64,
+    /// Unix ms.
+    pub at: i64,
+    /// The venue's transaction id (a Solana signature or a Hyperliquid hash), when it gives one.
+    pub tx: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum TransferKind {
+    Deposit,
+    Withdrawal,
+    /// Between accounts on the venue.
+    Internal,
+}
+
 /// One funding settlement on an own position.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct FundingPayment {
     pub symbol: String,
     /// USD; positive = received.
@@ -468,11 +613,15 @@ mod tests {
                 position_pubkey: Some("Pos1".into()),
                 take_profit: None,
                 stop_loss: None,
+                margin_mode: None,
             }],
             open_orders: vec![],
             collateral_usd: None,
             available_usd: Some(2.0),
             margin_used_usd: None,
+            balances: vec![],
+            pools: vec![],
+            twaps: vec![],
         };
         let v = serde_json::to_value(&acct).unwrap();
         assert_eq!(v["venue"], "jupiter_predict");
@@ -586,4 +735,21 @@ pub struct CalendarEvent {
     /// Unix ms. Date-only events (earnings, hours) = 00:00 UTC of that day.
     pub at: i64,
     pub source: String,
+}
+
+/// Rounding slack when exits are compared with the position they close.
+const WHOLE_POSITION: f64 = 0.999;
+
+/// The level by which the whole position is closed, from `(trigger, size)` rows. Entries bring
+/// exits for their own size only, so it can take several; None when part stays unguarded.
+pub fn covering_level(mut rows: Vec<(f64, f64)>, size: f64, from_above: bool) -> Option<f64> {
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if from_above {
+        rows.reverse();
+    }
+    let mut covered = 0.0;
+    rows.into_iter().find_map(|(level, s)| {
+        covered += s;
+        (covered >= size * WHOLE_POSITION).then_some(level)
+    })
 }

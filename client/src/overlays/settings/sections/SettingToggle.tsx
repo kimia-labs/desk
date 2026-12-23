@@ -3,7 +3,7 @@ import { Switch } from "@/components/ui/switch";
 import { useSettings } from "@/store/settings";
 import { SettingRow } from "@/overlays/settings/SettingRow";
 
-type BooleanSetting = "compact" | "colorblind" | "fillSound" | "hideBalances" | "confirmOrders";
+type BooleanSetting = "compact" | "colorblind" | "fillSound" | "hideBalances" | "confirmOrders" | "confirmActions";
 
 type Props = { setting: BooleanSetting; icon: Icon; title: string; description: string };
 

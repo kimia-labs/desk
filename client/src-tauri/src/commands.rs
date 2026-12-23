@@ -10,8 +10,8 @@ use desk_model::{
     SpotQuoteRequest, Ticker, TpSl, VenueAccount, VenueId,
 };
 use desk_news::News;
-use tauri::State;
-use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::ipc::{Channel, CommandArg, CommandItem, InvokeBody, InvokeError, InvokeResponseBody};
+use tauri::{Manager, State};
 use zeroize::Zeroizing;
 
 use desk_backtest::{
@@ -21,28 +21,68 @@ use desk_backtest::{
 use crate::app::{App, batched_sink};
 use crate::backtests::{self, Backtests};
 use crate::dto::{
-    EquityPoint, ErrorDto, OrderOutcome, SecurityMode, SessionStatus, Sub, WalletBalances,
-    WalletCreated, WalletStatus,
+    EquityPoint, ErrorDto, HyperliquidCheck, LossLimit, MoveOutcome, OptionIv, OrderOutcome,
+    PriorityFee, SecurityMode, SentOrder, SessionStatus, Sub, SwapCheck, TelegramStatus,
+    TokenBalance, UpdateStatus, VenueFlows, VenueHistory, VenueTransfers, WalletBalances,
+    WalletCreated, WalletStatus, WalletToken,
 };
+use crate::order_log::{OrderFrom, OrderLogEntry, sent_from};
+use crate::send::SendPreview;
+use crate::strategies::{Strategies, StrategyRun, live::StrategyLimits};
+use crate::telegram::Telegram;
+use crate::transfers::OwnMove;
 
-type S<'a> = State<'a, Arc<App>>;
-type R<T> = Result<T, ErrorDto>;
+pub(crate) type S<'a> = State<'a, Arc<App>>;
+/// `S` for everything that signs or changes a venue link. The UI sends the wallet it shows with
+/// every call (`wallet`, see data/tauri.ts); if that isn't the one in use the command never runs,
+/// and while it runs the wallet can't change.
+pub struct Shown<'a> {
+    app: S<'a>,
+    _held: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl std::ops::Deref for Shown<'_> {
+    type Target = App;
+    fn deref(&self) -> &App {
+        &self.app
+    }
+}
+
+impl<'r, 'de: 'r, Rt: tauri::Runtime> CommandArg<'de, Rt> for Shown<'r> {
+    fn from_command(command: CommandItem<'de, Rt>) -> Result<Self, InvokeError> {
+        let name = command.name;
+        let args = match command.message.payload() {
+            InvokeBody::Json(v) => v,
+            InvokeBody::Raw(_) => &serde_json::Value::Null,
+        };
+        let shown = args["wallet"].as_str();
+        let app = S::from_command(command)?;
+        let held = app.hold_shown(shown).map_err(|e| {
+            app.order_log.turned_down(shown, name, args, &e);
+            InvokeError::from(serde_json::json!(ErrorDto::from(e)))
+        })?;
+        Ok(Self { app, _held: held })
+    }
+}
+
+pub(crate) type R<T> = Result<T, ErrorDto>;
+type Strats<'a> = State<'a, Arc<Strategies>>;
 
 /// Messages are JSON arrays of `StreamEvent`, batched every `app::BATCH_EVERY`.
 #[tauri::command]
-pub fn stream_open(app: S<'_>, channel: Channel<InvokeResponseBody>) {
+pub fn stream_open(app: S<'_>, window: tauri::WebviewWindow, channel: Channel<InvokeResponseBody>) {
     let (sink, pump) = batched_sink(move |json| {
         if let Err(err) = channel.send(InvokeResponseBody::Json(json)) {
             tracing::debug!(error = %err, "stream send failed");
         }
     });
-    app.stream_open(sink);
+    app.stream_open(window.label(), sink);
     tauri::async_runtime::spawn(pump);
 }
 
 #[tauri::command]
-pub fn stream_set(app: S<'_>, subs: Vec<Sub>) {
-    app.stream_set(subs);
+pub fn stream_set(app: S<'_>, window: tauri::WebviewWindow, subs: Vec<Sub>) {
+    app.stream_set(window.label(), subs);
 }
 
 /// UI Retry on a broken feed: reconnect the venue now.
@@ -116,8 +156,18 @@ pub async fn calendar(
 }
 
 #[tauri::command]
+pub async fn implied_vol(coin: String) -> R<Vec<OptionIv>> {
+    Ok(crate::options::implied_vol(&coin).await?)
+}
+
+#[tauri::command]
 pub async fn account(app: S<'_>, venue: VenueId) -> R<VenueAccount> {
     Ok(app.account(venue).await?)
+}
+
+#[tauri::command]
+pub async fn trade_history(app: S<'_>) -> R<Vec<VenueHistory>> {
+    Ok(app.trade_history().await?)
 }
 
 #[tauri::command]
@@ -137,24 +187,74 @@ pub fn equity_history(app: S<'_>, from: i64, to: i64) -> Vec<EquityPoint> {
 }
 
 #[tauri::command]
-pub async fn place_order(app: S<'_>, venue: VenueId, req: OrderRequest) -> R<OrderResult> {
-    Ok(app.place_order(venue, &req).await?)
+pub async fn venue_flows(app: S<'_>, since: i64) -> R<Vec<VenueFlows>> {
+    Ok(app.flows(since).await?)
+}
+
+#[tauri::command]
+pub async fn place_order(
+    app: Shown<'_>,
+    venue: VenueId,
+    req: OrderRequest,
+    from: Option<OrderFrom>,
+) -> R<SentOrder> {
+    Ok(sent_from(from, app.place_order(venue, &req)).await?)
+}
+
+/// Every order, cancel and stop Desk sent, newest first, from every wallet on this Mac.
+#[tauri::command]
+pub async fn own_transfers(app: S<'_>) -> R<Vec<OwnMove>> {
+    Ok(app.own_transfers().await?)
+}
+
+/// `mint` none: SOL. `amount`: exact decimal string. Signs nothing.
+#[tauri::command]
+pub async fn send_prepare(
+    app: S<'_>,
+    to: String,
+    mint: Option<String>,
+    amount: Decimal,
+) -> R<SendPreview> {
+    Ok(app.send_prepare(&to, mint.as_deref(), amount).await?)
+}
+
+/// Touch ID, or `password`, for the one send `id`; good for 60 s.
+#[tauri::command]
+pub async fn send_approve(app: Shown<'_>, id: String, password: Option<String>) -> R<()> {
+    Ok(app.send_approve(&id, password.map(Zeroizing::new)).await?)
+}
+
+/// Sends once. "unknown" is never retried: `own_transfers` settles it.
+#[tauri::command]
+pub async fn send_funds(app: Shown<'_>, id: String) -> R<String> {
+    Ok(app.send_funds(&id).await?)
+}
+
+#[tauri::command]
+pub async fn venue_transfers(app: S<'_>) -> R<Vec<VenueTransfers>> {
+    Ok(app.venue_transfers().await?)
+}
+
+#[tauri::command]
+pub async fn order_log(app: S<'_>) -> R<Vec<OrderLogEntry>> {
+    Ok(app.order_log().await?)
 }
 
 /// Scale orders: one result per request, in order. Reconcile `unknown` errors by client id.
 #[tauri::command]
 pub async fn place_orders(
-    app: S<'_>,
+    app: Shown<'_>,
     venue: VenueId,
     reqs: Vec<OrderRequest>,
+    from: Option<OrderFrom>,
 ) -> R<Vec<OrderOutcome>> {
-    let results = app.place_orders(venue, &reqs).await?;
+    let results = sent_from(from, app.place_orders(venue, &reqs)).await?;
     Ok(results.into_iter().map(OrderOutcome::from).collect())
 }
 
 /// Progress streams as `algo` events.
 #[tauri::command]
-pub async fn algo_start(app: S<'_>, spec: AlgoSpec) -> R<AlgoState> {
+pub async fn algo_start(app: Shown<'_>, spec: AlgoSpec) -> R<AlgoState> {
     Ok(app.algo_start(spec).await?)
 }
 
@@ -165,13 +265,26 @@ pub fn algo_pause(app: S<'_>, id: String) -> R<()> {
 
 /// Paused or restored algos only; signs like a new start.
 #[tauri::command]
-pub async fn algo_resume(app: S<'_>, id: String) -> R<AlgoState> {
+pub async fn algo_resume(app: Shown<'_>, id: String) -> R<AlgoState> {
     Ok(app.algo_resume(&id).await?)
 }
 
 #[tauri::command]
 pub fn algo_cancel(app: S<'_>, id: String) -> R<()> {
     Ok(app.algo_cancel(&id)?)
+}
+
+/// Panic: ends every algo but trailing stops and waits for orders on their way. Returns what is
+/// still out.
+#[tauri::command]
+pub async fn algo_stop_all(app: S<'_>) -> R<Vec<String>> {
+    Ok(app.algo_stop_all().await)
+}
+
+/// Things the user must know that no command returned; each once. A "notice" event says when.
+#[tauri::command]
+pub fn notices_take(app: S<'_>) -> Vec<String> {
+    app.take_notices()
 }
 
 #[tauri::command]
@@ -181,13 +294,13 @@ pub fn algo_list(app: S<'_>) -> Vec<AlgoState> {
 
 /// Funding-arb pair: checks both venues, sends both legs at once. Progress streams as `pair`.
 #[tauri::command]
-pub async fn pair_open(app: S<'_>, spec: PairSpec) -> R<PairState> {
+pub async fn pair_open(app: Shown<'_>, spec: PairSpec) -> R<PairState> {
     Ok(app.pair_open(spec).await?)
 }
 
 /// Both legs reduce-only; Open or Unhedged pairs.
 #[tauri::command]
-pub async fn pair_close(app: S<'_>, id: String) -> R<PairState> {
+pub async fn pair_close(app: Shown<'_>, id: String) -> R<PairState> {
     Ok(app.pair_close(&id).await?)
 }
 
@@ -199,41 +312,67 @@ pub fn pairs(app: S<'_>) -> Vec<PairState> {
 
 #[tauri::command]
 pub async fn cancel_order(
-    app: S<'_>,
+    app: Shown<'_>,
     venue: VenueId,
     symbol: String,
     venue_order_id: String,
+    from: Option<OrderFrom>,
 ) -> R<()> {
-    Ok(app.cancel_order(venue, &symbol, &venue_order_id).await?)
+    let cancel = app.cancel_order(venue, &symbol, &venue_order_id);
+    Ok(sent_from(from, cancel).await?)
+}
+
+/// `size_left`: the unfilled size on screen. Rejects while the old order stands (or "unknown").
+#[tauri::command]
+pub async fn move_order(
+    app: Shown<'_>,
+    venue: VenueId,
+    venue_order_id: String,
+    size_left: Decimal,
+    req: OrderRequest,
+    from: Option<OrderFrom>,
+) -> R<MoveOutcome> {
+    let moved = app.move_order(venue, &venue_order_id, size_left, &req);
+    Ok(sent_from(from, moved).await?)
 }
 
 #[tauri::command]
 pub async fn set_position_tpsl(
-    app: S<'_>,
+    app: Shown<'_>,
     venue: VenueId,
     symbol: String,
     side: Side,
     take_profit: Option<TpSl>,
     stop_loss: Option<TpSl>,
+    from: Option<OrderFrom>,
 ) -> R<()> {
-    Ok(app
-        .set_position_tpsl(
-            venue,
-            &symbol,
-            side,
-            take_profit.as_ref(),
-            stop_loss.as_ref(),
-        )
-        .await?)
+    let (tp, sl) = (take_profit.as_ref(), stop_loss.as_ref());
+    let set = app.set_position_tpsl(venue, &symbol, side, tp, sl);
+    Ok(sent_from(from, set).await?)
+}
+
+/// The account's leverage on this market; null where the venue has no such setting.
+#[tauri::command]
+pub async fn leverage(app: S<'_>, venue: VenueId, symbol: String) -> R<Option<u32>> {
+    Ok(app.leverage(venue, &symbol).await?)
 }
 
 #[tauri::command]
-pub async fn cancel_all(app: S<'_>, venue: VenueId, symbol: Option<String>) -> R<u32> {
-    Ok(app.cancel_all(venue, symbol.as_deref()).await?)
+pub async fn cancel_all(
+    app: Shown<'_>,
+    venue: VenueId,
+    symbol: Option<String>,
+    from: Option<OrderFrom>,
+) -> R<u32> {
+    Ok(sent_from(from, app.cancel_all(venue, symbol.as_deref())).await?)
 }
 
 #[tauri::command]
-pub async fn order_status(app: S<'_>, venue: VenueId, client_id: String) -> R<Option<OrderResult>> {
+pub async fn order_status(
+    app: Shown<'_>,
+    venue: VenueId,
+    client_id: String,
+) -> R<Option<OrderResult>> {
     Ok(app.order_status(venue, &client_id).await?)
 }
 
@@ -243,11 +382,19 @@ pub async fn wallet_status(app: S<'_>) -> R<WalletStatus> {
 }
 
 /// Reconnects a stored wallet, else makes one (12 words returned once). `password` sets the
-/// encrypted file's password on first use, else must match it.
+/// encrypted file's password on first use, else must match it. `name` (here and in import and
+/// watch): add another wallet and use it.
 #[tauri::command]
-pub async fn wallet_create(app: S<'_>, password: String, touch_id: bool) -> R<WalletCreated> {
+pub async fn wallet_create(
+    app: S<'_>,
+    runs: Strats<'_>,
+    password: String,
+    touch_id: bool,
+    name: Option<String>,
+) -> R<WalletCreated> {
+    runs.check_none_live()?;
     Ok(app
-        .wallet_create(Zeroizing::new(password), touch_id)
+        .wallet_create(Zeroizing::new(password), touch_id, name)
         .await?)
 }
 
@@ -255,12 +402,15 @@ pub async fn wallet_create(app: S<'_>, password: String, touch_id: bool) -> R<Wa
 #[tauri::command]
 pub async fn wallet_import(
     app: S<'_>,
+    runs: Strats<'_>,
     secret: String,
     password: String,
     touch_id: bool,
+    name: Option<String>,
 ) -> R<WalletStatus> {
+    runs.check_none_live()?;
     let (secret, password) = (Zeroizing::new(secret), Zeroizing::new(password));
-    Ok(app.wallet_import(secret, password, touch_id).await?)
+    Ok(app.wallet_import(secret, password, touch_id, name).await?)
 }
 
 /// SOL and USDC in the wallet itself (not at a venue).
@@ -285,33 +435,80 @@ pub async fn wallet_set_touch_id(app: S<'_>, enabled: bool, password: String) ->
 
 /// Moves a Keychain wallet into the encrypted file.
 #[tauri::command]
-pub async fn wallet_migrate(app: S<'_>, password: String, touch_id: bool) -> R<WalletStatus> {
+pub async fn wallet_migrate(
+    app: S<'_>,
+    runs: Strats<'_>,
+    password: String,
+    touch_id: bool,
+) -> R<WalletStatus> {
+    runs.check_none_live()?;
     Ok(app
         .wallet_migrate(Zeroizing::new(password), touch_id)
         .await?)
 }
 
 #[tauri::command]
-pub async fn wallet_watch(app: S<'_>, pubkey: String) -> R<WalletStatus> {
-    Ok(app.wallet_watch(pubkey).await?)
+pub async fn wallet_watch(
+    app: S<'_>,
+    runs: Strats<'_>,
+    pubkey: String,
+    name: Option<String>,
+) -> R<WalletStatus> {
+    runs.check_none_live()?;
+    Ok(app.wallet_watch(pubkey, name).await?)
 }
 
 /// `password` None = Touch ID.
 #[tauri::command]
-pub async fn wallet_export(app: S<'_>, password: Option<String>) -> R<String> {
+pub async fn wallet_export(app: Shown<'_>, password: Option<String>) -> R<String> {
     Ok(app.wallet_export(password.map(Zeroizing::new)).await?)
 }
 
 /// Keeps the key in the Keychain; `wallet_create` reconnects it.
 #[tauri::command]
-pub async fn wallet_disconnect(app: S<'_>) -> R<WalletStatus> {
+pub async fn wallet_disconnect(app: S<'_>, runs: Strats<'_>) -> R<WalletStatus> {
+    runs.check_none_live()?;
     Ok(app.wallet_disconnect().await?)
 }
 
-/// Deletes the key for good. The UI must confirm (and offer Export) first.
+/// Deletes the shown wallet's keys for good. The UI must confirm (and offer Export) first.
 #[tauri::command]
-pub async fn wallet_delete(app: S<'_>, password: Option<String>) -> R<WalletStatus> {
-    Ok(app.wallet_delete(password.map(Zeroizing::new)).await?)
+pub async fn wallet_delete(
+    app: S<'_>,
+    runs: Strats<'_>,
+    password: Option<String>,
+    wallet: Option<String>,
+) -> R<WalletStatus> {
+    runs.check_none_live()?;
+    let password = password.map(Zeroizing::new);
+    Ok(app.wallet_delete(password, wallet.as_deref()).await?)
+}
+
+/// `pause`: pause this wallet's running algos and live strategies first, else they refuse the switch
+/// (code "algos_running").
+#[tauri::command]
+pub async fn wallet_switch(
+    app: S<'_>,
+    runs: Strats<'_>,
+    id: String,
+    pause: bool,
+) -> R<WalletStatus> {
+    if pause {
+        runs.pause_live("another wallet is in use");
+    }
+    runs.check_none_live()?;
+    Ok(app.wallet_switch(id, pause).await?)
+}
+
+#[tauri::command]
+pub async fn wallet_rename(app: S<'_>, id: String, name: String) -> R<WalletStatus> {
+    Ok(app.wallet_rename(&id, &name).await?)
+}
+
+/// The user proved they wrote the new wallet's phrase down, or exported its key.
+#[tauri::command]
+pub async fn wallet_phrase_confirmed(app: S<'_>) -> R<WalletStatus> {
+    Ok(app.wallet_phrase_confirmed().await?)
 }
 
 #[tauri::command]
@@ -320,7 +517,8 @@ pub fn security_get(app: S<'_>) -> SecurityMode {
 }
 
 #[tauri::command]
-pub fn security_set(app: S<'_>, mode: SecurityMode) -> R<SecurityMode> {
+pub async fn security_set(app: S<'_>, mode: SecurityMode) -> R<SecurityMode> {
+    app.rest_dead_man().await; // it wipes the keys
     Ok(app.security_set(mode)?)
 }
 
@@ -336,9 +534,22 @@ pub async fn session_confirm(app: S<'_>, password: Option<String>) -> R<()> {
     Ok(app.session_confirm(password.map(Zeroizing::new)).await?)
 }
 
+/// Call right before sending several orders for one click in every-trade mode: one approval for
+/// exactly these orders, each good for one send (60 s).
 #[tauri::command]
-pub fn session_lock(app: S<'_>) {
-    app.lock();
+pub async fn session_confirm_orders(
+    app: Shown<'_>,
+    orders: Vec<(VenueId, OrderRequest)>,
+    password: Option<String>,
+) -> R<()> {
+    let password = password.map(Zeroizing::new);
+    Ok(app.session_confirm_orders(password, &orders).await?)
+}
+
+#[tauri::command]
+pub async fn session_lock(app: S<'_>) -> R<()> {
+    app.lock_safely().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -352,45 +563,72 @@ pub fn session_activity(app: S<'_>) {
 }
 
 #[tauri::command]
-pub async fn phoenix_register(app: S<'_>) -> R<String> {
+pub async fn phoenix_register(app: Shown<'_>) -> R<String> {
     Ok(app.phoenix_register().await?)
 }
 
 /// `asset` = "USDC" | "SOL"; `amount` is a decimal string. Returns the tx signature.
 #[tauri::command]
-pub async fn phoenix_deposit(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+pub async fn phoenix_deposit(app: Shown<'_>, asset: String, amount: Decimal) -> R<String> {
     Ok(app.phoenix_funds(true, &asset, amount).await?)
 }
 
 #[tauri::command]
-pub async fn phoenix_withdraw(app: S<'_>, asset: String, amount: Decimal) -> R<String> {
+pub async fn phoenix_withdraw(app: Shown<'_>, asset: String, amount: Decimal) -> R<String> {
     Ok(app.phoenix_funds(false, &asset, amount).await?)
 }
 
 #[tauri::command]
-pub async fn pacifica_bind_agent(app: S<'_>) -> R<WalletStatus> {
+pub async fn pacifica_bind_agent(app: Shown<'_>) -> R<WalletStatus> {
     Ok(app.pacifica_bind_agent().await?)
 }
 
+/// Makes the API wallet key here; the status carries only its address (`hyperliquidPending`).
 #[tauri::command]
-pub async fn pacifica_claim_access(app: S<'_>, code: String) -> R<()> {
+pub async fn hyperliquid_start(app: Shown<'_>) -> R<WalletStatus> {
+    Ok(app.hyperliquid_start().await?)
+}
+
+/// Links the waiting API wallet once it is approved. `accept_account`: the user agreed to trade
+/// this account although another one was linked before.
+#[tauri::command]
+pub async fn hyperliquid_check(
+    app: Shown<'_>,
+    accept_account: Option<String>,
+) -> R<HyperliquidCheck> {
+    Ok(app.hyperliquid_check(accept_account.as_deref()).await?)
+}
+
+/// `secret`: a Hyperliquid API wallet's private key.
+#[tauri::command]
+pub async fn hyperliquid_link(app: Shown<'_>, secret: String) -> R<WalletStatus> {
+    Ok(app.hyperliquid_link(secret.into()).await?)
+}
+
+#[tauri::command]
+pub async fn hyperliquid_unlink(app: Shown<'_>) -> R<WalletStatus> {
+    Ok(app.hyperliquid_unlink().await?)
+}
+
+#[tauri::command]
+pub async fn pacifica_claim_access(app: Shown<'_>, code: String) -> R<()> {
     Ok(app.pacifica_claim_access(&code).await?)
 }
 
 /// `amount`: USDC decimal string.
 #[tauri::command]
-pub async fn pacifica_withdraw(app: S<'_>, amount: Decimal) -> R<()> {
+pub async fn pacifica_withdraw(app: Shown<'_>, amount: Decimal) -> R<()> {
     Ok(app.pacifica_withdraw(amount).await?)
 }
 
 /// `amount`: USDC decimal string, ≥ 10. Returns the tx signature.
 #[tauri::command]
-pub async fn pacifica_deposit(app: S<'_>, amount: Decimal) -> R<String> {
+pub async fn pacifica_deposit(app: Shown<'_>, amount: Decimal) -> R<String> {
     Ok(app.pacifica_deposit(amount).await?)
 }
 
 #[tauri::command]
-pub async fn jupiter_claim(app: S<'_>, position_pubkey: String) -> R<Option<String>> {
+pub async fn jupiter_claim(app: Shown<'_>, position_pubkey: String) -> R<Option<String>> {
     Ok(app.jupiter_claim(&position_pubkey).await?)
 }
 
@@ -412,15 +650,133 @@ pub async fn spot_quote(req: SpotQuoteRequest) -> R<SpotQuote> {
     Ok(crate::spot::quote(req).await?)
 }
 
-/// Swaps a quote from `spot_quote` (single use, expires).
+/// Swaps a quote from `spot_quote` (single use, expires), paying at most `fee.max_lamports` in
+/// priority fees. `refuse_freezable`: reject buys of tokens whose issuer can freeze accounts.
 #[tauri::command]
-pub async fn spot_swap(app: S<'_>, quote_id: String) -> R<OrderResult> {
-    Ok(crate::spot::swap(&app, &quote_id).await?)
+pub async fn spot_swap(
+    app: Shown<'_>,
+    quote_id: String,
+    fee: PriorityFee,
+    refuse_freezable: bool,
+    from: Option<OrderFrom>,
+) -> R<SentOrder> {
+    let swap = crate::spot::swap(&app, &quote_id, fee, refuse_freezable);
+    Ok(sent_from(from, swap).await?)
+}
+
+/// What the wallet can sell of one token.
+#[tauri::command]
+pub async fn spot_balance(app: S<'_>, mint: String) -> R<TokenBalance> {
+    Ok(crate::spot::balance(&app, &mint).await?)
+}
+
+/// Sent swaps whose outcome wasn't journaled yet, looked up again. `recorded`: quote ids the UI
+/// has dealt with; they are forgotten first.
+#[tauri::command]
+pub async fn spot_unconfirmed(app: S<'_>, recorded: Vec<String>) -> R<Vec<SwapCheck>> {
+    Ok(crate::spot::unconfirmed(&app, &recorded).await?)
+}
+
+/// The wallet's tokens besides SOL and USDC.
+#[tauri::command]
+pub async fn wallet_tokens(app: S<'_>) -> R<Vec<WalletToken>> {
+    Ok(crate::spot::tokens(&app).await?)
 }
 
 #[tauri::command]
 pub async fn lp_positions(app: S<'_>) -> R<Vec<LpPosition>> {
     Ok(crate::lp::positions(&app).await?)
+}
+
+#[tauri::command]
+pub fn loss_limit_get(app: S<'_>) -> LossLimit {
+    app.loss_limit()
+}
+
+/// None removes the limit. Refused while today's limit is reached.
+#[tauri::command]
+pub async fn loss_limit_set(app: S<'_>, limit_usd: Option<f64>, flatten: bool) -> R<LossLimit> {
+    Ok(app.set_loss_limit(limit_usd, flatten).await?)
+}
+
+// ---------- alerts ----------
+
+/// macOS notification, plus Telegram when connected (its failure is the command's error).
+#[tauri::command]
+pub async fn alert_send(
+    handle: tauri::AppHandle,
+    telegram: State<'_, Arc<Telegram>>,
+    text: String,
+) -> R<()> {
+    notify(&handle, &text);
+    Ok(telegram.send(&text).await?)
+}
+
+fn notify(handle: &tauri::AppHandle, text: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let shown = handle
+        .notification()
+        .builder()
+        .title("Desk")
+        .body(text)
+        .show();
+    if let Err(e) = shown {
+        tracing::warn!(error = %e, "notification not shown");
+    }
+}
+
+/// `alert_send` from Rust: works with every window hidden.
+pub fn alert(handle: &tauri::AppHandle, text: String) {
+    notify(handle, &text);
+    let Some(telegram) = handle.try_state::<Arc<Telegram>>() else {
+        return;
+    };
+    let telegram = telegram.inner().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = telegram.send(&text).await {
+            tracing::warn!(error = %e, "Telegram alert not sent");
+        }
+    });
+}
+
+#[tauri::command]
+pub fn telegram_get(telegram: State<'_, Arc<Telegram>>) -> TelegramStatus {
+    telegram.status()
+}
+
+/// Connects the bot to whoever messaged it last, and sends them a test message.
+#[tauri::command]
+pub async fn telegram_connect(
+    telegram: State<'_, Arc<Telegram>>,
+    token: String,
+) -> R<TelegramStatus> {
+    Ok(telegram.connect(token.trim()).await?)
+}
+
+#[tauri::command]
+pub fn telegram_disconnect(telegram: State<'_, Arc<Telegram>>) -> R<TelegramStatus> {
+    Ok(telegram.disconnect()?)
+}
+
+// ---------- quitting ----------
+
+/// The user confirmed quitting: pause what runs first. Stays open when that leaves orders or
+/// trades behind, and returns them, unless `force`.
+#[tauri::command]
+pub async fn quit(
+    handle: tauri::AppHandle,
+    app: S<'_>,
+    runs: Strats<'_>,
+    force: bool,
+) -> R<Vec<String>> {
+    runs.pause_live("Desk was closed");
+    app.pause_algos().await;
+    let mut left = app.left_behind();
+    left.extend(app.end_dead_man().await);
+    if force || left.is_empty() {
+        crate::quitting::exit(&handle);
+    }
+    Ok(left)
 }
 
 /// desk-server base URL for on-device spot reads (backtests).
@@ -512,6 +868,19 @@ pub fn backtest_reveal(bts: B<'_>, id: String) -> R<()> {
         .map_err(|e| store_err(format!("couldn't show the run folder: {e}")))
 }
 
+/// Saves a trades export and opens it in the default app for .csv (Numbers, Excel, …).
+#[tauri::command]
+pub fn trades_csv_open(handle: tauri::AppHandle, name: String, csv: String) -> R<()> {
+    let dir = handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| store_err(format!("no app data folder: {e}")))?;
+    let path = crate::exports::save(&dir, &name, &csv)
+        .map_err(|e| store_err(format!("couldn't save {name}.csv: {e}")))?;
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .map_err(|e| store_err(format!("couldn't open {}: {e}", path.display())))
+}
+
 #[tauri::command]
 pub fn strategies(bts: B<'_>) -> Vec<String> {
     bts.store().strategies()
@@ -591,3 +960,69 @@ pub fn backtest_window_open(handle: tauri::AppHandle) -> R<()> {
 
 /// Window label; also the `?window=` value `main.tsx` branches on.
 const BACKTEST_WINDOW: &str = "backtest";
+
+// ---------- paper and live strategies ----------
+
+/// Newest first.
+#[tauri::command]
+pub fn strategy_runs(runs: Strats<'_>) -> Vec<StrategyRun> {
+    runs.list()
+}
+
+/// Paper trades a finished backtest's strategy on live candles. Never places an order.
+#[tauri::command]
+pub async fn strategy_paper(
+    app: S<'_>,
+    bts: B<'_>,
+    runs: Strats<'_>,
+    backtest_id: String,
+) -> R<StrategyRun> {
+    Ok(runs.paper(&app, &bts, &backtest_id).await?)
+}
+
+/// Real orders within `limits`, for a strategy with a paper run. Needs an unlocked session.
+#[tauri::command]
+pub async fn strategy_go_live(
+    app: Shown<'_>,
+    runs: Strats<'_>,
+    paper_id: String,
+    limits: StrategyLimits,
+) -> R<StrategyRun> {
+    Ok(runs.go_live(&app.app, &paper_id, limits).await?)
+}
+
+/// Refuses unless the wallet in use is the one that started it.
+#[tauri::command]
+pub async fn strategy_resume(app: S<'_>, runs: Strats<'_>, id: String) -> R<StrategyRun> {
+    Ok(runs.resume(&app, &id).await?)
+}
+
+/// Its position stays open.
+#[tauri::command]
+pub async fn strategy_stop(runs: Strats<'_>, id: String) -> R<StrategyRun> {
+    Ok(runs.stop(&id).await?)
+}
+
+/// Panic: stops every live strategy; returns how many.
+#[tauri::command]
+pub async fn strategy_stop_live(runs: Strats<'_>) -> R<usize> {
+    Ok(runs.stop_live().await)
+}
+
+#[tauri::command]
+pub async fn update_check(handle: tauri::AppHandle) -> R<UpdateStatus> {
+    Ok(crate::updates::check(&handle).await?)
+}
+
+/// Only on the user's click. Restarts Desk when it worked, so it answers only on failure
+/// (code "algos_running" while algos or live strategies run).
+#[tauri::command]
+pub async fn update_install(
+    handle: tauri::AppHandle,
+    app: S<'_>,
+    runs: Strats<'_>,
+    version: String,
+) -> R<()> {
+    runs.check_none_live()?;
+    Ok(crate::updates::install(&handle, &app, &version).await?)
+}

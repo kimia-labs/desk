@@ -48,8 +48,8 @@ function View({ market }: { config: Config; market: MarketRef }) {
                 <td className="px-3 py-1 text-muted-foreground tabular-nums">{i + 1}</td>
                 <td className="py-1 font-mono">{shortKey(h.address)}</td>
                 <td className="py-1">{h.label && <span className="rounded bg-panel-2 px-1.5 text-[10px] text-muted-foreground">{h.label}</span>}</td>
-                <td className="px-3 py-1 text-right font-mono tabular-nums">{formatNumber(h.pct, 2)}%</td>
-                <td className="px-3 py-1 text-right font-mono text-muted-foreground tabular-nums">{h.usd === undefined ? "" : formatCompactUsd(h.usd)}</td>
+                <td className="px-3 py-1 text-right tabular-nums">{formatNumber(h.pct, 2)}%</td>
+                <td className="px-3 py-1 text-right tabular-nums text-muted-foreground">{h.usd === undefined ? "" : formatCompactUsd(h.usd)}</td>
               </tr>
             ))}
           </tbody>

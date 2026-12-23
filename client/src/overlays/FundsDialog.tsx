@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { toast } from "sonner";
+import { useState } from "react";
 import { IconAlertTriangle, IconCheck, IconCircle, IconExternalLink, IconLoader2, IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -7,7 +6,8 @@ import { NumericInput } from "@/components/ui/numeric-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { source, toErrorDto } from "@/data/source";
 import { formatNumber, formatUsd } from "@/lib/format";
-import { ASSET_DECIMALS, CREDIT_WAIT_MS, FUNDS_RULES, isCredited, stepAfterError, type FundsAsset, type FundsStep } from "@/lib/funds";
+import { ASSET_DECIMALS, FUNDS_RULES, stepAfterError, type FundsAsset, type FundsStep } from "@/lib/funds";
+import { arrived, readBalance, watchCredit } from "@/lib/fundsWatch";
 import { openExternal } from "@/lib/persist";
 import { authorize } from "@/lib/touchId";
 import { fundsError } from "@/lib/trading";
@@ -15,12 +15,10 @@ import { cn } from "@/lib/utils";
 import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix } from "@/lib/venueSetup";
 import { VENUE_LABEL } from "@/model";
 import { refreshWalletBalances, useAccount } from "@/store/account";
-import { useMarket } from "@/store/market";
 import { openFunds, useUi, type FundsDirection, type FundsVenue } from "@/store/ui";
 
 /** SOL kept back on deposits for network fees and rent. */
 const SOL_FEE_RESERVE = 0.01;
-const WALLET_POLL_MS = 5_000;
 
 const close = () => useUi.getState().set({ funds: null });
 
@@ -47,7 +45,7 @@ export function FundsDialog() {
   return funds ? <FundsFlow key={`${funds.venue}-${funds.direction}`} venue={funds.venue} direction={funds.direction} /> : null;
 }
 
-type Move = { asset: FundsAsset; amount: number; before: number; sig: string | null; startedAt: number };
+type Move = { asset: FundsAsset; amount: number; sig: string | null };
 
 function FundsFlow({ venue, direction }: { venue: FundsVenue; direction: FundsDirection }) {
   const rules = FUNDS_RULES[venue];
@@ -59,7 +57,6 @@ function FundsFlow({ venue, direction }: { venue: FundsVenue; direction: FundsDi
   const [needsActivation, setNeedsActivation] = useState(false);
   const venueAccount = useAccount((s) => s.desk?.venues.find((v) => v.venue === venue));
   const balances = useAccount((s) => s.walletBalances);
-  const solUsd = useSolUsd();
   const isDeposit = direction === "deposit";
   const verb = isDeposit ? "Deposit" : "Withdraw";
   const label = VENUE_LABEL[venue];
@@ -69,16 +66,9 @@ function FundsFlow({ venue, direction }: { venue: FundsVenue; direction: FundsDi
   const min = rules.min[direction] || undefined;
   const reason = fundsError(amount, { asset, decimals: ASSET_DECIMALS[asset], min, available });
 
-  // what to watch for the credit: venue collateral (deposit) or the wallet's asset (withdraw)
-  const venueFunds = venueAccount ? (venueAccount.collateralUsd ?? venueAccount.equityUsd) : undefined;
-  const walletAsset = balances ? (move?.asset === "SOL" ? balances.sol : balances.usdc) : undefined;
-  const watched = isDeposit ? venueFunds : walletAsset;
-  useCreditWatch(step, move, watched, isDeposit, solUsd, setStep, venue);
-
   const submit = async () => {
     if (reason) return;
     const n = Number(amount);
-    const before = (isDeposit ? venueFunds : asset === "SOL" ? balances?.sol : balances?.usdc) ?? 0;
     setMessage(null);
     setStep("sending");
     const what = `${verb} ${amount} ${asset} ${isDeposit ? "to" : "from"} ${label}`;
@@ -87,11 +77,29 @@ function FundsFlow({ venue, direction }: { venue: FundsVenue; direction: FundsDi
       setMessage("Approval cancelled. Nothing was sent.");
       return;
     }
+    // Phoenix moves the money inside the one transaction, so its confirmation is the proof
+    const isWatched = venue === "pacifica";
+    let before = 0;
+    if (isWatched) {
+      try {
+        before = await readBalance(venue, direction);
+      } catch (e) {
+        setStep("form");
+        setMessage(`Couldn't read the ${isDeposit ? label : "wallet"} balance to compare with. Nothing was sent. ${toErrorDto(e).message}`);
+        return;
+      }
+    }
     try {
       const sig = await send(venue, direction, asset, amount);
-      setMove({ asset, amount: n, before, sig, startedAt: Date.now() });
+      setMove({ asset, amount: n, sig });
+      if (!isWatched) {
+        setStep("done");
+        arrived(venue, direction);
+        return;
+      }
       setStep("crediting");
       void refreshWalletBalances();
+      void watchCredit(venue, direction, n, before, setStep);
     } catch (e) {
       const err = toErrorDto(e);
       if (err.code === BETA_CODE) useUi.getState().setVenueGate("pacifica", "beta_required");
@@ -100,6 +108,8 @@ function FundsFlow({ venue, direction }: { venue: FundsVenue; direction: FundsDi
       setNeedsActivation(err.kind === "not_onboarded" && venue === "phoenix");
       setStep(next.step);
       setMessage(next.message);
+      // it may still land: say so if it does
+      if (next.step === "unknown" && isWatched) void watchCredit(venue, direction, n, before, (s) => s === "done" && setStep(s));
     }
   };
 
@@ -183,42 +193,6 @@ async function send(venue: FundsVenue, direction: FundsDirection, asset: FundsAs
   return null;
 }
 
-/** Crediting: refresh wallet balances while waiting; done once the watched balance rises, slow after the wait. */
-function useCreditWatch(
-  step: FundsStep,
-  move: Move | null,
-  watched: number | undefined,
-  isDeposit: boolean,
-  solUsd: number | undefined,
-  setStep: (s: FundsStep) => void,
-  venue: FundsVenue,
-) {
-  const isWaiting = step === "crediting";
-  useEffect(() => {
-    if (!isWaiting || !move) return;
-    const poll = setInterval(() => void refreshWalletBalances(), WALLET_POLL_MS);
-    const slow = setTimeout(() => setStep("slow"), Math.max(0, move.startedAt + CREDIT_WAIT_MS - Date.now()));
-    return () => {
-      clearInterval(poll);
-      clearTimeout(slow);
-    };
-  }, [isWaiting, move, setStep]);
-  useEffect(() => {
-    if (!move || (step !== "crediting" && step !== "slow")) return;
-    const price = move.asset === "SOL" && isDeposit ? solUsd : undefined;
-    if (!isCredited(isDeposit ? "deposit" : "withdraw", move.amount, move.before, watched, price)) return;
-    setStep("done");
-    void refreshWalletBalances();
-    // funded now: the ticket's "not activated / deposit" gate no longer applies
-    if (isDeposit) useUi.getState().setVenueGate(venue, null);
-    toast.success(isDeposit ? `${VENUE_LABEL[venue]}: deposit credited` : `${VENUE_LABEL[venue]}: withdrawal received in your wallet`);
-  }, [move, step, watched, isDeposit, solUsd, setStep, venue]);
-}
-
-function useSolUsd(): number | undefined {
-  return useMarket((s) => s.tickers["pacifica:SOL"]?.mark ?? s.tickers["phoenix:SOL"]?.mark ?? undefined);
-}
-
 const maxString = (value: number, asset: FundsAsset) => {
   const d = asset === "USDC" ? 2 : 4;
   return String(Math.floor(value * 10 ** d) / 10 ** d);
@@ -228,7 +202,7 @@ function AvailableLine({ label, value, asset, onMax }: { label: string; value: n
   const text = value === undefined ? "—" : asset === "USDC" ? formatUsd(value) : `${formatNumber(value, 4)} SOL`;
   return (
     <p className="flex items-center gap-2 text-[12px] text-muted-foreground">
-      {label} <span className="font-mono text-foreground tabular-nums">{text}</span>
+      {label} <span className="tabular-nums text-foreground">{text}</span>
       {onMax && (
         <button type="button" onClick={onMax} className="ml-auto rounded-sm px-1 text-[11px] font-medium text-primary hover:underline">
           Max
@@ -262,9 +236,9 @@ function Progress({ step, venue, isDeposit, move, message }: { step: FundsStep; 
       state: step === "done" ? "done" : step === "crediting" ? "active" : step === "slow" ? "warn" : "pending",
       detail:
         step === "slow"
-          ? `Not showing yet. It still arrives on its own; balances update automatically.`
+          ? "Not there yet. Desk keeps checking for an hour, also with this closed."
           : step === "crediting"
-            ? "Watching balances…"
+            ? "Watching the balance. You can close this."
             : undefined,
     },
   ];
@@ -282,7 +256,7 @@ function Progress({ step, venue, isDeposit, move, message }: { step: FundsStep; 
         ))}
       </ol>
       {move && (
-        <p className="font-mono text-[12px] text-muted-foreground tabular-nums">
+        <p className="tabular-nums text-[12px] text-muted-foreground">
           {formatNumber(move.amount, move.asset === "USDC" ? 2 : 4)} {move.asset}
           {move.sig && (
             <button
@@ -357,6 +331,6 @@ function Footer(p: { step: FundsStep; verb: string; reason: string | null; canSu
         )}
       </>
     );
-  // crediting / slow / done / unknown: nothing to retry blindly; closing keeps watching via the app
+  // crediting / slow / done / unknown: nothing to retry blindly; lib/fundsWatch keeps watching after a close
   return <Button onClick={close}>{p.step === "done" ? "Done" : "Close"}</Button>;
 }

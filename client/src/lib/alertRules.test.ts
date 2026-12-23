@@ -14,6 +14,13 @@ test("price rule fires on the cross only, not while it stays past the level", ()
   expect(step({ ...rule, above: false }, { tickers: ticker(151) }, { tickers: ticker(149) })).toHaveLength(1);
 });
 
+test("a condition already true when its data loads is not a cross", () => {
+  const rule: AlertRule = { id: "r", kind: "price", marketId: "pacifica:SOL", label: "SOL-PERP", above: true, px: 150 };
+  expect(step(rule, {}, { tickers: ticker(151) })).toEqual([]);
+  const quoted = [{ coin: "SOL", quote: { spreadApr: 0.6 } } as ArbRow];
+  expect(step({ id: "r", kind: "funding", minApr: 0.5 }, { arb: [{ coin: "SOL" } as ArbRow] }, { arb: quoted })).toEqual([]);
+});
+
 test("funding rule fires when a coin's spread APR reaches the minimum", () => {
   const rule: AlertRule = { id: "r", kind: "funding", minApr: 0.5 };
   const arb = (spreadApr: number) => [{ coin: "SOL", quote: { spreadApr } } as ArbRow];

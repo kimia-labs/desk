@@ -1,4 +1,4 @@
-import { useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { IconCheck, IconChevronDown, IconPlus, IconX } from "@tabler/icons-react";
 import {
   DropdownMenu,
@@ -17,6 +17,8 @@ import { useUi } from "@/store/ui";
 import { FOCUS_RING } from "@/shell/navClasses";
 
 const SHORTCUT_SLOTS = 9;
+/** Characters that fit the narrowest tab (80px). */
+const SHORT_NAME = 7;
 const TEXT_BTN = cn(
   "flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] font-semibold tracking-wide text-muted-foreground uppercase transition-colors duration-150 hover:bg-panel hover:text-foreground",
   FOCUS_RING,
@@ -40,10 +42,10 @@ export function BoardTabs({ onCloseBoard }: Props) {
 
   return (
     <div className="flex min-w-0 items-center gap-1">
-      <button type="button" onClick={() => useUi.getState().set({ view: "board" })} aria-label="Show boards" className={cn(TEXT_BTN, isBoardView && "text-foreground")}>
+      <button type="button" onClick={() => useUi.getState().set({ view: "board" })} aria-label="Show boards" className={cn(TEXT_BTN, isBoardView && "text-foreground max-xl:hidden")}>
         Main
       </button>
-      <span className="mx-1 h-4 w-px shrink-0 bg-line" aria-hidden />
+      <span className={cn("mx-1 h-4 w-px shrink-0 bg-line", isBoardView && "max-xl:hidden")} aria-hidden />
       <div role="tablist" aria-label="Boards" className="flex min-w-0 items-center gap-0.5 overflow-x-auto">
         {boards.map((board) => (
           <BoardTab
@@ -56,8 +58,8 @@ export function BoardTabs({ onCloseBoard }: Props) {
           />
         ))}
       </div>
-      <button type="button" onClick={addDefaultBoard} className={TEXT_BTN}>
-        <IconPlus className="h-3.5 w-3.5" aria-hidden /> New
+      <button type="button" onClick={addDefaultBoard} aria-label="New board" className={TEXT_BTN}>
+        <IconPlus className="h-3.5 w-3.5" aria-hidden /> <span className="max-xl:hidden">New</span>
       </button>
       <LayoutsMenu onRename={setRenamingId} onCloseBoard={onCloseBoard} />
     </div>
@@ -73,6 +75,10 @@ type TabProps = {
 };
 
 function BoardTab({ board, isActive, isRenaming, onRename, onClose }: TabProps) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (isActive) ref.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [isActive]);
   const commit = (name: string) => {
     if (name.trim()) useBoards.getState().renameBoard(board.id, name.trim());
     onRename(null);
@@ -84,9 +90,12 @@ function BoardTab({ board, isActive, isRenaming, onRename, onClose }: TabProps) 
 
   return (
     <div
+      ref={ref}
       className={cn(
-        "group flex h-7 shrink-0 items-center rounded-md pr-0.5 text-[12px] transition-colors duration-150",
+        "group flex h-7 items-center rounded-md pr-0.5 text-[12px] transition-colors duration-150",
         isActive ? "skeuo bg-panel text-foreground" : "text-muted-foreground hover:bg-panel/60 hover:text-foreground",
+        // long names give way first; what still does not fit scrolls
+        isActive || isRenaming || board.name.length <= SHORT_NAME ? "shrink-0" : "min-w-20",
       )}
     >
       {isRenaming ? (
@@ -105,7 +114,7 @@ function BoardTab({ board, isActive, isRenaming, onRename, onClose }: TabProps) 
           aria-selected={isActive}
           onClick={() => showBoard(board.id)}
           onDoubleClick={() => onRename(board.id)}
-          className={cn("h-full max-w-40 truncate rounded-md pr-1 pl-2.5", FOCUS_RING)}
+          className={cn("h-full min-w-0 max-w-28 truncate rounded-md pr-1 pl-2.5 xl:max-w-40", FOCUS_RING)}
         >
           {board.name}
         </button>
@@ -115,7 +124,7 @@ function BoardTab({ board, isActive, isRenaming, onRename, onClose }: TabProps) 
         onClick={onClose}
         aria-label={`Close board ${board.name}`}
         className={cn(
-          "flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-panel-2 hover:text-foreground focus-visible:opacity-100",
+          "flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-panel-2 hover:text-foreground focus-visible:opacity-100",
           isActive ? "opacity-100" : "opacity-0 group-hover:opacity-100",
           FOCUS_RING,
         )}

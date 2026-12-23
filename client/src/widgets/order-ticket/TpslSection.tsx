@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import { IconChevronDown } from "@tabler/icons-react";
 import { NumericInput } from "@/components/ui/numeric-input";
 import { Label } from "@/components/ui/label";
@@ -17,9 +16,9 @@ export const EMPTY_TPSL: TpslDraft = { open: false, tp: EMPTY_LEG, sl: EMPTY_LEG
 /** Keeps the section open for the next order; only the typed legs reset. */
 export const clearTpslLegs = (draft: TpslDraft): TpslDraft => ({ ...EMPTY_TPSL, open: draft.open });
 
-/** Typed leg → prices (% mode resolves against entry); undefined while the trigger is empty. */
+/** Typed leg → prices (% mode resolves against entry); undefined while it is empty. A limit without a trigger is no exit: it gets trigger 0, which validateTpsl refuses. */
 function resolveLeg(leg: LegDraft, entry: number, side: PerpSide, kind: TpslKind): TpslLeg | undefined {
-  if (leg.trigger.trim() === "") return undefined;
+  if (leg.trigger.trim() === "") return leg.limit.trim() === "" ? undefined : { trigger: 0, limit: Number(leg.limit) };
   const typed = Number(leg.trigger);
   const trigger = leg.mode === "pct" ? tpslTrigger(entry, typed, side, kind) : typed;
   return leg.limit.trim() === "" ? { trigger } : { trigger, limit: Number(leg.limit) };
@@ -27,7 +26,16 @@ function resolveLeg(leg: LegDraft, entry: number, side: PerpSide, kind: TpslKind
 
 export type TpslLegs = { takeProfit?: TpslLeg; stopLoss?: TpslLeg };
 
-/** Both legs of an open section, resolved against entry; empty when the section doesn't apply. */
+/** What a collapsed section still sends, e.g. "TP 210 · SL 5%"; "" when nothing is typed. */
+export function typedLegs({ tp, sl }: TpslDraft): string {
+  const text = (label: string, leg: LegDraft) => {
+    if (leg.trigger.trim() === "") return leg.limit.trim() === "" ? null : `${label}: no trigger`;
+    return `${label} ${leg.trigger}${leg.mode === "pct" ? "%" : ""}`;
+  };
+  return [text("TP", tp), text("SL", sl)].filter(Boolean).join(" · ");
+}
+
+/** Both typed legs, resolved against entry. A collapsed section still counts: hiding a stop must not drop it. */
 export function resolveLegs(draft: TpslDraft, entry: number, side: PerpSide): TpslLegs {
   return { takeProfit: resolveLeg(draft.tp, entry, side, "tp"), stopLoss: resolveLeg(draft.sl, entry, side, "sl") };
 }
@@ -46,14 +54,14 @@ export function tpslReviewRows(legs: TpslLegs, decimals: number): [string, strin
 const LEG_LABEL: Record<TpslKind, string> = { tp: "Take profit", sl: "Stop loss" };
 const ERROR_KEY: Record<TpslKind, keyof TpslErrors> = { tp: "takeProfit", sl: "stopLoss" };
 export const PCT_DECIMALS = 2;
-export const INPUT_CLASS ="h-9 rounded-control border-0 bg-background/40 font-mono text-[13px] dark:bg-background/40";
+export const INPUT_CLASS ="h-9 rounded-control border-0 bg-background/40 tabular-nums text-[13px] dark:bg-background/40";
 const TRIGGER_MODES: { value: TriggerMode; label: string }[] = [
   { value: "price", label: "Price" },
   { value: "pct", label: "%" },
 ];
 const MODE_ITEM_CLASS = "h-5 rounded-[5px]! px-2 text-[11px] text-muted-foreground data-[state=on]:bg-panel-2 data-[state=on]:text-foreground";
 
-/** Collapsible TP / SL legs (perps, not reduce-only). `children` = extra tools shown when open (risk sizing). */
+/** Collapsible TP / SL legs (perps, not reduce-only). */
 export function TpslSection({
   id,
   draft,
@@ -62,7 +70,6 @@ export function TpslSection({
   side,
   decimals,
   errors,
-  children,
 }: {
   id: string;
   draft: TpslDraft;
@@ -71,7 +78,6 @@ export function TpslSection({
   side: PerpSide;
   decimals: number;
   errors: TpslErrors;
-  children?: ReactNode;
 }) {
   const bodyId = `${id}-tpsl`;
   return (
@@ -83,8 +89,9 @@ export function TpslSection({
         onClick={() => onChange({ ...draft, open: !draft.open })}
         className="flex items-center justify-between text-muted-foreground hover:text-foreground"
       >
-        <span>TP / SL</span>
-        <IconChevronDown className={cn("h-3.5 w-3.5 transition-transform", draft.open && "rotate-180")} aria-hidden />
+        <span className="shrink-0">TP / SL</span>
+        {!draft.open && <span className="ml-auto truncate pl-3 pr-1.5 tabular-nums text-foreground">{typedLegs(draft)}</span>}
+        <IconChevronDown className={cn("h-3.5 w-3.5 shrink-0 transition-transform", draft.open && "rotate-180")} aria-hidden />
       </button>
       {draft.open ? (
         <div id={bodyId} className="flex flex-col gap-3">
@@ -100,7 +107,6 @@ export function TpslSection({
               error={errors[ERROR_KEY[kind]]}
             />
           ))}
-          {children}
         </div>
       ) : null}
     </section>
@@ -156,7 +162,7 @@ function LegField({
       {error ? (
         <p className="text-[11px] text-neg">{error}</p>
       ) : showResolved ? (
-        <p className="font-mono text-[11px] text-muted-foreground">≈ {formatNumber(resolved.trigger, decimals)}</p>
+        <p className="tabular-nums text-[11px] text-muted-foreground">≈ {formatNumber(resolved.trigger, decimals)}</p>
       ) : null}
     </div>
   );

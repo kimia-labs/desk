@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import type { StreamEvent, Sub } from "@/model";
+import { isOld, oldNotice, useOld } from "@/lib/oldData";
 import { serverSource } from "./server";
 import type { DataSource } from "./source";
 
@@ -31,6 +32,7 @@ const status = (venue: string, s: string) => ({ type: "status", data: { venue, s
 
 function rig() {
   const sockets: FakeSocket[] = [];
+  const down: boolean[] = [];
   const localEvents: Array<(e: StreamEvent) => void> = [];
   const local = {
     kind: "rust",
@@ -53,10 +55,11 @@ function rig() {
     local,
     openSocket: (url) => (sockets.push(new FakeSocket(url)), sockets.at(-1)!),
     fetch: fetchFn as unknown as typeof fetch,
+    onDown: (d) => down.push(d),
   });
   const got: StreamEvent[] = [];
   const close = src.openStream((e) => got.push(e));
-  return { src, local, sockets, localEvents, fetchFn, got, close };
+  return { src, local, down, sockets, localEvents, fetchFn, got, close };
 }
 
 beforeEach(() => jest.useFakeTimers());
@@ -140,6 +143,14 @@ test("jupiter_predict (Polymarket data) never touches the server: reads and subs
   expect(r.fetchFn).not.toHaveBeenCalled();
 });
 
+test("hyperliquid is read on the device, funding history included", async () => {
+  const r = rig();
+  const local = r.local as unknown as Record<string, unknown>;
+  local.fundingHistory = async () => ["local"];
+  expect(await r.src.markets("hyperliquid")).toEqual(["local"] as never);
+  expect(await r.src.fundingHistory("hyperliquid", "SOL", 1, 2)).toEqual(["local"] as never);
+});
+
 test("on-device venue status passes through from rust; Retry for it skips the server socket", async () => {
   const r = rig();
   r.sockets[0].open();
@@ -174,4 +185,59 @@ test("CoinGecko reads go to /v1/cg with the client header; /health gives cgStatu
   const cg = { status: "exhausted", spentToday: 9, budgetToday: 9 };
   r.fetchFn.mockImplementation(async () => new Response(JSON.stringify({ status: "ok", coingecko: cg })));
   expect(await r.src.cgStatus()).toEqual(cg);
+});
+
+test("server lost: Pacifica and Phoenix come from rust until it is back, spot and launches wait", async () => {
+  const r = rig();
+  const BONK: Sub = { type: "ticker", venue: "solana", symbol: "Bonk" };
+  r.src.setSubs([SOL, BONK, { type: "launches" }]);
+  r.sockets[0].open();
+  r.sockets[0].push([status("phoenix", "ok")]);
+  r.localEvents[0](status("phoenix", "ok")); // rust's own link, hidden while the server serves
+  expect(r.got).toHaveLength(1);
+
+  r.sockets[0].close();
+  expect(r.down).toEqual([true]);
+  expect(r.local.setSubs).toHaveBeenLastCalledWith([SOL]);
+  expect(r.got.at(-1)).toEqual(status("phoenix", "ok"));
+  r.localEvents[0](status("phoenix", "stale"));
+  expect(r.got.at(-1)).toEqual(status("phoenix", "stale"));
+  expect(await r.src.candles("phoenix", "SOL", "1m", 1, 2)).toEqual(["local"] as never);
+  expect(r.fetchFn).not.toHaveBeenCalled();
+
+  jest.advanceTimersByTime(1_000);
+  r.sockets[1].open();
+  expect(r.down).toEqual([true, false]);
+  expect(r.local.setSubs).toHaveBeenLastCalledWith([]);
+  expect(await r.src.markets("phoenix")).toEqual([1] as never);
+});
+
+test("a server that never answers counts as lost", () => {
+  const r = rig();
+  jest.advanceTimersByTime(10_000);
+  expect(r.down).toEqual([true]);
+});
+
+test("a read the server can't be reached for is answered by rust; a refusal is not", async () => {
+  const r = rig();
+  r.fetchFn.mockImplementation(async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  expect(await r.src.markets("phoenix")).toEqual(["local"] as never);
+  await expect(r.src.tokenOverview("Mint1")).rejects.toMatchObject({ kind: "network" });
+  r.fetchFn.mockImplementation(async () => new Response("<html>bad gateway", { status: 502 }));
+  expect(await r.src.markets("pacifica")).toEqual(["local"] as never);
+  r.fetchFn.mockImplementation(async () => new Response(JSON.stringify({ kind: "rejected", message: "no" }), { status: 400 }));
+  await expect(r.src.markets("phoenix")).rejects.toMatchObject({ kind: "rejected" });
+});
+
+test("old CoinGecko answers are marked until a new one comes", async () => {
+  const r = rig();
+  r.fetchFn.mockImplementation(async () => new Response("{}", { headers: { "x-desk-old": "7200", "retry-after": "3600" } }));
+  const old = await r.src.tokenSafety("Mint1");
+  expect(isOld(old)).toBe(true);
+  expect(oldNotice(useOld.getState())).toStartWith("Some data is old. New data ");
+  r.fetchFn.mockImplementation(async () => new Response("{}"));
+  expect(isOld(await r.src.tokenSafety("Mint1"))).toBe(false);
+  expect(oldNotice(useOld.getState())).toBeNull();
 });

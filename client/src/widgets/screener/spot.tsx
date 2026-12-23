@@ -1,3 +1,4 @@
+import { TokenIcon } from "@/components/TokenIcon";
 import { useReducer } from "react";
 import { WidgetEmpty, WidgetError, WidgetLoading, cgErrorCopy } from "@/board/WidgetStates";
 import { ChangeText } from "@/components/market";
@@ -6,7 +7,7 @@ import { formatCompactUsd } from "@/lib/format";
 import { usePoll } from "@/lib/usePoll";
 
 const POLL_MS = 120_000;
-const num = "w-[12ch] px-2 text-right font-mono tabular-nums";
+const num = "w-[12ch] px-2 text-right tabular-nums";
 const usd = (v?: number) => (v === undefined ? "—" : formatCompactUsd(v));
 
 /** Top Solana pools by 24h volume (CoinGecko megafilter), filtered by symbol. */
@@ -35,6 +36,7 @@ export function SpotTable({ query }: { query: string }) {
           {rows.map((p) => (
             <tr key={p.address} className="h-[var(--row-h)] hover:bg-panel-2">
               <td className="truncate px-2 font-medium" title={`${p.name} · ${p.dex}`}>
+                <TokenIcon mint={p.baseMint} symbol={p.baseSymbol} />
                 {p.baseSymbol}
               </td>
               <td className={num}>${p.priceUsd.toPrecision(4)}</td>

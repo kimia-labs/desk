@@ -1,6 +1,5 @@
 //! Slice 7 / 7b (#74, #92): pool candles for backtests, recorded cohorts.
 
-use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -10,7 +9,7 @@ use desk_model::{CohortPool, CohortPools};
 use serde::Deserialize;
 use sqlx::PgPool;
 
-use super::{Cg, Q, Reply, cached, error, on, require};
+use super::{Cg, Q, Reply, answer, cached, error, on, require};
 use crate::coingecko::limit::Class;
 use crate::coingecko::{candles, valid};
 use crate::history::now_secs;
@@ -98,7 +97,7 @@ async fn cohort(db: Option<PgPool>, q: Q<CohortQuery>) -> Reply {
         recorded_since: since.unwrap_or_else(now_secs),
         pools,
     };
-    Ok(Json(serde_json::to_value(reply).unwrap_or_default()))
+    Ok(answer(reply, None))
 }
 
 /// `(pool, mint, kind, dex, at)` from `launches`.

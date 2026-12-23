@@ -133,7 +133,7 @@ where
     }
 }
 
-fn candles_csv(candles: &[Candle]) -> String {
+pub(crate) fn candles_csv(candles: &[Candle]) -> String {
     let mut out = String::from("time,open,high,low,close,volume\n");
     for c in candles {
         let _ = writeln!(
@@ -166,7 +166,7 @@ pub fn read_candles(dir: &Path, market_id: &str) -> Option<Vec<Candle>> {
         .collect()
 }
 
-fn funding_csv(rates: &[FundingRate]) -> String {
+pub(crate) fn funding_csv(rates: &[FundingRate]) -> String {
     let mut out = String::from("time,rate\n");
     for r in rates {
         let _ = writeln!(out, "{},{}", r.time, r.rate);

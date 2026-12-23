@@ -132,7 +132,7 @@ function TableCard({ runId, table }: { runId: string; table: BtTable }) {
         <p className="text-[13px] text-muted-foreground">Empty table.</p>
       ) : (
         <div className="max-h-[60vh] overflow-auto rounded-control ring-1 ring-line">
-          <table className="w-max min-w-full border-collapse font-mono text-[12px] tabular-nums">
+          <table className="w-max min-w-full border-collapse tabular-nums text-[12px]">
             <thead className="sticky top-0 z-10 bg-panel-2 text-left text-[11px] text-muted-foreground">
               <tr>
                 {columns.map((name, c) => (

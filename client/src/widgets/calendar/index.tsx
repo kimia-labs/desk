@@ -50,7 +50,7 @@ function View() {
           <ul>
             {items.map((e) => (
               <li key={e.id} className="flex items-start gap-2 px-3 py-1.5">
-                <span className="w-14 shrink-0 font-mono text-[11px] text-muted-foreground">{timeLabel(e)}</span>
+                <span className="w-14 shrink-0 tabular-nums text-[11px] text-muted-foreground">{timeLabel(e)}</span>
                 <span className="flex min-w-0 flex-1 flex-col gap-1">
                   <span className="line-clamp-2 leading-snug">{e.title}</span>
                   <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">

@@ -1,13 +1,17 @@
-import type { Market, OrderRequest, Position, TpSl } from "@/model";
+import { sizeText } from "@/lib/bestVenue";
+import { VENUE_LABEL, type Market, type OrderRequest, type Position, type TpSl } from "@/model";
 import type { TpslLeg as PositionLeg } from "@/lib/tradeActions";
 import {
-  DEFAULT_SLIPPAGE_BPS,
   TAKER_FEE,
   decimal,
+  exitWarning,
   insufficient,
   leverageError,
   marginFor,
+  minOrderSize,
+  minOrderText,
   priceError,
+  priceWarning,
   sizeError,
   stepDecimals,
   validateTpsl,
@@ -15,6 +19,9 @@ import {
   type PerpSide,
   type TpslLeg,
 } from "@/lib/trading";
+import { marketSlippageBps } from "@/store/settings";
+import { isSameCoin } from "@/widgets/order-ticket/carryOver";
+import type { TicketLeverage } from "@/widgets/order-ticket/leverage";
 import { tpslError } from "@/widgets/positions/positionMath";
 
 // Pure builders for the Complex orders widget: Bracket (entry + TP + SL as one OrderRequest)
@@ -27,45 +34,38 @@ export type BracketDraft = {
   entryType: EntryType;
   limitPrice: string;
   size: string;
-  leverage: number;
   takeProfit: string;
   stopLoss: string;
 };
 
-export const DEFAULT_LEVERAGE = 5;
 export const EMPTY_BRACKET: BracketDraft = {
   side: "long",
   entryType: "market",
   limitPrice: "",
   size: "",
-  leverage: DEFAULT_LEVERAGE,
   takeProfit: "",
   stopLoss: "",
 };
 
-const DEFAULT_LOT = 0.01;
-const SIZE_DECIMALS_WITHOUT_LOT = 6;
-
-type Sizing = Pick<Market, "symbol" | "tick" | "lot" | "decimals" | "minSize" | "maxLeverage">;
-
 export type BracketContext = {
-  market: Sizing;
+  market: Market;
   /** taker-side top of book (or last) used for market entries */
   marketPrice: number;
   availableUsd?: number;
+  leverage: TicketLeverage;
 };
 
 export type BracketQuote = { entry: number; size: number; notional: number; margin: number; fee: number };
 
 const parsed = (text: string) => Number(text) || 0;
 const leg = (text: string): TpslLeg | undefined => (text.trim() === "" ? undefined : { trigger: Number(text) });
-const priceDecimals = (m: Sizing) => stepDecimals(m.tick, m.decimals);
+export const priceDecimals = (m: Market) => stepDecimals(m.tick, m.decimals);
 
 export function bracketQuote(draft: BracketDraft, ctx: BracketContext): BracketQuote {
   const entry = draft.entryType === "limit" ? parsed(draft.limitPrice) : ctx.marketPrice;
   const size = parsed(draft.size);
   const notional = size * entry;
-  return { entry, size, notional, margin: marginFor(notional, draft.leverage), fee: notional * TAKER_FEE };
+  return { entry, size, notional, margin: marginFor(notional, ctx.leverage.value), fee: notional * TAKER_FEE };
 }
 
 export function bracketLegs(draft: Pick<BracketDraft, "takeProfit" | "stopLoss">) {
@@ -75,13 +75,14 @@ export function bracketLegs(draft: Pick<BracketDraft, "takeProfit" | "stopLoss">
 /** First reason the bracket can't be sent, else null. */
 export function bracketError(draft: BracketDraft, ctx: BracketContext): string | null {
   const q = bracketQuote(draft, ctx);
-  const minOrder = Math.max(ctx.market.lot ?? DEFAULT_LOT, ctx.market.minSize ?? 0);
   if (draft.entryType === "limit" && !(q.entry > 0)) return "Enter a limit price";
   const limitProblem = draft.entryType === "limit" ? priceError(q.entry, ctx.market.tick, "Limit price") : null;
   if (limitProblem) return limitProblem;
   if (!(q.entry > 0)) return "Waiting for a price";
   if (!(q.size > 0)) return "Enter a size";
-  const sizeProblem = sizeError(q.size, { minOrder, lot: ctx.market.lot, symbol: ctx.market.symbol }) ?? leverageError(draft.leverage, ctx.market.maxLeverage);
+  const minOrder = minOrderSize(ctx.market, q.entry);
+  if (q.size < minOrder) return minOrderText(minOrder, ctx.market.symbol, q.entry);
+  const sizeProblem = sizeError(q.size, { minOrder, lot: ctx.market.lot, symbol: ctx.market.symbol }) ?? (ctx.leverage.toSend === undefined ? null : leverageError(ctx.leverage.toSend, ctx.market.maxLeverage));
   if (sizeProblem) return sizeProblem;
   const legs = bracketLegs(draft);
   if (!legs.takeProfit) return "Enter a take profit";
@@ -100,19 +101,48 @@ export function buildBracket(draft: BracketDraft, ctx: BracketContext, clientId:
   const kind: OrderRequest["kind"] =
     draft.entryType === "limit"
       ? { type: "limit", price: decimal(parsed(draft.limitPrice), decimals), tif: "gtc" }
-      : { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS };
+      : { type: "market", slippageBps: marketSlippageBps() };
   return {
     clientId,
     symbol: ctx.market.symbol,
     side: draft.side === "long" ? "buy" : "sell",
     kind,
-    size: { unit: "base", value: decimal(parsed(draft.size), stepDecimals(ctx.market.lot, SIZE_DECIMALS_WITHOUT_LOT)) },
+    size: { unit: "base", value: sizeText(parsed(draft.size), ctx.market) },
     reduceOnly: false,
-    leverage: draft.leverage,
+    leverage: ctx.leverage.toSend,
     takeProfit: wireTpsl(legs.takeProfit, decimals),
     stopLoss: wireTpsl(legs.stopLoss, decimals),
   };
 }
+
+/** "Bracket Long 1.5 SOL" */
+export const bracketLabel = (draft: BracketDraft, market: Market) => {
+  const size = parsed(draft.size);
+  return `Bracket ${draft.side === "long" ? "Long" : "Short"}${size > 0 ? ` ${sizeText(size, market)}` : ""} ${market.symbol}`;
+};
+
+/** Review and approval text, read from the order that is sent. */
+export function describeBracket(draft: BracketDraft, ctx: BracketContext): string {
+  const { kind, takeProfit, stopLoss } = buildBracket(draft, ctx, "");
+  const at = kind.type === "limit" ? ` @ ${kind.price}` : "";
+  const exits = [takeProfit && `TP ${takeProfit.triggerPrice}`, stopLoss && `SL ${stopLoss.triggerPrice}`].filter(Boolean).join(", ");
+  return `${bracketLabel(draft, ctx.market)}${at} on ${VENUE_LABEL[ctx.market.venue]}${exits && ` · ${exits}`}`;
+}
+
+/** Why the limit price or an exit needs an explicit confirm, or null. `liq`: est. liquidation price after the entry. */
+export function bracketPriceNote(draft: BracketDraft, ctx: BracketContext, liq?: number | null): string | null {
+  const { side } = draft;
+  const limit = draft.entryType === "limit" && priceWarning({ side: side === "long" ? "buy" : "sell", price: parsed(draft.limitPrice), market: ctx.marketPrice });
+  const exits = exitWarning({ side, price: bracketQuote(draft, ctx).entry, liqs: [liq], ...bracketLegs(draft) });
+  return [limit, exits].filter(Boolean).join(". ") || null;
+}
+
+/** What stays typed on another market, as in the ticket: the size and exits only for the same coin, never the limit price. */
+export const carryBracket = (from: Market, to: Market, draft: BracketDraft): BracketDraft => ({
+  ...draft,
+  limitPrice: "",
+  ...(isSameCoin(from, to) ? {} : { size: "", takeProfit: "", stopLoss: "" }),
+});
 
 // ---- OCO exit ----
 
@@ -136,3 +166,7 @@ export function exitLegs(draft: ExitDraft, decimals: number): Record<PositionLeg
   const wire = (text: string): TpSl => ({ triggerPrice: decimal(Number(text), decimals), limitPrice: null });
   return { takeProfit: wire(draft.takeProfit), stopLoss: wire(draft.stopLoss) };
 }
+
+/** Why the typed exits need an explicit confirm, or null. */
+export const exitNote = (position: Position, draft: ExitDraft, liq: number | null | undefined) =>
+  exitWarning({ side: position.side, price: position.mark, than: "mark", liqs: [liq], takeProfit: leg(draft.takeProfit), stopLoss: leg(draft.stopLoss) });

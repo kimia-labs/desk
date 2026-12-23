@@ -1,7 +1,9 @@
+import { iconOf, isVenueSpot } from "@/lib/venueSpot";
 import { useRef, useState } from "react";
-import { IconPlus, IconX } from "@tabler/icons-react";
+import { IconChartLine, IconList, IconPlus, IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CoinIcon, FlashNumber, VenueLogo } from "@/components/market";
 import { cn } from "@/lib/utils";
 import { formatCents, formatNumber } from "@/lib/format";
@@ -14,10 +16,11 @@ import { useMarket } from "@/store/market";
 import { tickerSub, useSubs } from "@/data/connect";
 import { ChangeWithArrow } from "@/widgets/ChangeWithArrow";
 import type { WidgetModule } from "@/widgets/types";
+import { Compare } from "./Compare";
 
 type Tab = "perps" | "spot" | "predictions";
 /** `spot` is absent in boards saved before spot tokens. */
-export type WatchlistConfig = { perps: MarketRef[]; spot?: MarketRef[]; predictions: MarketRef[]; tab: Tab };
+export type WatchlistConfig = { perps: MarketRef[]; spot?: MarketRef[]; predictions: MarketRef[]; tab: Tab; view?: "list" | "compare" };
 
 const TABS: { value: Tab; label: string; kind: Market["kind"] }[] = [
   { value: "perps", label: "Perps", kind: "perp" },
@@ -74,11 +77,23 @@ function View({ id, config }: { id: string; config: WatchlistConfig }) {
             ))}
           </TabsList>
         </Tabs>
-        <MarketPicker onSelect={add} supports={supports}>
-          <Button ref={addButton} variant="ghost" size="icon-xs" aria-label="Add market to watchlist">
-            <IconPlus aria-hidden />
-          </Button>
-        </MarketPicker>
+        <div className="flex items-center gap-1">
+          {tab === "perps" && (
+            <ToggleGroup type="single" size="sm" spacing={0} value={config.view ?? "list"} onValueChange={(v) => v && save({ view: v as WatchlistConfig["view"] })} aria-label="View">
+              <ToggleGroupItem value="list" aria-label="List" title="List" className="h-6 min-w-0 px-1.5">
+                <IconList aria-hidden />
+              </ToggleGroupItem>
+              <ToggleGroupItem value="compare" aria-label="Compare" title="Compare" className="h-6 min-w-0 px-1.5">
+                <IconChartLine aria-hidden />
+              </ToggleGroupItem>
+            </ToggleGroup>
+          )}
+          <MarketPicker onSelect={add} supports={supports}>
+            <Button ref={addButton} variant="ghost" size="icon-xs" aria-label="Add market to watchlist">
+              <IconPlus aria-hidden />
+            </Button>
+          </MarketPicker>
+        </div>
       </div>
 
       {refs.length === 0 ? (
@@ -86,6 +101,12 @@ function View({ id, config }: { id: string; config: WatchlistConfig }) {
           message={`No ${tabInfo.label.toLowerCase()} in this watchlist.`}
           action={{ label: "Add market", onClick: () => addButton.current?.click() }}
         />
+      ) : tab === "perps" && config.view === "compare" ? (
+        <div className="min-h-0 flex-1">
+          <FeedGate venues={venues}>
+            <Compare refs={refs} />
+          </FeedGate>
+        </div>
       ) : (
         <FeedGate venues={venues}>
           <ul className="min-h-0 flex-1 overflow-y-auto py-1">
@@ -138,7 +159,7 @@ function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: Row
         aria-pressed={active}
         className="flex h-[var(--row-h)] w-full items-center gap-2 px-3 text-left text-[12px] hover:bg-panel-2"
       >
-        {isPrediction ? <VenueLogo venue={market.venue} size={16} /> : <CoinIcon symbol={label} src={market.image} size={18} />}
+        {isPrediction ? <VenueLogo venue={market.venue} size={16} /> : <CoinIcon {...(isVenueSpot(market) ? iconOf(market) : { symbol: label, src: market.image })} size={18} />}
         <span className="min-w-0 flex-1 truncate font-medium">{label}</span>
         {!isPrediction && <VenueLogo venue={market.venue} size={12} />}
         {ticker ? (
@@ -149,7 +170,7 @@ function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: Row
             <ChangeWithArrow value={ticker.change24h} className="w-20" />
           </>
         ) : (
-          <span className="w-42 text-right font-mono text-faint">—</span>
+          <span className="w-42 text-right tabular-nums text-faint">—</span>
         )}
       </button>
       <button
@@ -165,7 +186,7 @@ function WatchRow({ ref_, active, onSelect, onRemove, onDragStart, onDrop }: Row
 }
 
 function Settings() {
-  return <p className="text-[12px] text-muted-foreground">Add markets with ＋, drag rows to reorder, hover a row to remove it.</p>;
+  return <p className="text-[12px] text-muted-foreground">Add markets with ＋, drag rows to reorder, hover a row to remove it. Compare shows your perps on one chart.</p>;
 }
 
 const DEFAULT_CONFIG: WatchlistConfig = {

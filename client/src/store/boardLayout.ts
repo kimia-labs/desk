@@ -36,3 +36,8 @@ export function trimTopGap(layout: GridItem[]): GridItem[] {
   if (!Number.isFinite(topRow) || topRow === 0) return layout;
   return layout.map((l) => ({ ...l, y: l.y - topRow }));
 }
+
+/** Row height that makes `rows` fill the board; below `min` the board scrolls instead. 1px spare: RGL rounds each widget to whole pixels. */
+export function fitRowHeight(boardHeight: number, rows: number, margin: number, min: number): number {
+  return Math.max(min, (boardHeight - 1 + margin) / rows - margin);
+}

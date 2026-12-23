@@ -3,26 +3,26 @@ import { toast } from "sonner";
 import { IconLoader2 } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Label } from "@/components/ui/label";
-import { source, toErrorDto } from "@/data/source";
+import { toErrorDto } from "@/data/source";
 import { tickerSub, useSubs } from "@/data/connect";
 import { formatNumber, formatUsd } from "@/lib/format";
-import { playFill } from "@/lib/sound";
 import { authorize } from "@/lib/touchId";
-import { leverageError, needsReview, orderOutcome, stepDecimals } from "@/lib/trading";
+import { availableFor, needsReview, stepDecimals } from "@/lib/trading";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type ErrorDto, type Market, type OrderResult } from "@/model";
-import { useAccount } from "@/store/account";
+import { VENUE_LABEL, type ErrorDto, type Market } from "@/model";
+import { useAccount, usePositions } from "@/store/account";
+import { announce, checkFlight, holdUnconfirmed, isLocked, lock, lockKey, setFlight, unlock, useFlights, type Flight } from "@/store/flights";
+import { sendOrder } from "@/store/journal";
+import { useMarginMode } from "@/store/marginMode";
 import { useMarket } from "@/store/market";
-import { LeverageField } from "@/widgets/order-ticket/LeverageField";
+import { LeverageNotes, LeverageSetting, LeverageWarning } from "@/widgets/order-ticket/LeverageField";
+import { leverageChanges, leverageText, ticketLeverage, useVenueLeverage, type LeveragePick } from "@/widgets/order-ticket/leverage";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { AmountField, NumberField, Segmented } from "@/widgets/order-ticket/fields";
+import { liqAfter } from "@/widgets/order-ticket/liq";
 import { tpslReviewRows } from "@/widgets/order-ticket/TpslSection";
-import { EMPTY_BRACKET, bracketError, bracketLegs, bracketQuote, buildBracket, type BracketDraft, type EntryType } from "./complexOrders";
-
-/** In flight = one order at a time. "checking": venue never confirmed; locked until orderStatus settles it, never re-sent. */
-type Flight = { clientId: string; phase: "sending" | "checking"; describe: string; requested: number };
+import { EMPTY_BRACKET, bracketError, bracketLabel, bracketLegs, bracketPriceNote, bracketQuote, buildBracket, carryBracket, describeBracket, priceDecimals, type BracketDraft, type EntryType } from "./complexOrders";
 
 const RATE_LIMIT_FALLBACK_MS = 5_000;
 const SIDES = [
@@ -37,7 +37,7 @@ const ENTRY_TYPES = [
 export function BracketForm({ id, market }: { id: string; market: Market }) {
   useSubs([tickerSub(market), { type: "book", venue: market.venue, symbol: market.symbol, depth: 1 }]);
   const wallet = useAccount((s) => s.wallet);
-  const availableUsd = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd);
+  const availableUsd = useAccount((s) => availableFor(s.desk?.venues.find((v) => v.venue === market.venue), market.symbol));
   const feed = useMarket((s) => s.feeds[market.venue]);
   const last = useMarket((s) => s.tickers[market.id]?.last ?? 0);
   const book = useMarket((s) => s.books[market.id]);
@@ -47,22 +47,36 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
 
   const [draft, setDraft] = useState<BracketDraft>(EMPTY_BRACKET);
   const [review, setReview] = useState<{ pct?: number } | null>(null);
-  const [flight, setFlight] = useState<Flight | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const busy = useRef(false);
+  const [shownMarket, setShownMarket] = useState(market);
+  if (shownMarket.id !== market.id) {
+    setShownMarket(market);
+    setDraft(carryBracket(shownMarket, market, draft));
+    setReview(null);
+  }
+  // in the store, so an order stays locked through a board, tab or market switch
+  const key = lockKey(`${id}:bracket`, wallet.pubkey);
+  const held = useFlights((s) => s.locks[key]);
+  const isChecking = held?.flight?.phase === "checking";
+  const [pick, setPick] = useState<LeveragePick>();
   const patch = (p: Partial<BracketDraft>) => setDraft((d) => ({ ...d, ...p }));
 
   const isLong = draft.side === "long";
-  const priceDecimals = stepDecimals(market.tick, market.decimals);
+  const decimals = priceDecimals(market);
   const takerTop = isLong ? book?.asks[0]?.price : book?.bids[0]?.price;
-  const ctx = { market, marketPrice: takerTop ?? last, availableUsd };
+  // the ticket's rules: the venue's leverage stands until the trader picks one here
+  const venueLeverage = useVenueLeverage(market, wallet.kind === "key", held === undefined);
+  useMarginMode([market], wallet.kind === "key");
+  const lev = ticketLeverage(market, venueLeverage, pick?.marketId === market.id ? pick.value : undefined, false);
+  const leverageLines = leverageChanges([market], market, usePositions(), venueLeverage, lev.toSend);
+  const ctx = { market, marketPrice: takerTop ?? last, availableUsd, leverage: lev };
   const quote = bracketQuote(draft, ctx);
-  const label = `Bracket ${isLong ? "Long" : "Short"}${quote.size > 0 ? ` ${formatNumber(quote.size, 4)}` : ""} ${market.symbol}`;
-  const describe = `${label} ${market.name} on ${VENUE_LABEL[market.venue]}`;
-  const reason = accountBlock() ?? leverageError(draft.leverage, market.maxLeverage) ?? bracketError(draft, ctx);
+  const label = bracketLabel(draft, market);
+  const describe = describeBracket(draft, ctx);
+  const priceNote = bracketPriceNote(draft, ctx, liqAfter(market, draft.side, quote.size, quote.entry, quote.fee, lev.isKnown ? lev.value : undefined));
+  const reason = accountBlock() ?? bracketError(draft, ctx);
   const rows: [string, string][] = [
-    [draft.entryType === "limit" ? "Entry" : "Est. entry", quote.entry > 0 ? formatNumber(quote.entry, market.decimals) : "—"],
-    ...tpslReviewRows(bracketLegs(draft), market.decimals),
+    [draft.entryType === "limit" ? "Entry" : "Est. entry", quote.entry > 0 ? formatNumber(quote.entry, draft.entryType === "limit" ? decimals : market.decimals) : "—"],
+    ...tpslReviewRows(bracketLegs(draft), decimals),
     ["Fee", formatUsd(quote.fee)],
     ["Margin req.", formatUsd(quote.margin)],
   ];
@@ -70,70 +84,50 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
   function accountBlock(): string | null {
     if (wallet.kind === "none") return "Connect a wallet to trade";
     if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
-    if (market.isolatedOnly) return "Isolated-margin market, not supported yet";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
     if (gate === "geo_blocked") return "Not available in your region";
     if (gate) return `Set up ${VENUE_LABEL[market.venue]} in the Order ticket first`;
     return null;
   }
 
-  const settle = () => {
-    setFlight(null);
-    busy.current = false;
-  };
-
   function submit() {
-    if (busy.current || flight || reason) return;
-    const r = needsReview({ kind: "perp", notional: quote.notional, leverage: draft.leverage, reduceOnly: false }, availableUsd, { confirmOrders, largeOrderPct });
-    if (r.review) return setReview({ pct: r.pct });
+    if (isLocked(key) || reason) return;
+    const r = needsReview({ kind: "perp", notional: quote.notional, leverage: lev.value, reduceOnly: false }, availableUsd, { confirmOrders, largeOrderPct });
+    if (r.review || priceNote) return setReview({ pct: r.pct });
     void execute();
   }
 
   async function execute() {
-    if (busy.current || reason) return;
-    busy.current = true;
+    if (reason || !lock(key)) return;
     setReview(null);
-    if (!(await authorize(describe))) {
-      busy.current = false;
+    if (!(await authorize(describe).catch(() => false))) {
+      unlock(key);
       return void toast.info("Touch ID cancelled");
     }
     const order = buildBracket(draft, ctx, crypto.randomUUID());
-    const sent: Flight = { clientId: order.clientId, phase: "sending", describe, requested: quote.size };
-    setFlight(sent);
+    const sent: Flight = {
+      clientId: order.clientId,
+      venue: market.venue,
+      phase: "sending",
+      since: Date.now(),
+      describe,
+      label,
+      requested: quote.size,
+      price: quote.entry,
+      formatPrice: (p) => formatNumber(p, market.decimals),
+      // a second click must not send it again; what was typed since then stays
+      onLanded: () => setDraft((now) => (now === draft ? { ...now, size: "", takeProfit: "", stopLoss: "" } : now)),
+    };
+    setFlight(key, sent);
     try {
-      report(await source.placeOrder(market.venue, order), sent);
-      settle();
+      announce(await sendOrder(market.venue, order, "ticket"), sent);
+      unlock(key);
     } catch (e) {
       const err = toErrorDto(e);
-      if (err.kind === "unknown") return setFlight({ ...sent, phase: "checking" });
-      settle();
+      if (err.kind === "unknown") return holdUnconfirmed(key, sent);
+      unlock(key);
       onError(err);
     }
-  }
-
-  /** Manual only: ask the venue what became of the unconfirmed order. */
-  async function refresh() {
-    if (!flight || refreshing) return;
-    setRefreshing(true);
-    try {
-      const result = await source.orderStatus(market.venue, flight.clientId);
-      if (result === null) toast.error(`Order didn't go through: ${flight.describe}. Nothing was filled.`);
-      else report(result, flight);
-      settle();
-    } catch (e) {
-      const err = toErrorDto(e);
-      if (err.kind !== "unknown") toast.error(`Couldn't check the order: ${err.message}`);
-    } finally {
-      setRefreshing(false);
-    }
-  }
-
-  function report(result: OrderResult, f: Flight) {
-    const at = formatNumber(result.avgPrice ?? quote.entry, market.decimals);
-    const o = orderOutcome(result, f.describe, f.requested, at);
-    toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
-    if (o.level !== "error") patch({ takeProfit: "", stopLoss: "" });
-    if (result.status === "filled" || result.status === "partially_filled") playFill();
   }
 
   function onError(err: ErrorDto) {
@@ -166,7 +160,7 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
           placeholder={last ? formatNumber(last, market.decimals) : "0"}
           onChange={(limitPrice) => patch({ limitPrice })}
           step={market.tick}
-          decimals={priceDecimals}
+          decimals={decimals}
           suffix={<span className="text-muted-foreground">USD</span>}
         />
       )}
@@ -181,31 +175,26 @@ export function BracketForm({ id, market }: { id: string; market: Market }) {
         decimals={market.lot ? stepDecimals(market.lot, 0) : undefined}
         suffix={<span className="text-muted-foreground">{market.symbol}</span>}
       />
-      <div className="flex items-center gap-2">
-        <Label htmlFor={`${id}-lev`} className="text-[12px] font-normal text-muted-foreground">
-          Leverage
-        </Label>
-        <LeverageField id={`${id}-lev`} value={draft.leverage} max={market.maxLeverage} symbol={market.symbol} onChange={(leverage) => patch({ leverage })} />
-      </div>
+      <LeverageSetting id={id} market={market} lev={lev} hasKey={wallet.kind === "key"} onPick={setPick} />
+      <LeverageNotes market={market} lines={leverageLines} />
       <div className="grid grid-cols-2 gap-2">
-        <NumberField id={`${id}-tp`} label="Take profit" placeholder="Trigger price" decimals={priceDecimals} value={draft.takeProfit} onChange={(takeProfit) => patch({ takeProfit })} />
-        <NumberField id={`${id}-sl`} label="Stop loss" placeholder="Trigger price" decimals={priceDecimals} value={draft.stopLoss} onChange={(stopLoss) => patch({ stopLoss })} />
+        <NumberField id={`${id}-tp`} label="Take profit" placeholder="Trigger price" decimals={decimals} value={draft.takeProfit} onChange={(takeProfit) => patch({ takeProfit })} />
+        <NumberField id={`${id}-sl`} label="Stop loss" placeholder="Trigger price" decimals={decimals} value={draft.stopLoss} onChange={(stopLoss) => patch({ stopLoss })} />
       </div>
+      {market.venue === "hyperliquid" && draft.entryType === "limit" && <p className="text-[11px] text-warn">TP / SL start once the whole order fills</p>}
       <SummaryRows rows={rows} />
-      {flight?.phase === "checking" && <CheckingStatus refreshing={refreshing} onRefresh={refresh} />}
+      {isChecking && <CheckingStatus refreshing={held.isChecking} onRefresh={() => void checkFlight(key)} />}
       <Button
         onClick={submit}
-        disabled={reason !== null || flight !== null}
+        disabled={reason !== null || held !== undefined}
         title={reason ?? undefined}
-        className={cn(
-          "h-11 w-full rounded-control text-[13px] font-semibold disabled:opacity-100",
-          reason || flight ? "bg-panel-2 text-muted-foreground" : isLong ? "skeuo bg-pos text-neutral-950 hover:bg-pos/90" : "skeuo bg-neg text-neutral-950 hover:bg-neg/90",
-        )}
+        size="cta"
+        className={reason || held ? "bg-fill-strong text-muted-foreground disabled:opacity-100" : cn("text-neutral-950", isLong ? "bg-pos" : "bg-neg")}
       >
-        {flight ? <IconLoader2 className="animate-spin" aria-hidden /> : null}
-        {flight ? (flight.phase === "sending" ? "Submitting…" : "Waiting for the venue") : (reason ?? label)}
+        {held ? <IconLoader2 className="animate-spin" aria-hidden /> : null}
+        {held ? (isChecking ? "Waiting for the venue" : "Submitting…") : (reason ?? label)}
       </Button>
-      <ReviewDialog open={review !== null} pct={review?.pct} describe={describe} rows={[["Leverage", `${draft.leverage}x`], ...rows]} confirmLabel={label} onCancel={() => setReview(null)} onConfirm={() => void execute()} />
+      <ReviewDialog open={review !== null} pct={review?.pct} priceNote={priceNote} describe={describe} rows={[["Leverage", leverageText([market], market, lev)], ...rows]} leverageLines={leverageLines} confirmLabel={label} onCancel={() => setReview(null)} onConfirm={() => void execute()} />
     </div>
   );
 }
@@ -216,7 +205,7 @@ function SummaryRows({ rows }: { rows: [string, string][] }) {
       {rows.map(([k, v]) => (
         <div key={k} className="flex items-baseline justify-between">
           <dt className="text-muted-foreground">{k}</dt>
-          <dd className="font-mono tabular-nums">{v}</dd>
+          <dd className="tabular-nums">{v}</dd>
         </div>
       ))}
     </dl>
@@ -237,6 +226,8 @@ function CheckingStatus({ refreshing, onRefresh }: { refreshing: boolean; onRefr
 function ReviewDialog(p: {
   open: boolean;
   pct?: number;
+  priceNote: string | null;
+  leverageLines: string[];
   describe: string;
   rows: [string, string][];
   confirmLabel: string;
@@ -248,6 +239,8 @@ function ReviewDialog(p: {
     <Dialog open={p.open} onOpenChange={(isOpen) => (isOpen ? null : p.onCancel())}>
       <DialogContent
         onOpenAutoFocus={(e) => {
+          // an odd price: focus starts on Cancel, so Enter doesn't send it
+          if (p.priceNote) return;
           e.preventDefault();
           confirmRef.current?.focus();
         }}
@@ -258,10 +251,16 @@ function ReviewDialog(p: {
         </DialogHeader>
         {p.pct === undefined ? null : (
           <p className="text-[12px]">
-            This order uses <span className="font-mono text-warn tabular-nums">{Math.round(p.pct)}%</span> of your available balance.
+            This order uses <span className="tabular-nums text-warn">{Math.round(p.pct)}%</span> of your available balance.
+          </p>
+        )}
+        {p.priceNote && (
+          <p role="alert" className="text-[12px] text-warn">
+            {p.priceNote}. Check it before you send.
           </p>
         )}
         <SummaryRows rows={p.rows} />
+        <LeverageWarning lines={p.leverageLines} />
         <DialogFooter>
           <Button variant="secondary" onClick={p.onCancel}>
             Cancel

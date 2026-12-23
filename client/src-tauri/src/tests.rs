@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use desk_hyperliquid::Approval;
 use desk_model::*;
 use desk_signer::{FileVault, Keystore, Secret, SystemClock, Vault};
 use serde_json::json;
@@ -14,7 +15,12 @@ use zeroize::Zeroizing;
 
 use crate::app::{App, KeyStores, Setup, batched_sink};
 use crate::dto::*;
+use crate::transfers::{MoveKind, MoveStatus};
 use desk_wire::{BATCH_EVERY, ErrorKind, Merged};
+
+mod moves;
+mod venue_extras;
+mod wallets;
 
 /// In-memory OS vault. Clones share storage: one "Keychain" across app restarts.
 #[derive(Default, Clone)]
@@ -71,6 +77,26 @@ struct FakeVenue {
     signed_by: Mutex<Vec<Pubkey>>,
     tpsl_calls: Mutex<Vec<TpslCall>>,
     cancel_all_calls: Mutex<Vec<Option<String>>>,
+    /// Realised PnL of one fill made now.
+    /// Fills only paging back finds.
+    older: Mutex<Vec<Fill>>,
+    lost: Mutex<Option<f64>>,
+    /// Limits rest instead of filling.
+    rests: AtomicBool,
+    /// Orders and cancels fail as if the network were down.
+    is_down: AtomicBool,
+    /// Orders already on the book.
+    open_orders: Mutex<Vec<OpenOrder>>,
+    /// Hourly rate, and what it paid today.
+    funding: Mutex<Option<(f64, f64)>>,
+    /// A fill waits for its stop; what each try could sign with.
+    unguarded: AtomicBool,
+    guarded_by: Mutex<Vec<Option<Pubkey>>>,
+    /// The venue's own running TWAPs.
+    twaps: Mutex<Vec<VenueTwap>>,
+    /// Scheduled cancels asked for, and whether the venue refuses them.
+    schedules: Mutex<Vec<Option<i64>>>,
+    refuses: AtomicBool,
 }
 
 type TpslCall = (String, Side, Option<TpSl>, Option<TpSl>);
@@ -92,6 +118,17 @@ fn venue(id: VenueId, fail_runs: usize) -> Arc<FakeVenue> {
         signed_by: Mutex::default(),
         tpsl_calls: Mutex::default(),
         cancel_all_calls: Mutex::default(),
+        lost: Mutex::default(),
+        older: Mutex::default(),
+        rests: AtomicBool::new(false),
+        is_down: AtomicBool::new(false),
+        open_orders: Mutex::default(),
+        funding: Mutex::default(),
+        unguarded: AtomicBool::new(false),
+        guarded_by: Mutex::default(),
+        twaps: Mutex::default(),
+        schedules: Mutex::default(),
+        refuses: AtomicBool::new(false),
     })
 }
 
@@ -106,6 +143,9 @@ fn acct(venue: VenueId, equity: f64) -> VenueAccount {
         collateral_usd: None,
         available_usd: None,
         margin_used_usd: None,
+        balances: vec![],
+        pools: vec![],
+        twaps: vec![],
     }
 }
 
@@ -138,7 +178,24 @@ impl Venue for FakeVenue {
         }])
     }
     async fn tickers(&self) -> Result<Vec<Ticker>> {
-        Ok(vec![])
+        let Some((rate, _)) = *self.funding.lock().unwrap() else {
+            return Ok(vec![]);
+        };
+        let id = Market::make_id(self.id, "SOL");
+        let v = json!({"marketId": id, "last": 100.0, "mark": 100.0, "change24h": 0.0,
+            "fundingLong": rate, "updatedAt": 0});
+        Ok(vec![serde_json::from_value(v).unwrap()])
+    }
+    async fn funding_payments(&self, _: &Pubkey, _: i64) -> Result<Vec<FundingPayment>> {
+        let Some((_, paid)) = *self.funding.lock().unwrap() else {
+            return Err(unsupported("funding payments"));
+        };
+        Ok(vec![FundingPayment {
+            symbol: "SOL".into(),
+            payout_usd: paid,
+            position_size: 1.0,
+            at: crate::app::unix_ms(),
+        }])
     }
     async fn book(&self, _: &str) -> Result<Book> {
         if self.id == VenueId::JupiterPredict {
@@ -161,9 +218,41 @@ impl Venue for FakeVenue {
         Ok(vec![])
     }
     async fn account(&self, _: &Pubkey) -> Result<VenueAccount> {
+        if self.is_down.load(Ordering::SeqCst) {
+            return Err(Error::Network("down".into()));
+        }
         Ok(VenueAccount {
             available_usd: Some(500.0),
+            open_orders: self.open_orders.lock().unwrap().clone(),
+            twaps: self.twaps.lock().unwrap().clone(),
             ..acct(self.id, 10.0)
+        })
+    }
+    async fn fills(&self, _: &Pubkey) -> Result<Vec<Fill>> {
+        let Some(pnl) = *self.lost.lock().unwrap() else {
+            return Err(Error::Other("no history".into()));
+        };
+        Ok(vec![Fill {
+            id: "f".into(),
+            venue: self.id,
+            symbol: "SOL".into(),
+            side: OrderSide::Sell,
+            price: 100.0,
+            size: 1.0,
+            fee_usd: 0.0,
+            pnl_usd: Some(pnl),
+            at: crate::app::unix_ms(),
+            order_id: None,
+            tx_sig: None,
+        }])
+    }
+    async fn fills_since(&self, owner: &Pubkey, since: i64) -> Result<FillHistory> {
+        let mut fills = self.fills(owner).await?;
+        fills.extend(self.older.lock().unwrap().clone());
+        fills.retain(|f| f.at >= since);
+        Ok(FillHistory {
+            fills,
+            complete_from: since,
         })
     }
     async fn run(
@@ -182,19 +271,31 @@ impl Venue for FakeVenue {
         }
     }
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
+        if self.is_down.load(Ordering::SeqCst) {
+            return Err(Error::Network("down".into()));
+        }
         signer.sign(b"order", SignPurpose::Trade).await?;
         self.signed_by.lock().unwrap().push(signer.pubkey());
+        let rests = self.rests.load(Ordering::SeqCst);
         Ok(OrderResult {
             client_id: req.client_id.clone(),
             venue_order_id: Some("1".into()),
-            status: OrderStatus::Filled,
-            filled_size: 1.0,
+            status: if rests {
+                OrderStatus::Open
+            } else {
+                OrderStatus::Filled
+            },
+            filled_size: if rests { 0.0 } else { 1.0 },
             avg_price: Some(100.0),
             tx_signature: None,
             message: None,
         })
     }
-    async fn cancel_order(&self, _: &str, _: &str, signer: &dyn Signer) -> Result<()> {
+    async fn cancel_order(&self, _: &str, id: &str, signer: &dyn Signer) -> Result<()> {
+        if self.is_down.load(Ordering::SeqCst) {
+            return Err(Error::Network("down".into()));
+        }
+        (self.open_orders.lock().unwrap()).retain(|o| o.venue_order_id != id);
         self.signed_by.lock().unwrap().push(signer.pubkey());
         Ok(())
     }
@@ -229,6 +330,34 @@ impl Venue for FakeVenue {
             .push(symbol.map(Into::into));
         Ok(2)
     }
+    async fn start_twap(&self, _: &TwapRequest, _: &dyn Signer) -> Result<String> {
+        Ok("7".into())
+    }
+    async fn cancel_twap(&self, _: &str, id: &str, _: &dyn Signer) -> Result<()> {
+        self.twaps.lock().unwrap().retain(|t| t.id != id);
+        Ok(())
+    }
+    async fn schedule_cancel(&self, at: Option<i64>, _: &dyn Signer) -> Result<()> {
+        if self.is_down.load(Ordering::SeqCst) {
+            return Err(Error::Network("down".into()));
+        }
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(Error::Rejected {
+                code: "venue".into(),
+                message: "not enough volume".into(),
+            });
+        }
+        self.schedules.lock().unwrap().push(at);
+        Ok(())
+    }
+    fn has_unguarded_fills(&self) -> bool {
+        self.unguarded.load(Ordering::SeqCst)
+    }
+    async fn guard_fills(&self, signer: Option<&dyn Signer>) -> Vec<String> {
+        let by = signer.map(|s| s.pubkey());
+        self.guarded_by.lock().unwrap().push(by);
+        by.map_or(vec!["NO stop-loss".into()], |_| vec![])
+    }
     async fn order_status(&self, _: &Pubkey, _: &str) -> Result<Option<OrderResult>> {
         Ok(None)
     }
@@ -240,10 +369,21 @@ struct FakeSetup {
     binds: Mutex<Vec<(Pubkey, Pubkey)>>,
     main: Mutex<Option<Pubkey>>,
     withdraws: Mutex<Vec<(Pubkey, Decimal)>>,
+    /// Hyperliquid's answer, and the addresses it was asked about.
+    approval: Mutex<Approval>,
+    asked: Mutex<Vec<String>>,
+}
+
+fn approved(account: &str, valid_until: Option<i64>) -> Approval {
+    Approval::Approved {
+        account: account.into(),
+        valid_until,
+    }
 }
 
 #[async_trait]
 impl Setup for Arc<FakeSetup> {
+    fn phoenix_fee(&self, _: crate::dto::PhoenixFee) {}
     async fn phoenix_register(&self, main: &dyn Signer) -> Result<String> {
         Ok(format!("reg:{}", main.pubkey()))
     }
@@ -256,6 +396,11 @@ impl Setup for Arc<FakeSetup> {
     ) -> Result<String> {
         Ok(format!("{deposit}:{asset}:{amount}:{}", main.pubkey()))
     }
+    async fn hyperliquid_approval(&self, agent: &str) -> Result<Approval> {
+        self.asked.lock().unwrap().push(agent.into());
+        Ok(self.approval.lock().unwrap().clone())
+    }
+    fn hyperliquid_user(&self, _account: Option<String>) {}
     async fn pacifica_bind_agent(&self, main: &dyn Signer, agent: &Pubkey) -> Result<()> {
         main.sign(b"bind", SignPurpose::Approve).await?;
         if self.bind_fails.load(Ordering::SeqCst) {
@@ -314,6 +459,15 @@ impl Setup for Arc<FakeSetup> {
     }
 }
 
+/// An unread history is unknown; only a venue without an account has moved nothing.
+#[test]
+fn account_history_is_unknown_not_empty_when_a_venue_fails() {
+    use crate::app::known;
+    assert_eq!(known::<u8>(Err(Error::Network("down".into()))), None);
+    assert_eq!(known::<u8>(Err(Error::NotOnboarded)), Some(vec![]));
+    assert_eq!(known(Ok(vec![1])), Some(vec![1]));
+}
+
 type Events = Arc<Mutex<Vec<StreamEvent>>>;
 
 struct Rig {
@@ -345,13 +499,17 @@ fn rig_stores(fail_runs: usize, keys: KeyStores, dir: std::path::PathBuf) -> Rig
         venue(VenueId::Phoenix, 0),
         venue(VenueId::JupiterPredict, 0),
     ];
+    rig_venues(venues, keys, dir)
+}
+
+fn rig_venues(venues: Vec<Arc<FakeVenue>>, keys: KeyStores, dir: std::path::PathBuf) -> Rig {
     let setup = Arc::new(FakeSetup::default());
     let dyn_venues: Vec<Arc<dyn Venue>> =
         venues.iter().map(|v| v.clone() as Arc<dyn Venue>).collect();
     let app = App::new(dyn_venues, Box::new(setup.clone()), keys, dir.clone());
     let events: Events = Arc::default();
     let sink = events.clone();
-    app.stream_open(Box::new(move |e| sink.lock().unwrap().push(e)));
+    app.stream_open("main", Box::new(move |e| sink.lock().unwrap().push(e)));
     Rig {
         app,
         venues,
@@ -361,14 +519,39 @@ fn rig_stores(fail_runs: usize, keys: KeyStores, dir: std::path::PathBuf) -> Rig
     }
 }
 
+/// An app over the given venues with an unlocked wallet, and its data dir.
+pub(crate) async fn trading_app(venues: Vec<Arc<dyn Venue>>) -> (Arc<App>, std::path::PathBuf) {
+    let dir = temp_dir();
+    let keys = stores(&keys(), &dir);
+    let app = App::new(
+        venues,
+        Box::new(Arc::new(FakeSetup::default())),
+        keys,
+        dir.clone(),
+    );
+    app.wallet_create(pw(), true, None).await.unwrap();
+    app.session_unlock(None).await.unwrap();
+    (app, dir)
+}
+
 fn keys() -> FakeVault {
     FakeVault::default()
 }
 
 impl Rig {
+    async fn delete(&self, password: Option<crate::app::Password>) -> Result<WalletStatus> {
+        let st = self.app.wallet_status();
+        let shown = st.pubkey.or(st.saved);
+        self.app.wallet_delete(password, shown.as_deref()).await
+    }
+
     /// New wallet with Touch ID on (the fake "Touch ID" always succeeds), like the old Keychain.
     async fn create(&self) -> WalletStatus {
-        self.app.wallet_create(pw(), true).await.unwrap().status
+        self.app
+            .wallet_create(pw(), true, None)
+            .await
+            .unwrap()
+            .status
     }
 }
 
@@ -527,15 +710,18 @@ fn ipc_json_shapes() {
         kind: WalletKind::WatchOnly,
         pubkey: Some("x".into()),
         pacifica_agent: None,
+        hyperliquid: None,
+        hyperliquid_pending: None,
         saved: None,
         saved_kind: None,
+        wallets: vec![],
         storage: WalletStorage::Keychain,
         password_set: false,
         touch_id: true,
     };
     assert_eq!(
         serde_json::to_value(w).unwrap(),
-        json!({"kind": "watch_only", "pubkey": "x", "storage": "keychain",
+        json!({"kind": "watch_only", "pubkey": "x", "wallets": [], "storage": "keychain",
                "passwordSet": false, "touchId": true})
     );
 }
@@ -544,27 +730,30 @@ fn ipc_json_shapes() {
 async fn routes_subscriptions_and_wallet_accounts() {
     let r = rig();
     r.app.start();
-    r.app.stream_set(vec![
-        Sub::Ticker {
-            venue: VenueId::Phoenix,
-            symbol: "SOL".into(),
-        },
-        Sub::Ticker {
-            venue: VenueId::Phoenix,
-            symbol: "SOL".into(),
-        },
-        Sub::Book {
-            venue: BookVenue::Merged(Merged::Merged),
-            symbol: "ETH".into(),
-            depth: None,
-            venues: None,
-        },
-        Sub::Candles {
-            venue: VenueId::JupiterPredict,
-            symbol: "m1".into(),
-            interval: "1h".into(),
-        },
-    ]);
+    r.app.stream_set(
+        "main",
+        vec![
+            Sub::Ticker {
+                venue: VenueId::Phoenix,
+                symbol: "SOL".into(),
+            },
+            Sub::Ticker {
+                venue: VenueId::Phoenix,
+                symbol: "SOL".into(),
+            },
+            Sub::Book {
+                venue: BookVenue::Merged(Merged::Merged),
+                symbol: "ETH".into(),
+                depth: None,
+                venues: None,
+            },
+            Sub::Candles {
+                venue: VenueId::JupiterPredict,
+                symbol: "m1".into(),
+                interval: "1h".into(),
+            },
+        ],
+    );
     settle().await;
     let subs = |i: usize| r.venues[i].subs.lock().unwrap().clone();
     let book = |s: &str| Subscription::Book { symbol: s.into() };
@@ -588,7 +777,7 @@ async fn routes_subscriptions_and_wallet_accounts() {
     );
 
     let pk = "11111111111111111111111111111111";
-    let st = r.app.wallet_watch(pk.into()).await.unwrap();
+    let st = r.app.wallet_watch(pk.into(), None).await.unwrap();
     assert_eq!(st.kind, WalletKind::WatchOnly);
     settle().await;
     let owner = Subscription::Account {
@@ -597,15 +786,63 @@ async fn routes_subscriptions_and_wallet_accounts() {
     for i in 0..3 {
         assert_eq!(subs(i)[0], owner, "account streams for every venue");
     }
-    r.app.stream_set(vec![Sub::Book {
-        venue: BookVenue::Merged(Merged::Merged),
-        symbol: "SOL".into(),
-        depth: Some(5),
-        venues: Some(vec![VenueId::Phoenix]),
-    }]);
+    r.app.stream_set(
+        "main",
+        vec![Sub::Book {
+            venue: BookVenue::Merged(Merged::Merged),
+            symbol: "SOL".into(),
+            depth: Some(5),
+            venues: Some(vec![VenueId::Phoenix]),
+        }],
+    );
     settle().await;
     assert_eq!(subs(0), vec![owner.clone()]);
     assert_eq!(subs(1), vec![owner, book("SOL")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn windows_have_their_own_stream_over_the_same_venue_links() {
+    let r = rig();
+    r.app.start();
+    let ticker = |symbol: &str| Sub::Ticker {
+        venue: VenueId::Phoenix,
+        symbol: symbol.into(),
+    };
+    let want = |symbol: &str| Subscription::Ticker {
+        symbol: symbol.into(),
+    };
+    let popped: Events = Arc::default();
+    let sink = popped.clone();
+    r.app
+        .stream_open("widget-1", Box::new(move |e| sink.lock().unwrap().push(e)));
+    assert_eq!(
+        popped.lock().unwrap().len(),
+        1,
+        "the new window gets the desk"
+    );
+    r.app.stream_set("main", vec![ticker("SOL")]);
+    r.app
+        .stream_set("widget-1", vec![ticker("SOL"), ticker("BTC")]);
+    settle().await;
+    let mut subs = r.venues[1].subs.lock().unwrap().clone();
+    subs.sort_by_key(|s| format!("{s:?}"));
+    assert_eq!(subs, [want("BTC"), want("SOL")]);
+
+    let before = (r.events.lock().unwrap().len(), popped.lock().unwrap().len());
+    r.app.on_event(Event::Status {
+        venue: VenueId::Phoenix,
+        status: VenueStatus::Stale,
+    });
+    let count = |e: &Events, from: usize| e.lock().unwrap().len() - from;
+    assert!(
+        count(&r.events, before.0) > 0,
+        "the main window still hears"
+    );
+    assert_eq!(count(&r.events, before.0), count(&popped, before.1));
+
+    r.app.stream_close("widget-1");
+    settle().await;
+    assert_eq!(*r.venues[1].subs.lock().unwrap(), [want("SOL")]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -616,11 +853,10 @@ async fn local_stream_ignores_cg_subs() {
         venue: VenueId::Phoenix,
         symbol: "SOL".into(),
     };
-    r.app.stream_set(vec![
-        Sub::PoolStats { pool: "P1".into() },
-        Sub::Launches,
-        ticker,
-    ]);
+    r.app.stream_set(
+        "main",
+        vec![Sub::PoolStats { pool: "P1".into() }, Sub::Launches, ticker],
+    );
     settle().await;
     let subs = |i: usize| r.venues[i].subs.lock().unwrap().clone();
     assert!(subs(0).is_empty());
@@ -636,12 +872,15 @@ async fn local_stream_ignores_cg_subs() {
 #[test]
 fn merged_book_and_desk_events() {
     let r = rig();
-    r.app.stream_set(vec![Sub::Book {
-        venue: BookVenue::Merged(Merged::Merged),
-        symbol: "SOL".into(),
-        depth: Some(2),
-        venues: None,
-    }]);
+    r.app.stream_set(
+        "main",
+        vec![Sub::Book {
+            venue: BookVenue::Merged(Merged::Merged),
+            symbol: "SOL".into(),
+            depth: Some(2),
+            venues: None,
+        }],
+    );
     let lv = |price, venue| Level {
         price,
         size: 1.0,
@@ -717,6 +956,39 @@ fn merged_book_and_desk_events() {
         matches!(ev, StreamEvent::Book(b) if b.market_id == "merged:SOL" && b.book.asks.is_empty())
     );
 
+    // One that went silent without disconnecting drops out too; a quiet book alone doesn't.
+    let solana = |asks: &[Level]| {
+        r.app.on_event(Event::Book {
+            market_id: "phoenix:SOL".into(),
+            book: Book {
+                bids: vec![],
+                asks: asks.to_vec(),
+                updated_at: 7,
+            },
+        });
+        match r.events.lock().unwrap().last().cloned().unwrap() {
+            StreamEvent::Book(b) => b.book.asks.iter().map(|l| l.venue).collect::<Vec<_>>(),
+            e => panic!("{e:?}"),
+        }
+    };
+    let pacifica = |symbol: &str, asks: Vec<Level>| {
+        r.app.on_event(Event::Book {
+            market_id: format!("pacifica:{symbol}"),
+            book: Book {
+                bids: vec![],
+                asks,
+                updated_at: 7,
+            },
+        })
+    };
+    let mine = [lv(101.0, VenueId::Phoenix)];
+    pacifica("SOL", vec![lv(100.5, VenueId::Pacifica)]);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    pacifica("BTC", vec![]);
+    assert_eq!(solana(&mine), [VenueId::Pacifica, VenueId::Phoenix]);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert_eq!(solana(&mine), [VenueId::Phoenix]);
+
     // Accounts feed the desk; unchanged snapshots don't re-emit.
     let desks = || {
         r.events
@@ -755,7 +1027,7 @@ async fn trading_needs_a_signing_wallet() {
     assert_eq!(r.app.desk().venues[0].status, VenueStatus::NeedsKey);
 
     r.app
-        .wallet_watch("11111111111111111111111111111111".into())
+        .wallet_watch("11111111111111111111111111111111".into(), None)
         .await
         .unwrap();
     for e in [
@@ -845,6 +1117,11 @@ async fn orders_sign_with_main_or_pacifica_agent() {
     r.app.pacifica_withdraw(Decimal::TEN).await.unwrap();
     // Deposit too: the agent key can't move funds (logged as a negative withdraw).
     r.app.pacifica_deposit(Decimal::TEN).await.unwrap();
+    let moves = r.app.own_transfers().await.unwrap();
+    let m = moves.iter().find(|m| m.kind == MoveKind::Deposit).unwrap();
+    let got = (m.venue, m.amount, m.status, m.tx.as_deref());
+    let want = (Some(VenueId::Pacifica), 10.0, MoveStatus::Done, Some("sig"));
+    assert_eq!(got, want, "on record");
     assert_eq!(
         *r.setup.withdraws.lock().unwrap(),
         vec![(main, Decimal::TEN), (main, -Decimal::TEN)]
@@ -875,15 +1152,18 @@ async fn orders_sign_with_main_or_pacifica_agent() {
 
     // Delete removes both keys and resets the desk.
     r.app.on_event(Event::Account(acct(VenueId::Phoenix, 25.0)));
-    let st = r.app.wallet_delete(None).await.unwrap();
+    let st = r.delete(None).await.unwrap();
     assert_eq!(
         st,
         WalletStatus {
             kind: WalletKind::None,
             pubkey: None,
             pacifica_agent: None,
+            hyperliquid: None,
+            hyperliquid_pending: None,
             saved: None,
             saved_kind: None,
+            wallets: vec![],
             storage: WalletStorage::File,
             password_set: false,
             touch_id: false,
@@ -949,6 +1229,35 @@ async fn tpsl_and_cancel_all_sign_with_trade_key() {
     }
 }
 
+/// Close all with a password-only wallet in every-trade mode: one password, only those orders.
+#[tokio::test]
+async fn one_approval_sends_exactly_the_confirmed_orders() {
+    let r = rig();
+    r.app.wallet_create(pw(), false, None).await.unwrap();
+    r.app.security_set(SecurityMode::EveryTrade).unwrap();
+    let order = |id: &str| OrderRequest {
+        client_id: id.into(),
+        reduce_only: true,
+        ..req()
+    };
+    let (a, b) = (VenueId::Pacifica, VenueId::Phoenix);
+    assert!(r.app.place_order(a, &order("1")).await.is_err());
+    r.app
+        .session_confirm_orders(Some(pw()), &[(a, order("1")), (b, order("2"))])
+        .await
+        .unwrap();
+    let mut bigger = order("1");
+    bigger.size = Size::Base(Decimal::TWO);
+    assert!(r.app.place_order(a, &bigger).await.is_err(), "other size");
+    assert!(
+        r.app.place_order(b, &order("1")).await.is_err(),
+        "other venue"
+    );
+    r.app.place_order(a, &order("1")).await.unwrap();
+    r.app.place_order(b, &order("2")).await.unwrap();
+    assert!(r.app.place_order(a, &order("1")).await.is_err(), "used up");
+}
+
 #[tokio::test]
 async fn stored_wallet_is_found_and_never_replaced() {
     let dir = temp_dir();
@@ -961,12 +1270,12 @@ async fn stored_wallet_is_found_and_never_replaced() {
     let found = r.app.wallet_status_fresh().await.unwrap();
     assert_eq!(found.pubkey.as_deref(), Some(stored.as_str()));
     // "Create" with a wallet present reconnects it instead of making a new one.
-    let again = r.app.wallet_create(pw(), true).await.unwrap();
+    let again = r.app.wallet_create(pw(), true, None).await.unwrap();
     assert_eq!(again.status.pubkey.as_deref(), Some(stored.as_str()));
     assert!(again.phrase.is_none(), "reconnect shows no phrase");
     // The cached pubkey must not outlive its key: remove + create shows the new one.
-    r.app.wallet_delete(None).await.unwrap();
-    let fresh = r.app.wallet_create(pw(), true).await.unwrap();
+    r.delete(None).await.unwrap();
+    let fresh = r.app.wallet_create(pw(), true, None).await.unwrap();
     assert_eq!(
         fresh.phrase.as_deref().map(|p| p.split(' ').count()),
         Some(12)
@@ -1009,7 +1318,7 @@ async fn disconnect_keeps_the_key_and_connect_brings_it_back() {
 async fn disconnected_watch_only_is_saved_as_watch_only() {
     let r = rig_with(0, keys(), temp_dir());
     let pk = Pubkey([7; 32]).to_string();
-    r.app.wallet_watch(pk.clone()).await.unwrap();
+    r.app.wallet_watch(pk.clone(), None).await.unwrap();
     let off = r.app.wallet_disconnect().await.unwrap();
     assert_eq!(
         (off.saved, off.saved_kind),
@@ -1031,14 +1340,18 @@ async fn wallet_import_export_and_security_persist() {
     let made = r.create().await;
     let secret = r.app.wallet_export(Some(pw())).await.unwrap();
     let import = |s: &str, p: &str| {
-        r.app
-            .wallet_import(Zeroizing::new(s.into()), Zeroizing::new(p.into()), true)
+        r.app.wallet_import(
+            Zeroizing::new(s.into()),
+            Zeroizing::new(p.into()),
+            true,
+            None,
+        )
     };
     assert!(
         import(&secret, PW).await.is_err(),
         "existing key is never overwritten"
     );
-    r.app.wallet_delete(Some(pw())).await.unwrap();
+    r.delete(Some(pw())).await.unwrap();
     assert!(import(&secret, "").await.is_err(), "empty password");
     assert_eq!(import(&secret, PW).await.unwrap().pubkey, made.pubkey);
 
@@ -1204,7 +1517,7 @@ async fn wallet_balances_need_a_wallet_and_work_watch_only() {
     let r = rig();
     assert!(matches!(r.app.wallet_balances().await, Err(Error::Auth(_))));
     r.app
-        .wallet_watch(Pubkey([7; 32]).to_string())
+        .wallet_watch(Pubkey([7; 32]).to_string(), None)
         .await
         .unwrap();
     let b = r.app.wallet_balances().await.unwrap();
@@ -1381,7 +1694,7 @@ fn twap_spec(size: &str) -> desk_engine::algo::AlgoSpec {
 async fn algos_need_a_signing_wallet() {
     let r = rig();
     r.app
-        .wallet_watch("11111111111111111111111111111111".into())
+        .wallet_watch("11111111111111111111111111111111".into(), None)
         .await
         .unwrap();
     let e = r.app.algo_start(twap_spec("4")).await.unwrap_err();
@@ -1395,6 +1708,8 @@ async fn algo_streams_follows_its_book_persists_and_restores_paused() {
     let dir = temp_dir();
     let r = rig_with(0, keys(), dir.clone());
     r.create().await;
+    // as the UI does before any start: a locked Desk makes algos wait
+    r.app.session_unlock(None).await.unwrap();
     r.app.start();
     let s = r.app.algo_start(twap_spec("4")).await.unwrap();
     // The fake fills 1 per order: one slice in, then it waits 300s for the next.
@@ -1480,7 +1795,11 @@ async fn pair_opens_streams_persists_closes_and_restores() {
             _ => None,
         })
         .collect();
-    assert_eq!(streamed, [PairStatus::Opening, PairStatus::Open]);
+    assert_eq!(
+        streamed,
+        [PairStatus::Opening, PairStatus::Opening, PairStatus::Open],
+        "shown, on record before sending, done"
+    );
     let v = serde_json::to_value(StreamEvent::Pair(p.clone())).unwrap();
     assert_eq!(
         (v["type"].as_str(), v["data"]["status"].as_str()),
@@ -1547,4 +1866,531 @@ async fn live_pacifica_deposit_simulates() {
     let ix = crate::solana_ix(&pacifica.deposit_instruction(&who, Decimal::TEN).unwrap());
     let (units, _) = phoenix.simulate(&[ix], &who).await.unwrap();
     println!("deposit simulated ok: {units} CU");
+}
+
+/// Past the daily loss limit nothing opens, everything still closes, and opening algos pause.
+#[tokio::test]
+async fn daily_loss_limit_blocks_opening_trades_only() {
+    let r = rig();
+    r.app.start();
+    r.create().await;
+    let opening = r.app.algo_start(twap_spec("4")).await.unwrap();
+    let place = |reduce_only| OrderRequest {
+        reduce_only,
+        ..req()
+    };
+    *r.venues[1].lost.lock().unwrap() = Some(-150.0);
+
+    let s = r.app.set_loss_limit(Some(200.0), false).await.unwrap();
+    assert!(!s.locked, "{s:?}");
+    assert_eq!(s.unread, vec![VenueId::Pacifica]);
+    r.app
+        .place_order(VenueId::Phoenix, &place(false))
+        .await
+        .unwrap();
+
+    let s = r.app.set_loss_limit(Some(100.0), false).await.unwrap();
+    assert!(s.locked && s.pnl_usd == -150.0, "{s:?}");
+    let refused = [
+        r.app
+            .place_order(VenueId::Phoenix, &place(false))
+            .await
+            .map(drop),
+        r.app
+            .place_orders(VenueId::Phoenix, &[place(true), place(false)])
+            .await
+            .map(drop),
+        r.app.algo_start(twap_spec("4")).await.map(drop),
+        r.app.algo_resume(&opening.id).await.map(drop),
+    ];
+    for e in refused {
+        assert!(
+            matches!(e, Err(Error::Rejected { ref code, .. }) if code == "loss_limit"),
+            "{e:?}"
+        );
+    }
+    r.app
+        .place_order(VenueId::Phoenix, &place(true))
+        .await
+        .unwrap();
+    r.app
+        .set_position_tpsl(VenueId::Phoenix, "SOL", Side::Long, None, Some(&tp()))
+        .await
+        .unwrap();
+    r.app.cancel_all(VenueId::Phoenix, None).await.unwrap();
+    settle().await;
+    assert_eq!(r.app.running_algos(), 0, "opening algo paused");
+}
+
+#[tokio::test]
+async fn the_mac_stays_awake_only_while_an_algo_runs() {
+    let r = rig();
+    r.app.start();
+    r.create().await;
+    let a = r.app.algo_start(twap_spec("4")).await.unwrap();
+    let b = r.app.algo_start(twap_spec("4")).await.unwrap();
+    settle().await;
+    assert!(r.app.awake.is_held());
+    r.app.algo_pause(&a.id).unwrap();
+    settle().await;
+    assert!(r.app.awake.is_held(), "one still runs");
+    r.app.algo_pause(&b.id).unwrap();
+    settle().await;
+    assert!(!r.app.awake.is_held());
+    r.app.algo_resume(&a.id).await.unwrap();
+    settle().await;
+    assert!(r.app.awake.is_held());
+    r.app.algo_cancel(&a.id).unwrap();
+    settle().await;
+    assert!(!r.app.awake.is_held());
+}
+
+#[tokio::test]
+async fn quitting_pauses_running_algos_and_saves_them() {
+    let r = rig();
+    r.app.start();
+    r.create().await;
+    r.app.algo_start(twap_spec("4")).await.unwrap();
+    assert_eq!(r.app.running_algos(), 1);
+    r.app.pause_algos().await;
+    assert_eq!(r.app.running_algos(), 0);
+    let saved = std::fs::read_to_string(r.dir.join("algos.json")).unwrap();
+    assert!(saved.contains("\"paused\""), "{saved}");
+}
+
+#[tokio::test]
+async fn hyperliquid_key_is_checked_linked_and_removed_with_the_wallet() {
+    let r = rig();
+    let key = || crate::app::Password::new(format!("0x{:064x}", 1));
+    assert!(
+        r.app.hyperliquid_link(key()).await.is_err(),
+        "no wallet yet"
+    );
+    r.create().await;
+    let not_linked = r.app.trade_key(VenueId::Hyperliquid);
+    assert!(matches!(not_linked, Err(Error::NotOnboarded)));
+
+    for refused in [
+        Approval::Unknown,
+        Approval::NotAnAgent,
+        approved("0xaccount", Some(1)),
+    ] {
+        *r.setup.approval.lock().unwrap() = refused;
+        assert!(r.app.hyperliquid_link(key()).await.is_err());
+    }
+    assert_eq!(
+        r.app.wallet_status().hyperliquid,
+        None,
+        "refused key not kept"
+    );
+
+    *r.setup.approval.lock().unwrap() = approved("0xaccount", None);
+    let linked = r.app.hyperliquid_link(key()).await.unwrap();
+    assert_eq!(linked.hyperliquid.as_deref(), Some("0xaccount"));
+    assert!(r.app.trade_key(VenueId::Hyperliquid).is_ok());
+    assert_eq!(r.app.hyperliquid_unlink().await.unwrap().hyperliquid, None);
+
+    r.app.hyperliquid_link(key()).await.unwrap();
+    assert_eq!(r.delete(None).await.unwrap().hyperliquid, None);
+    assert!(
+        !r.app
+            .keys()
+            .can_sign(desk_signer::HYPERLIQUID_AGENT)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn hyperliquid_key_made_here_links_itself_once_approved() {
+    use desk_signer::{HYPERLIQUID_AGENT, HYPERLIQUID_PENDING};
+    let answer = |r: &Rig, a: Approval| *r.setup.approval.lock().unwrap() = a;
+    let r = rig();
+    assert!(r.app.hyperliquid_start().await.is_err(), "no wallet yet");
+    r.create().await;
+    assert!(matches!(
+        r.app.hyperliquid_check(None).await,
+        Err(Error::NotOnboarded)
+    ));
+
+    let started = r.app.hyperliquid_start().await.unwrap();
+    let address = started.hyperliquid_pending.clone().unwrap();
+    assert!(
+        address.starts_with("0x") && address.len() == 42,
+        "{address}"
+    );
+    assert_eq!(started.hyperliquid, None);
+    assert!(
+        r.app.trade_key(VenueId::Hyperliquid).is_err(),
+        "a waiting key must not trade"
+    );
+
+    use HyperliquidCheck::*;
+    assert_eq!(r.app.hyperliquid_check(None).await.unwrap(), Waiting);
+    answer(&r, Approval::NotAnAgent);
+    assert_eq!(r.app.hyperliquid_check(None).await.unwrap(), Unusable);
+    answer(&r, approved("0xme", Some(1)));
+    assert_eq!(r.app.hyperliquid_check(None).await.unwrap(), Expired);
+    let seen = r.app.wallet_status();
+    assert_eq!(seen.hyperliquid, None, "nothing linked by any of these");
+    assert_eq!(seen.hyperliquid_pending.as_ref(), Some(&address));
+
+    let until = crate::app::unix_ms() + 1_000_000;
+    answer(&r, approved("0xme", Some(until)));
+    let before = r.app.keys().pubkey(HYPERLIQUID_PENDING).unwrap();
+    let Linked { wallet, expires_at } = r.app.hyperliquid_check(None).await.unwrap() else {
+        panic!("approved key must link")
+    };
+    assert_eq!(wallet.hyperliquid.as_deref(), Some("0xme"));
+    assert_eq!(wallet.hyperliquid_pending, None);
+    assert_eq!(expires_at, Some(until));
+    let keys = r.app.keys();
+    assert_eq!(keys.pubkey(HYPERLIQUID_AGENT).unwrap(), before, "same key");
+    assert!(!keys.can_sign(HYPERLIQUID_PENDING).unwrap());
+    let signer = r.app.signer(HYPERLIQUID_AGENT).await.unwrap();
+    signer.sign_evm([7; 32], SignPurpose::Trade).await.unwrap();
+    let asked = r.setup.asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|a| *a == address), "only our address");
+
+    // the linked key is checked from then on: revoked or expired is said, not guessed
+    answer(&r, Approval::Unknown);
+    assert_eq!(r.app.hyperliquid_check(None).await.unwrap(), Expired);
+
+    // setting up again makes a new key, and another account needs a yes
+    let again = r.app.hyperliquid_start().await.unwrap();
+    assert_ne!(again.hyperliquid_pending, Some(address));
+    assert_eq!(
+        again.hyperliquid.as_deref(),
+        Some("0xme"),
+        "old link stays until then"
+    );
+    answer(&r, approved("0xother", None));
+    let asks = OtherAccount {
+        account: "0xother".into(),
+    };
+    assert_eq!(r.app.hyperliquid_check(None).await.unwrap(), asks);
+    assert_eq!(
+        r.app.hyperliquid_check(Some("0xme")).await.unwrap(),
+        asks,
+        "a yes counts for the account it was given for"
+    );
+    let r2 = r.app.hyperliquid_check(Some("0xother")).await.unwrap();
+    assert!(
+        matches!(r2, Linked { wallet, .. } if wallet.hyperliquid.as_deref() == Some("0xother"))
+    );
+}
+
+// ---------- orders left behind ----------
+
+/// Unlocked, with a chase of 1 SOL resting at 99 on Pacifica.
+async fn resting(dir: &std::path::Path) -> Rig {
+    use desk_engine::algo::*;
+    let r = rig_with(0, keys(), dir.into());
+    r.create().await;
+    r.app.session_unlock(None).await.unwrap();
+    r.app.start();
+    r.venues[0].rests.store(true, Ordering::SeqCst);
+    let spec = AlgoSpec {
+        size: Decimal::ONE,
+        kind: AlgoKind::Chase {
+            max_distance_bps: None,
+            timeout_secs: None,
+        },
+        ..twap_spec("1")
+    };
+    r.app.algo_start(spec).await.unwrap();
+    let book = r.venues[0].book("SOL").await.unwrap();
+    let market_id = Market::make_id(VenueId::Pacifica, "SOL");
+    while r.app.algo_list()[0].resting.is_none() {
+        r.app.on_event(Event::Book {
+            market_id: market_id.clone(),
+            book: book.clone(),
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    r
+}
+
+const ORDER: &str = "buy 1 SOL at 99 on Pacifica";
+
+#[tokio::test(start_paused = true)]
+async fn locking_pulls_algo_orders_or_names_them() {
+    let r = resting(&temp_dir()).await;
+    r.app.lock_safely().await;
+    assert!(!r.app.session_status().unlocked);
+    assert!(r.app.algo_list()[0].resting.is_none(), "pulled");
+    assert!(r.app.take_notices().is_empty());
+
+    let r = resting(&temp_dir()).await;
+    let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = sent.clone();
+    r.app.on_notice(move |t| log.lock().unwrap().push(t.into()));
+    r.venues[0].is_down.store(true, Ordering::SeqCst);
+    r.app.lock_safely().await;
+    assert!(!r.app.session_status().unlocked, "locks anyway");
+    let said = r.app.take_notices();
+    assert!(said.len() == 1 && said[0].contains(ORDER), "{said:?}");
+    assert_eq!(*sent.lock().unwrap(), said);
+    assert!(r.app.take_notices().is_empty(), "each once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn quitting_while_locked_names_the_orders_now_and_on_the_next_launch() {
+    let dir = temp_dir();
+    let r = resting(&dir).await;
+    r.app.lock(); // e.g. the idle lock: nothing was pulled
+    r.app.pause_algos().await;
+    assert_eq!(r.app.left_behind(), [ORDER]);
+
+    let again = rig_with(0, keys(), dir);
+    let said = again.app.take_notices();
+    assert!(said.len() == 1 && said[0].contains(ORDER), "{said:?}");
+    assert_eq!(again.app.algo_list().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn panic_waits_for_algos_and_reports_what_is_left() {
+    let r = resting(&temp_dir()).await;
+    assert!(r.app.algo_stop_all().await.is_empty());
+    assert_eq!(r.app.running_algos(), 0);
+
+    let r = resting(&temp_dir()).await;
+    r.venues[0].is_down.store(true, Ordering::SeqCst);
+    assert_eq!(r.app.algo_stop_all().await, [ORDER]);
+}
+
+#[tokio::test]
+async fn hitting_the_loss_limit_pulls_orders_and_counts_funding() {
+    let r = rig();
+    r.create().await;
+    r.app.session_unlock(None).await.unwrap();
+    for v in &r.venues {
+        *v.lost.lock().unwrap() = Some(-30.0);
+    }
+    *r.venues[1].funding.lock().unwrap() = Some((0.0, -45.0));
+    let order = json!({"venue": "phoenix", "symbol": "SOL", "side": "buy", "price": 90.0,
+        "size": 2.0, "status": "open", "venueOrderId": "9"});
+    let order: OpenOrder = serde_json::from_value(order).unwrap();
+    (r.venues[1].open_orders.lock().unwrap()).push(order.clone());
+    let s = r.app.set_loss_limit(Some(100.0), false).await.unwrap();
+    assert!(s.locked && s.pnl_usd == -105.0, "{s:?}");
+    assert!(r.venues[1].open_orders.lock().unwrap().is_empty());
+    let said = r.app.take_notices();
+    assert!(!said[0].contains("Still on the venue"), "{said:?}");
+
+    // locked: nothing can be cancelled without a prompt, so it is named
+    let r = rig();
+    r.create().await;
+    r.app.lock();
+    *r.venues[1].lost.lock().unwrap() = Some(-300.0);
+    (r.venues[1].open_orders.lock().unwrap()).push(order);
+    r.app.set_loss_limit(Some(100.0), false).await.unwrap();
+    let said = r.app.take_notices();
+    assert!(said[0].contains("buy 2 SOL at 90 on Phoenix"), "{said:?}");
+}
+
+#[tokio::test]
+async fn the_loss_limit_counts_every_fill_of_today_and_the_record_keeps_them() {
+    let r = rig();
+    r.create().await;
+    let v = &r.venues[1];
+    *v.lost.lock().unwrap() = Some(-30.0);
+    *v.funding.lock().unwrap() = Some((0.0, 0.0));
+    let owner = r.app.owner().unwrap();
+    let latest = v.fills(&owner).await.unwrap().remove(0);
+    // 100 newer fills hid this loss from the venue's latest page
+    let mut hidden = latest.clone();
+    (hidden.id, hidden.pnl_usd) = ("old".into(), Some(-80.0));
+    v.older.lock().unwrap().push(hidden);
+    let s = r.app.set_loss_limit(Some(100.0), false).await.unwrap();
+    assert!(s.locked && s.pnl_usd == -110.0, "{s:?}");
+
+    let of = |h: Vec<crate::dto::VenueHistory>| h.into_iter().find(|h| h.venue == v.id).unwrap();
+    let h = of(r.app.trade_history().await.unwrap());
+    assert_eq!((h.fills.len(), h.from, h.problem), (2, Some(0), None));
+    // the venue forgets them, or can't be read: Desk still has them
+    v.older.lock().unwrap().clear();
+    *v.lost.lock().unwrap() = None;
+    let h = of(r.app.trade_history().await.unwrap());
+    assert_eq!((h.fills.len(), h.from), (2, Some(0)));
+    assert!(h.problem.is_some());
+}
+
+#[tokio::test]
+async fn every_order_and_refusal_is_logged_and_a_broken_log_stops_nothing() {
+    use crate::order_log::{OrderAction, OrderFrom, OrderLog, OrderOutcomeKind as Kind, sent_from};
+    let r = rig();
+    r.create().await;
+    r.app.session_unlock(None).await.unwrap();
+    let v = &r.venues[1];
+    let order = req();
+    let place = r.app.place_order(v.id, &order);
+    sent_from(Some(OrderFrom::Hotkey), place).await.unwrap();
+    r.app.cancel_order(v.id, "SOL", "7").await.unwrap();
+    v.is_down.store(true, Ordering::SeqCst);
+    r.app.cancel_order(v.id, "SOL", "8").await.unwrap_err();
+    v.is_down.store(false, Ordering::SeqCst);
+    // refused by Desk itself: nothing reached the venue
+    *v.lost.lock().unwrap() = Some(-300.0);
+    r.app.set_loss_limit(Some(100.0), false).await.unwrap();
+    r.app.place_order(v.id, &req()).await.unwrap_err();
+
+    let log = r.app.order_log().await.unwrap();
+    let mut log: Vec<_> = log.into_iter().filter(|e| e.venue == v.id).collect();
+    log.reverse();
+    let got: Vec<_> = log.iter().map(|e| (e.action, e.outcome, e.from)).collect();
+    let want = [
+        (OrderAction::Place, Kind::Accepted, OrderFrom::Hotkey),
+        (OrderAction::Cancel, Kind::Accepted, OrderFrom::Desk),
+        (OrderAction::Cancel, Kind::Refused, OrderFrom::Desk),
+        (OrderAction::Place, Kind::Refused, OrderFrom::Desk),
+    ];
+    assert_eq!(got, want);
+    let owner = r.app.owner().unwrap().to_string();
+    assert_eq!(log[0].wallet.as_ref(), Some(&owner));
+    assert_eq!(log[0].venue_order_id.as_deref(), Some("1"));
+    assert!(log[0].latency_ms.is_some());
+    assert!(log[3].answer.as_ref().unwrap().contains("daily loss limit"));
+
+    // no folder to write to
+    let log = OrderLog::new(std::path::Path::new("/nonexistent/desk"));
+    log.start_order(None, v.id, &req()).refused(&Error::Timeout);
+    assert_eq!(log.read().await, Some(vec![]));
+}
+
+#[tokio::test]
+async fn the_loss_limit_keeps_orders_that_only_close() {
+    let r = rig();
+    r.create().await;
+    r.app.session_unlock(None).await.unwrap();
+    let v = &r.venues[1];
+    *v.lost.lock().unwrap() = Some(-300.0);
+    for (id, side, reduce_only) in [("open", "buy", false), ("target", "sell", true)] {
+        let order = json!({"venue": "phoenix", "symbol": "SOL", "side": side, "price": 90.0,
+            "size": 2.0, "status": "open", "venueOrderId": id, "reduceOnly": reduce_only});
+        (v.open_orders.lock().unwrap()).push(serde_json::from_value(order).unwrap());
+    }
+    assert!(
+        r.app
+            .set_loss_limit(Some(100.0), false)
+            .await
+            .unwrap()
+            .locked
+    );
+    let left: Vec<_> = (v.open_orders.lock().unwrap().iter())
+        .map(|o| o.venue_order_id.clone())
+        .collect();
+    assert_eq!(left, ["target"]);
+    assert!(v.cancel_all_calls.lock().unwrap().is_empty());
+    let said = r.app.take_notices();
+    assert!(!said[0].contains("Still on the venue"), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_failed_auto_close_is_told_to_the_user() {
+    let r = rig();
+    r.create().await;
+    r.app.session_unlock(None).await.unwrap();
+    let spec = desk_engine::pair::PairSpec {
+        auto_close: true,
+        ..pair_spec()
+    };
+    let p = r.app.pair_open(spec).await.unwrap();
+    let mut saved = serde_json::to_value([&p]).unwrap();
+    saved[0]["fundingHour"] = json!(0);
+    std::fs::write(r.dir.join("pairs.json"), saved.to_string()).unwrap();
+
+    // the long venue charges more than the short one pays; both refuse orders
+    let again = rig_with(0, keys(), r.dir.clone());
+    for (v, rate) in again.venues.iter().zip([0.0001, 0.001]) {
+        *v.funding.lock().unwrap() = Some((rate, 0.0));
+    }
+    for v in &again.venues {
+        v.is_down.store(true, Ordering::SeqCst);
+    }
+    again.app.accrue_pair_funding().await;
+    let said = again.app.take_notices();
+    assert!(
+        said.len() == 1 && said[0].contains("did not close by itself"),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_files_are_reported_not_ignored() {
+    let dir = temp_dir();
+    for f in ["algos.json", "pairs.json", "loss-limit.json"] {
+        std::fs::write(dir.join(f), b"{\"half").unwrap();
+    }
+    let r = rig_with(0, keys(), dir);
+    let said = r.app.take_notices();
+    assert_eq!(said.len(), 3, "{said:?}");
+    r.create().await;
+    let e = r.app.place_order(VenueId::Phoenix, &req()).await;
+    assert!(e.is_err(), "a lost limit is not no limit");
+}
+
+/// Desk sets a missing stop by itself only inside an unlocked session; otherwise it says so.
+#[tokio::test]
+async fn part_fills_are_guarded_without_a_prompt() {
+    let r = rig();
+    r.app.wallet_create(pw(), true, None).await.unwrap();
+    let v = &r.venues[1];
+    let last = || *v.guarded_by.lock().unwrap().last().unwrap();
+    r.app.guard_fills().await;
+    assert!(v.guarded_by.lock().unwrap().is_empty());
+    v.unguarded.store(true, Ordering::SeqCst);
+
+    r.app.lock();
+    r.app.guard_fills().await;
+    assert_eq!(last(), None);
+    let said = r.app.take_notices();
+    assert!(
+        said.len() == 1 && said[0].contains("NO stop-loss"),
+        "{said:?}"
+    );
+
+    r.app.session_unlock(None).await.unwrap();
+    r.app.guard_fills().await;
+    assert_eq!(last(), Some(r.app.owner().unwrap()));
+
+    r.app.security_set(SecurityMode::EveryTrade).unwrap();
+    r.app.guard_fills().await;
+    assert_eq!(last(), None);
+}
+
+/// A venue that doesn't show post-only or TP/SL: Desk knows them for the orders it sent.
+#[tokio::test]
+async fn own_limits_keep_their_terms() {
+    let r = rig();
+    r.app.wallet_create(pw(), true, None).await.unwrap();
+    let mut sent = req();
+    sent.kind = OrderKind::Limit {
+        price: Decimal::from(99),
+        tif: desk_model::TimeInForce::PostOnly,
+    };
+    sent.stop_loss = Some(TpSl {
+        trigger_price: Decimal::from(90),
+        limit_price: None,
+    });
+    r.app.place_order(VenueId::Phoenix, &sent).await.unwrap();
+    let order = |id: &str| -> desk_model::OpenOrder {
+        serde_json::from_value(
+            serde_json::json!({"venue":"phoenix","symbol":"SOL","side":"buy",
+            "size":1.0,"status":"open","venueOrderId":id}),
+        )
+        .unwrap()
+    };
+    let mut a = acct(VenueId::Phoenix, 1.0);
+    a.open_orders = vec![order("1"), order("2")];
+    r.app.on_event(Event::Account(a));
+    let desk = r.app.desk();
+    let shown = desk
+        .venues
+        .iter()
+        .find(|v| v.venue == VenueId::Phoenix)
+        .unwrap();
+    let terms = shown.open_orders[0].terms.as_ref().unwrap();
+    assert!(terms.post_only);
+    assert_eq!(terms.stop_loss, sent.stop_loss);
+    assert_eq!(shown.open_orders[1].terms, None);
 }

@@ -35,7 +35,7 @@ function LockedChip() {
         size="sm"
         aria-label="Unlock trading"
         onClick={() => void useSession.getState().ensureUnlocked()}
-        className="h-8 gap-1.5 px-2 text-[12px] text-muted-foreground"
+        className="h-8 gap-1.5 px-2 text-[13px] text-muted-foreground"
       >
         <IconLock aria-hidden className="h-4 w-4" />
         Locked
@@ -62,7 +62,7 @@ function UnlockedChip() {
         size="sm"
         aria-label="Lock trading"
         onClick={() => void useSession.getState().lock()}
-        className={cn("h-8 gap-1.5 px-2 font-mono text-[12px] text-pos")}
+        className={cn("h-8 gap-1.5 px-2 tabular-nums text-[13px] text-pos")}
       >
         <IconLockOpen aria-hidden className="h-4 w-4" />
         {left !== undefined && formatLeft(left)}

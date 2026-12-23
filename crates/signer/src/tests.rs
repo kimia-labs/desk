@@ -123,6 +123,26 @@ fn every_trade_prompts_each_time() {
     assert_eq!(r.prompts(), 3);
 }
 
+/// Replacing a stop signs twice (place, then cancel): one confirm covers that one action.
+#[tokio::test]
+async fn one_confirm_covers_every_signature_of_an_action() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
+    r.ks.confirm(None).unwrap();
+    let action = r.ks.signer(MAIN).unwrap().for_one_action();
+    for _ in 0..2 {
+        action.sign(b"x", SignPurpose::Trade).await.unwrap();
+    }
+    assert_eq!(r.prompts(), 1);
+    action.sign(b"x", SignPurpose::Withdraw).await.unwrap();
+    assert_eq!(r.prompts(), 2, "trades only");
+    drop(action);
+    let next = r.ks.signer(MAIN).unwrap().for_one_action();
+    next.sign(b"x", SignPurpose::Trade).await.unwrap();
+    assert_eq!(r.prompts(), 3, "not the next action");
+}
+
 #[test]
 fn session_is_the_default_with_30_min_idle_lock() {
     assert_eq!(Rig::new().ks.mode(), session(Some(30)));
@@ -169,6 +189,12 @@ fn unlock_loads_every_session_key_with_one_prompt() {
         .unwrap();
     r.ks.unlock(None).unwrap();
     assert_eq!(r.prompts(), 1, "already unlocked: no prompt");
+    let signer = r.ks.signer(MAIN).unwrap();
+    assert!(!signer.is_locked());
+    r.advance(30);
+    assert!(signer.is_locked());
+    assert_eq!(r.prompts(), 1, "asking never prompts");
+    r.ks.unlock(None).unwrap();
     let st = r.ks.status();
     assert!(st.unlocked);
     assert_eq!(
@@ -196,6 +222,26 @@ fn unlock_without_prompt_in_every_trade_or_watch_only() {
     r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
     r.ks.unlock(None).unwrap();
     assert_eq!((r.prompts(), r.cached()), (0, 0));
+    assert!(
+        !r.ks.signer(MAIN).unwrap().is_locked(),
+        "no session to lock"
+    );
+}
+
+/// Desk's own upkeep must not keep an abandoned session open.
+#[tokio::test]
+async fn quiet_signatures_neither_prompt_nor_restart_the_idle_timer() {
+    let r = Rig::new();
+    r.ks.create(MAIN).unwrap();
+    assert!(r.ks.signer(MAIN).unwrap().quiet().is_none(), "locked");
+    r.ks.unlock(None).unwrap();
+    let before = r.ks.status().lock_at;
+    r.advance(1);
+    let quiet = r.ks.signer(MAIN).unwrap().quiet().unwrap();
+    quiet.sign(b"x", SignPurpose::Trade).await.unwrap();
+    assert_eq!(r.ks.status().lock_at, before);
+    r.ks.set_mode(TouchIdMode::EveryTrade).unwrap();
+    assert!(r.ks.signer(MAIN).unwrap().quiet().is_none());
 }
 
 #[test]
@@ -494,4 +540,77 @@ async fn swapped_items_are_rejected() {
     bad[40] ^= 1;
     r.vault.set("key:main", &bad).unwrap();
     assert!(r.sign(SignPurpose::Trade).is_err());
+}
+
+#[test]
+fn promote_moves_a_waiting_evm_key_without_a_prompt_and_can_be_rerun() {
+    let vault = Arc::new(FakeVault::default());
+    let ks = Keystore::new(Box::new(vault.clone()), Box::new(SystemClock));
+    let address = ks.create_evm().unwrap();
+    assert!(ks.export(HYPERLIQUID_PENDING, None).is_err(), "never shown");
+    let pending = ks.signer(HYPERLIQUID_PENDING).unwrap();
+    let held: Vec<(String, Vec<u8>)> = guard(&vault.items).clone().into_iter().collect();
+    ks.promote(HYPERLIQUID_PENDING, HYPERLIQUID_AGENT).unwrap();
+    assert_eq!(vault.prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(ks.pubkey(HYPERLIQUID_PENDING).unwrap(), None);
+    let seed = ks.open_many(&[HYPERLIQUID_AGENT], "", None).unwrap();
+    assert_eq!(evm_address(&seed[0]).unwrap(), address);
+    assert_eq!(
+        ks.pubkey(HYPERLIQUID_AGENT).unwrap(),
+        Some(pending.pubkey())
+    );
+
+    // stopped half way: the new name has the key but not its pubkey, the old one still both
+    guard(&vault.items).extend(held);
+    guard(&vault.items).remove("pub:hyperliquid_agent");
+    ks.promote(HYPERLIQUID_PENDING, HYPERLIQUID_AGENT).unwrap();
+    assert!(ks.open_many(&[HYPERLIQUID_AGENT], "", None).is_ok());
+    assert!(ks.promote(HYPERLIQUID_PENDING, HYPERLIQUID_AGENT).is_err());
+    assert!(
+        ks.can_sign(HYPERLIQUID_AGENT).unwrap(),
+        "a missing source deletes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_send_needs_its_own_approval_in_every_mode() {
+    for mode in [TouchIdMode::EveryTrade, session(None)] {
+        let r = Rig::new();
+        r.ks.create(MAIN).unwrap();
+        r.ks.set_mode(mode).unwrap();
+        let send = async |id: &str| {
+            let s = r.ks.signer(MAIN).unwrap().for_send(id);
+            s.sign(b"x", SignPurpose::Send).await
+        };
+        // an open session, a generic approval and an order approval are all not enough
+        r.ks.unlock(None).unwrap();
+        r.ks.confirm(None).unwrap();
+        assert!(send("a").await.is_err());
+        assert!(r.sign(SignPurpose::Send).is_err());
+
+        r.ks.confirm_send(None, "a", "send 1 SOL to X").unwrap();
+        assert!(send("b").await.is_err(), "approved for another send");
+        assert!(send("a").await.is_err(), "and used up by it");
+
+        r.ks.confirm_send(None, "a", "send 1 SOL to X").unwrap();
+        let before = r.prompts();
+        send("a").await.unwrap();
+        assert_eq!(r.prompts(), before);
+        assert!(send("a").await.is_err(), "once");
+
+        // it signs nothing else
+        r.ks.lock();
+        r.ks.confirm_send(None, "a", "send 1 SOL to X").unwrap();
+        let before = r.prompts();
+        let s = r.ks.signer(MAIN).unwrap().for_send("a");
+        s.sign(b"x", SignPurpose::Withdraw).await.unwrap();
+        assert_eq!(r.prompts(), before + 1);
+
+        r.ks.confirm_send(None, "a", "send 1 SOL to X").unwrap();
+        r.ks.lock();
+        assert!(send("a").await.is_err(), "gone with the lock");
+        r.ks.confirm_send(None, "a", "send 1 SOL to X").unwrap();
+        r.advance(1);
+        assert!(send("a").await.is_err(), "too late");
+    }
 }

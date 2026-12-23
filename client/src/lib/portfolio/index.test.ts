@@ -1,27 +1,40 @@
 import { expect, test } from "bun:test";
-import type { Desk, Fill, LpPosition, Position } from "@/model";
-import { periodPnl } from "./index";
+import type { EquityPoint, VenueFlows } from "@/gen";
+import type { Desk, Fill } from "@/model";
+import { equityChange, periodPnl } from "./index";
 
-const pos = (p: Partial<Position>) => ({ venue: "pacifica", kind: "perp", symbol: "SOL", side: "long", size: 1, entry: 1, mark: 1, uPnl: 0, margin: 0, equityUsd: 0, ...p }) as Position;
-const desk = {
-  totalEquityUsd: 0,
-  uPnl: 0,
-  venues: [
-    { venue: "pacifica", status: "ok", equityUsd: 0, uPnl: 0, openOrders: [], positions: [pos({ uPnl: 10 }), pos({ uPnl: -4 })] },
-    { venue: "jupiter_predict", status: "ok", equityUsd: 0, uPnl: 0, openOrders: [], positions: [pos({ kind: "prediction", side: "yes", uPnl: 3 })] },
-  ],
-} as Desk;
-const fill = (pnlUsd: number | undefined, at: number) => ({ id: String(at), venue: "pacifica", symbol: "SOL", side: "sell", price: 1, size: 1, feeUsd: 0, pnlUsd, at }) as Fill;
-const lp = [
-  { feesUsd: 2, valueUsd: 105, depositedUsd: 100 },
-  { feesUsd: 1 },
-] as LpPosition[];
+const HOUR = 3_600_000;
+const venue = (name: string, uPnl: number) => ({ venue: name, status: "ok", equityUsd: 100, uPnl, openOrders: [], positions: [], collateralUsd: 100 });
+const desk = { totalEquityUsd: 0, uPnl: 0, venues: [venue("pacifica", 30), venue("jupiter_predict", 3)] } as unknown as Desk;
+const fill = (pnlUsd: number | undefined, at: number) => ({ id: String(at), venue: "pacifica", feeUsd: 0, pnlUsd, at }) as Fill;
+const point = (time: number, venues: [string, number, number, number?][]) =>
+  ({ time, totalEquityUsd: 0, uPnl: 0, venues: venues.map(([name, equityUsd, uPnl, at = time]) => ({ venue: name, equityUsd, uPnl, at })) }) as EquityPoint;
+const flows = (transfers: [number, number][] | null, funding: [number, number][] | null = []) =>
+  [{ venue: "pacifica", transfers: transfers?.map(([at, usd]) => ({ at, usd })) ?? null, funding: funding?.map(([at, payoutUsd]) => ({ at, payoutUsd, symbol: "SOL", positionSize: 1 })) ?? null }] as VenueFlows[];
 
-test("periodPnl: sums perps, predictions, period fills and LP across kinds", () => {
-  const r = periodPnl(desk, [fill(7, 100), fill(50, 99), fill(undefined, 200)], lp, 100);
-  expect(r).toEqual({ perps: 6, predictions: 3, realized: 7, lp: 8, total: 24 });
+test("a period counts only what open PnL moved in it, not all of it", () => {
+  const since = 100 * HOUR;
+  const r = periodPnl({
+    desk,
+    fills: [fill(7, since), fill(50, since - 1), fill(undefined, since + 1)],
+    flows: flows([], [[since, -2], [since - 1, 99]]),
+    spot: 4,
+    history: [point(since - 2 * HOUR, [["pacifica", 1, 999]]), point(since - 60_000, [["pacifica", 1, 25]]), point(since + HOUR, [["pacifica", 1, 1]])],
+    since,
+  });
+  expect(r).toEqual({ realized: 7, funding: -2, spot: 4, openChange: 5, perpsOpen: 30, predictionsOpen: 3, total: 14 });
 });
 
-test("periodPnl: empty desk is zero", () => {
-  expect(periodPnl({ totalEquityUsd: 0, uPnl: 0, venues: [] }, [], [], 0).total).toBe(0);
+test("without a log at the start, open PnL stays out of the total", () => {
+  const r = periodPnl({ desk, fills: [fill(7, 200 * HOUR)], flows: [], spot: 0, history: [point(150 * HOUR, [["pacifica", 1, 25]])], since: 100 * HOUR });
+  expect(r.openChange).toBeUndefined();
+  expect(r.total).toBe(7);
+  expect(periodPnl({ desk, fills: [], flows: [], spot: 0, history: [], since: 0 }).total).toBe(30);
+});
+
+test("deposits and withdrawals are not profit", () => {
+  const points = [point(10, [["pacifica", 100, 0]]), point(20, [["pacifica", 100, 0, 10], ["phoenix", 50, 0]]), point(40, [["pacifica", 612, 0], ["phoenix", 50, 0, 20]])];
+  expect(equityChange(points, [...flows([[5, 100], [30, 500]]), { venue: "phoenix", transfers: [], funding: [] }])).toEqual({ pnl: 12, moved: 500, unknown: [] });
+  // Phoenix's history couldn't be read: named, not guessed
+  expect(equityChange(points, flows([[30, 500]]))).toEqual({ pnl: 12, moved: 500, unknown: ["phoenix"] });
 });

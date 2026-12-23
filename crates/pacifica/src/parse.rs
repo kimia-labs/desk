@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 
 use desk_model::{
-    Book, Candle, Costs, Decimal, Error, Fill, FundingPayment, FundingRate, Level, Market,
-    MarketKind, OpenOrder, OpenOrderType, OrderResult, OrderSide, OrderStatus, Position, Result,
-    Side, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Costs, Decimal, Error, Fill, FundingPayment, FundingRate, Level, MarginMode,
+    Market, MarketKind, OnBook, OpenOrder, OpenOrderType, OrderResult, OrderSide, OrderStatus,
+    Position, Result, Side, Ticker, Trade, Transfer, TransferKind, VenueAccount, VenueId,
+    VenueStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 use serde_json::Value;
@@ -347,6 +348,7 @@ struct OrderKeys {
     cancelled: &'static str,
     order_type: &'static str,
     stop_price: &'static str,
+    reduce_only: &'static str,
     created: &'static str,
 }
 
@@ -361,6 +363,7 @@ const REST_ORDER_KEYS: OrderKeys = OrderKeys {
     cancelled: "cancelled_amount",
     order_type: "order_type",
     stop_price: "stop_price",
+    reduce_only: "reduce_only",
     created: "created_at",
 };
 
@@ -376,6 +379,7 @@ const WS_ORDER_KEYS: OrderKeys = OrderKeys {
     cancelled: "",
     order_type: "ot",
     stop_price: "sp",
+    reduce_only: "r",
     created: "ct",
 };
 
@@ -413,6 +417,11 @@ fn open_order_row(r: &Value, k: &OrderKeys) -> Result<OpenOrder> {
         },
         order_type: open_order_type(str_of(r, k.order_type)),
         trigger_price: num(r, k.stop_price).filter(|p| *p > 0.0),
+        // a TP/SL type only ever closes; a plain stop says which it is
+        reduce_only: r.get(k.reduce_only).and_then(Value::as_bool) == Some(true)
+            || str_of(r, k.order_type)
+                .is_some_and(|t| t.starts_with("take_profit") || t.starts_with("stop_loss")),
+        terms: None,
         venue_order_id: r
             .get(k.id)
             .filter(|v| !v.is_null())
@@ -474,27 +483,37 @@ enum TriggerLeg {
 }
 
 impl AccountState {
-    /// Trigger price of the resting TP or SL order that closes this position.
-    fn trigger_price(&self, symbol: &str, long: bool, leg: TriggerLeg) -> Option<f64> {
-        let closing_side = if long {
+    /// Trigger price of the resting TP or SL order that closes this position. For the SL only
+    /// orders covering all of it count (size 0 = follows the position), nearest first: a trail
+    /// relies on it.
+    fn trigger_price(&self, p: &Pos, leg: TriggerLeg) -> Option<f64> {
+        let closing_side = if p.long {
             OrderSide::Sell
         } else {
             OrderSide::Buy
         };
-        self.orders
+        let mut prices = self
+            .orders
             .iter()
-            .filter(|o| o.symbol == symbol && o.side == closing_side)
-            .find(|o| match leg {
+            .filter(|o| o.is_protective() && o.symbol == p.symbol && o.side == closing_side)
+            .filter(|o| match leg {
                 TriggerLeg::TakeProfit => matches!(
                     o.order_type,
                     OpenOrderType::TakeProfitMarket | OpenOrderType::TakeProfitLimit
                 ),
-                TriggerLeg::StopLoss => matches!(
-                    o.order_type,
-                    OpenOrderType::StopMarket | OpenOrderType::StopLimit
-                ),
+                TriggerLeg::StopLoss => {
+                    matches!(
+                        o.order_type,
+                        OpenOrderType::StopMarket | OpenOrderType::StopLimit
+                    ) && (o.size == 0.0 || o.size >= p.amount * 0.999)
+                }
             })
-            .and_then(|o| o.trigger_price)
+            .filter_map(|o| o.trigger_price);
+        match (leg, p.long) {
+            (TriggerLeg::TakeProfit, _) => prices.next(),
+            (TriggerLeg::StopLoss, true) => prices.reduce(f64::max),
+            (TriggerLeg::StopLoss, false) => prices.reduce(f64::min),
+        }
     }
 
     pub fn snapshot(&self) -> VenueAccount {
@@ -530,8 +549,12 @@ impl AccountState {
                     equity_usd: margin + u_pnl,
                     claimable: None,
                     position_pubkey: None,
-                    take_profit: self.trigger_price(&p.symbol, p.long, TriggerLeg::TakeProfit),
-                    stop_loss: self.trigger_price(&p.symbol, p.long, TriggerLeg::StopLoss),
+                    take_profit: self.trigger_price(p, TriggerLeg::TakeProfit),
+                    stop_loss: self.trigger_price(p, TriggerLeg::StopLoss),
+                    margin_mode: Some(match p.isolated {
+                        true => MarginMode::Isolated,
+                        false => MarginMode::Cross,
+                    }),
                 }
             })
             .collect();
@@ -545,6 +568,9 @@ impl AccountState {
             collateral_usd: Some(self.info.balance),
             available_usd: Some(self.info.available),
             margin_used_usd: Some(self.info.margin_used),
+            balances: vec![],
+            pools: vec![],
+            twaps: vec![],
         }
     }
 }
@@ -569,6 +595,28 @@ pub(crate) fn open_order(data: &Value, client_id: &str) -> Option<OrderResult> {
         tx_signature: None,
         message: None,
     })
+}
+
+/// One order by its id, from `/orders` or `/orders/history` rows.
+pub(crate) fn on_book(data: &Value, order_id: &str) -> Result<Option<OnBook>> {
+    let mut rows = arr(data)?.iter();
+    let Some(r) = rows.find(|r| r.get("order_id").map(id_string).as_deref() == Some(order_id))
+    else {
+        return Ok(None);
+    };
+    let of = |key: &str| dec(r, key);
+    let size = of("initial_amount").or_else(|| of("amount"));
+    let (Some(size), Some(filled)) = (size, of("filled_amount")) else {
+        return Err(Error::Decode(format!("order size: {}", short(r))));
+    };
+    Ok(Some(OnBook {
+        // rows of open orders carry no status
+        is_open: matches!(
+            str_of(r, "order_status"),
+            None | Some("open" | "partially_filled")
+        ),
+        left: size - filled,
+    }))
 }
 
 /// Finds `client_id` in `/orders/history` rows.
@@ -640,6 +688,37 @@ pub(crate) fn funding_payments(data: &Value, since: i64) -> Result<Vec<FundingPa
     Ok(out)
 }
 
+/// `/account/balance/history` rows at or after `since` (unix ms) that moved money in or out;
+/// `amount` is signed. Trading, funding and payouts are results, not transfers.
+pub(crate) fn transfers(data: &Value, since: i64) -> Result<Vec<Transfer>> {
+    let mut out = vec![];
+    for r in arr(data)? {
+        let at = r.get("created_at").and_then(Value::as_i64);
+        let (Some(at), Some(event), Some(usd)) = (at, str_of(r, "event_type"), num(r, "amount"))
+        else {
+            return Err(Error::Decode(format!("balance history: {}", short(r))));
+        };
+        let kind = match event {
+            e if e.starts_with("deposit") => TransferKind::Deposit,
+            e if e.starts_with("withdraw") => TransferKind::Withdrawal,
+            "subaccount_transfer" => TransferKind::Internal,
+            _ => continue,
+        };
+        if at >= since {
+            out.push(Transfer {
+                kind,
+                usd,
+                asset: "USDC".into(),
+                amount: usd,
+                at,
+                // not in this list
+                tx: None,
+            });
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn fills(data: &Value) -> Result<Vec<Fill>> {
     arr(data)?
         .iter()
@@ -662,12 +741,14 @@ pub(crate) fn fills(data: &Value) -> Result<Vec<Fill>> {
                     .get("created_at")
                     .and_then(Value::as_i64)
                     .ok_or_else(bad)?,
+                order_id: r.get("order_id").map(id_string),
+                tx_sig: None,
             })
         })
         .collect()
 }
 
-fn id_string(v: &Value) -> String {
+pub(crate) fn id_string(v: &Value) -> String {
     v.as_str()
         .map(str::to_string)
         .unwrap_or_else(|| v.to_string())
@@ -706,6 +787,8 @@ mod tests {
         ]);
         let f = fills(&d).unwrap();
         assert_eq!(f[0].id, "19329801");
+        assert_eq!(f[0].order_id.as_deref(), Some("315293920"));
+        assert_eq!(f[1].order_id, None);
         assert_eq!(f[0].side, OrderSide::Sell);
         assert_eq!(f[0].price, 89500.0);
         assert_eq!(f[0].pnl_usd, Some(-12.5));
@@ -773,6 +856,26 @@ mod tests {
         assert_eq!(p[1].position_size, 1178.55);
         assert_eq!(funding_payments(&d, 1796734819294).unwrap().len(), 1);
         assert!(funding_payments(&json!([{"symbol":"X"}]), 0).is_err());
+    }
+
+    #[test]
+    fn transfers_are_signed_and_leave_results_out() {
+        // Live rows, plus a payout and funding.
+        let row = |event: &str, amount: &str, at: i64| json!({"amount":amount,"balance":"1","pending_balance":"0","event_type":event,"created_at":at});
+        let d = json!([
+            row("deposit", "57350.506894", 5),
+            row("payout", "9", 5),
+            row("funding", "-1", 5),
+            row("withdraw", "-2000", 4),
+            row("subaccount_transfer", "-3000", 3),
+            row("deposit_release", "65386.344756", 1)
+        ]);
+        let usd: Vec<f64> = transfers(&d, 3).unwrap().iter().map(|t| t.usd).collect();
+        assert_eq!(usd, [57350.506894, -2000.0, -3000.0]);
+        let kinds: Vec<_> = transfers(&d, 3).unwrap().iter().map(|t| t.kind).collect();
+        use TransferKind::*;
+        assert_eq!(kinds, [Deposit, Withdrawal, Internal]);
+        assert!(transfers(&json!([{"event_type":"deposit"}]), 0).is_err());
     }
 
     #[test]
@@ -908,15 +1011,20 @@ mod tests {
             json!({"order_id":id,"symbol":"SOL","side":side,"price":"0","initial_amount":"0",
                    "order_type":ot,"stop_price":sp,"created_at":1})
         };
+        let mut partial = row(4, "ask", "stop_market", "95");
+        partial["initial_amount"] = json!("0.4");
         let orders = orders_rest(&json!([
             row(1, "ask", "take_profit_market", "130"),
+            // Covers 0.4 of 1: the position isn't protected at 95.
+            partial,
+            row(5, "ask", "stop_loss_market", "80"),
             row(2, "ask", "stop_loss_limit", "90"),
             // Same symbol, opening side: not this position's TP/SL.
             row(3, "bid", "take_profit_market", "50"),
         ]))
         .unwrap();
         assert_eq!(orders[0].trigger_price, Some(130.0));
-        assert_eq!(orders[1].order_type, OpenOrderType::StopLimit);
+        assert_eq!(orders[3].order_type, OpenOrderType::StopLimit);
         let st = AccountState {
             positions: vec![Pos {
                 symbol: "SOL".into(),

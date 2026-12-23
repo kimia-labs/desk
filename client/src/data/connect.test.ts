@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { StreamEvent, Trade } from "@/model";
-import { TRADES_KEPT, marketById } from "@/store/market";
-import { createEventQueue, loadSpot, streamStalled } from "./connect";
+import { TRADES_KEPT, marketById, useMarket } from "@/store/market";
+import { createEventQueue, enqueue, loadSpot, startData, streamStalled } from "./connect";
 import { FARTCOIN } from "./mockCg/tokens";
 import { initSource } from "./source";
 
@@ -65,4 +65,30 @@ test("loadSpot lists the token once, however many widgets ask", async () => {
   expect(a).toBe(b);
   expect(a.kind).toBe("spot");
   expect(marketById(`solana:${FARTCOIN}`)).toBe(a);
+});
+
+test("a flush leaves the maps it has no events for untouched", async () => {
+  const flushed = () => new Promise((r) => setTimeout(r, 80));
+  const before = useMarket.getState();
+  enqueue(ticker("phoenix:SOL", 5));
+  await flushed();
+  const after = useMarket.getState();
+  expect(after.tickers["phoenix:SOL"].last).toBe(5);
+  expect(after.trades).toBe(before.trades);
+  expect(after.books).toBe(before.books);
+  enqueue(trades("phoenix:SOL", [7]));
+  await flushed();
+  expect(useMarket.getState().trades["phoenix:SOL"][0].price).toBe(7);
+  expect(useMarket.getState().tickers).toBe(after.tickers);
+  expect(useMarket.getState().liquidations).toBe(before.liquidations);
+});
+
+test("the startup snapshot keeps the solana feed and opened tokens", async () => {
+  await initSource("mock");
+  await loadSpot(FARTCOIN);
+  const stop = await startData("mock");
+  while (!useMarket.getState().ready) await new Promise((r) => setTimeout(r, 20));
+  stop();
+  expect(useMarket.getState().feeds.solana.status).toBe("live");
+  expect(marketById(`solana:${FARTCOIN}`)).toBeDefined();
 });

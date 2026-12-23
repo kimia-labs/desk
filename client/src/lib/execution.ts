@@ -17,6 +17,8 @@ export type ExecReport = {
     byVenue: Record<string, number>;
     bySize: Record<string, number>;
   };
+  /** Over every timed trade, priced or not. */
+  medianMs: Record<string, number>;
 };
 
 export const SPOT_LOOKBACK_SECS = 60;
@@ -53,7 +55,7 @@ export function executionReport(entries: JournalEntry[], candlesFor: (e: Journal
     const fair =
       entry.venue === "solana"
         ? entry.blockTime === undefined
-          ? undefined
+          ? perpFair(entry) // no swap time to look up a candle: the quote's reference price
           : {
               px: spotFair(candlesFor(entry), entry.blockTime),
               basis: "candle" as const,
@@ -72,15 +74,16 @@ export function executionReport(entries: JournalEntry[], candlesFor: (e: Journal
     excluded: entries.length - rows.length,
     totalCostUsd: rows.reduce((s, r) => s + r.costUsd, 0),
     medianBps: {
-      byVenue: medianBy(rows, (r) => r.entry.venue),
-      bySize: medianBy(rows, (r) => sizeBucket(r.entry.fillPx * r.entry.size)),
+      byVenue: medianBy(rows, (r) => r.entry.venue, (r) => r.bps),
+      bySize: medianBy(rows, (r) => sizeBucket(r.entry.fillPx * r.entry.size), (r) => r.bps),
     },
+    medianMs: medianBy(entries.filter((e) => e.latencyMs !== undefined), (e) => e.venue, (e) => e.latencyMs!),
   };
 }
 
-function medianBy(rows: ExecRow[], key: (r: ExecRow) => string) {
+function medianBy<T>(rows: T[], key: (r: T) => string, value: (r: T) => number) {
   const groups: Record<string, number[]> = {};
-  for (const r of rows) (groups[key(r)] ??= []).push(r.bps);
+  for (const r of rows) (groups[key(r)] ??= []).push(value(r));
   return Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, median(v)]));
 }
 

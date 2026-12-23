@@ -1,6 +1,5 @@
 //! Slice 8 (#77): derivatives snapshot and funding history.
 
-use axum::Json;
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -8,7 +7,7 @@ use axum::routing::get;
 use serde::Deserialize;
 use sqlx::PgPool;
 
-use super::{Cg, Q, Reply, error, on, require};
+use super::{Cg, Q, Reply, answer, error, on, require};
 use crate::coingecko::{funding, valid};
 
 const MAX_SYMBOL: usize = 64;
@@ -23,8 +22,8 @@ pub fn routes(db: Option<PgPool>) -> Router<Cg> {
 }
 
 async fn snapshot(State(cg): State<Cg>) -> Reply {
-    let rows = funding::tickers(on(&cg)?).await?;
-    Ok(Json(serde_json::to_value(rows).unwrap_or_default()))
+    let (rows, old) = funding::tickers(on(&cg)?).await?;
+    Ok(answer(rows, old))
 }
 
 #[derive(Deserialize)]
@@ -57,7 +56,7 @@ async fn history(db: Option<PgPool>, q: Q<HistoryQuery>) -> Reply {
                 "funding history unavailable",
             )
         })?;
-    Ok(Json(serde_json::to_value(rows).unwrap_or_default()))
+    Ok(answer(rows, None))
 }
 
 #[cfg(test)]

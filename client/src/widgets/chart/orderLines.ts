@@ -1,7 +1,7 @@
 import { formatNumber } from "@/lib/format";
 import { decimal, stepDecimals } from "@/lib/trading";
 import { VENUE_LABEL, type Desk, type Market, type OpenOrder, type Position, type Venue } from "@/model";
-import { NEG, NEUTRAL_400, POS, UP, WARN } from "./colors";
+import { NEG, MUTED, POS, UP, WARN } from "./colors";
 import type { ChartLine } from "./useChartLines";
 
 // Desk positions and open orders → chart lines for one perp market (C4). Pure: the chart widget
@@ -21,28 +21,16 @@ const LEG_ORDER_TYPE: Record<TpslLeg, string> = { takeProfit: "take_profit", sto
 /** `deskPrice` = what the desk reports (the line may show a dragged price instead). */
 export type LineAction =
   | { kind: "tpsl"; leg: TpslLeg; position: Position; trigger?: OpenOrder; deskPrice: number }
-  | { kind: "limit"; order: RestingLimit; deskPrice: number };
-/** Lines with an action are draggable and clickable; entry and liquidation are locked. */
+  | { kind: "limit"; order: RestingLimit; deskPrice: number }
+  | { kind: "stop"; order: OpenOrder; deskPrice: number };
+/** Lines with an action are clickable and draggable; entry and liquidation are locked. */
 export type OrderLine = ChartLine & { action?: LineAction };
 /** Dragged lines by id: shown at `to` while the desk still reports `from`. */
 export type Moved = Record<string, { from: number; to: number }>;
 export type LineScope = { market: Pick<Market, "symbol" | "venue" | "tick" | "decimals" | "lot">; merged: boolean };
 
 export type RestingLimit = OpenOrder & { price: number };
-export type Format ={ price: (n: number) => string; size: (n: number) => string; venue: (v: Venue) => string };
-
-/**
- * OpenOrder carries no reduce-only flag. A limit on the closing side of an open position is
- * treated as reduce-only when re-placed, so moving a close can never open a new position.
- */
-export function reducesPosition(order: OpenOrder, desk: Desk | null): boolean {
-  const closingSide = (p: Position) => (p.side === "long" ? "sell" : "buy");
-  return (
-    desk?.venues.some((v) =>
-      v.positions.some((p) => p.venue === order.venue && p.symbol === order.symbol && closingSide(p) === order.side),
-    ) ?? false
-  );
-}
+export type Format = { price: (n: number) => string; size: (n: number) => string; venue: (v: Venue) => string };
 
 export function priceDecimals(market: Pick<Market, "tick" | "decimals">) {
   return stepDecimals(market.tick, market.decimals);
@@ -65,6 +53,7 @@ export function orderLines(desk: Desk | null, scope: LineScope, moved: Moved = {
   return [
     ...positions.flatMap((p) => positionLines(p, orders, format, moved)),
     ...orders.filter(isRestingLimit).map((o) => limitLine(o, format, moved)),
+    ...orders.flatMap((o) => stopEntryLine(o, format, moved) ?? []),
   ];
 }
 
@@ -91,7 +80,7 @@ function positionLines(p: Position, orders: OpenOrder[], f: Format, moved: Moved
   const entry: OrderLine = {
     id: `${key}:entry`,
     price: p.entry,
-    color: NEUTRAL_400,
+    color: MUTED,
     label: `Entry ${f.size(p.size)} @ ${f.price(p.entry)}${f.venue(p.venue)}`,
     draggable: false,
   };
@@ -105,7 +94,7 @@ function positionLines(p: Position, orders: OpenOrder[], f: Format, moved: Moved
 
 function isTriggerOf(o: OpenOrder, p: Position, leg: TpslLeg) {
   const closingSide = p.side === "long" ? "sell" : "buy";
-  return o.venue === p.venue && o.side === closingSide && o.orderType.startsWith(LEG_ORDER_TYPE[leg]);
+  return o.venue === p.venue && o.side === closingSide && o.reduceOnly && o.orderType.startsWith(LEG_ORDER_TYPE[leg]);
 }
 
 function tpslLine(p: Position, leg: TpslLeg, orders: OpenOrder[], f: Format, moved: Moved): OrderLine | null {
@@ -126,6 +115,22 @@ function tpslLine(p: Position, leg: TpslLeg, orders: OpenOrder[], f: Format, mov
 
 function isRestingLimit(o: OpenOrder): o is RestingLimit {
   return o.orderType === "limit" && o.price !== undefined && RESTING.includes(o.status);
+}
+
+/** A resting trigger order that opens a position. */
+function stopEntryLine(o: OpenOrder, f: Format, moved: Moved): OrderLine | null {
+  if (o.reduceOnly || o.triggerPrice === undefined || !RESTING.includes(o.status)) return null;
+  const id = `stop:${o.venue}:${o.venueOrderId}`;
+  const price = shownPrice(moved, id, o.triggerPrice);
+  return {
+    id,
+    price,
+    color: UP,
+    label: `Stop ${o.side} ${f.size(o.size)} @ ${f.price(price)}${f.venue(o.venue)}`,
+    draggable: true,
+    lineStyle: "dotted",
+    action: { kind: "stop", order: o, deskPrice: o.triggerPrice },
+  };
 }
 
 function limitLine(o: RestingLimit, f: Format, moved: Moved): OrderLine {

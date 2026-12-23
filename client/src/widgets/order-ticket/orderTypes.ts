@@ -1,6 +1,6 @@
 import type { AlgoKind, Curve, Fallback, OrderOutcome, OrderSide, Shape } from "@/gen";
 import type { ErrorDto, Venue } from "@/model";
-import { scaleLadder, sideLadder, twapPlan, type Rung } from "@/lib/trading";
+import { priceWarning, scaleLadder, sideLadder, twapPlan, type Rung } from "@/lib/trading";
 
 // Insilico-style order types (docs.insilicoterminal.com limit-tab / market). Defaults marked GUESS there.
 
@@ -35,10 +35,15 @@ export const supportsTpsl = (t: TicketType) => t === "market" || t === "limit";
 export const supportsPostOnly = (t: TicketType) => t === "limit" || t === "click" || t === "scale" || t === "scale_side";
 export const isStop = (t: TicketType) => t === "stop_limit" || t === "stop_market";
 
-/** Algos trade at the venue's leverage, which the UI doesn't know: 1x (margin = notional). */
-const ALGO_REVIEW_LEVERAGE = 1;
-/** Leverage for the large-order guard: never lower the margin estimate for an algo. */
-export const reviewLeverage = (t: TicketType, ticketLeverage: number) => (TYPE_INFO[t].route === "algo" ? ALGO_REVIEW_LEVERAGE : ticketLeverage);
+/** Leverage for the large-order guard. Algos trade at the venue's setting; until it is read, 1x (margin = notional), never a guess. */
+export const reviewLeverage = (t: TicketType, ticketLeverage: number, venueLeverage: number | undefined) => (TYPE_INFO[t].route === "algo" ? (venueLeverage ?? 1) : ticketLeverage);
+
+export const hasVenueTwap = (venue: Venue) => venue === "hyperliquid";
+/** The venue runs this TWAP itself, so it goes on while Desk is closed. */
+export const isVenueTwap = (t: TicketType, d: Pick<AdvancedDraft, "runBy">, venue: Venue) => t === "twap" && d.runBy === "venue" && hasVenueTwap(venue);
+
+/** A price sent to the ticket fills in the limit field. Only a chart pick in Click mode places an order: a book click never does. */
+export const placesAtPrice = (t: TicketType, isChartPick: boolean) => t === "click" && isChartPick;
 
 export type ClickSide = "auto" | "buy" | "sell";
 
@@ -53,6 +58,8 @@ export type AdvancedDraft = {
   minutes: string;
   jitter: boolean;
   irregular: boolean;
+  /** TWAP: Desk sends the slices, or the venue runs it itself */
+  runBy: "desk" | "venue";
   untilFill: boolean;
   chaseToPct: string;
   chaseTimeoutSecs: string;
@@ -78,6 +85,7 @@ export const DEFAULT_DRAFT: AdvancedDraft = {
   minutes: "10",
   jitter: false,
   irregular: false,
+  runBy: "desk",
   untilFill: false,
   chaseToPct: "0.5",
   chaseTimeoutSecs: "",
@@ -97,6 +105,9 @@ export const RANGE_PRESETS_PCT = [0.5, 1, 2, 5];
 export const JITTER_PCT = 20;
 const BPS_PER_PCT = 100;
 const TWAP_MINUTES = { min: 5, max: 12 * 60 };
+/** Hyperliquid's own TWAP: whole minutes, one slice every 30 seconds. */
+const VENUE_TWAP_MINUTES = { min: 5, max: 24 * 60 };
+const VENUE_SLICE_SECS = 30;
 const TWAP_MAX_SLICES = 1_000;
 const SWARM_MAX_LOTS = 50;
 const SCALE_ORDERS = { min: 2, max: 50 };
@@ -123,6 +134,31 @@ function stopSideError(d: AdvancedDraft, ctx: TypeContext, isLimit: boolean) {
   return null;
 }
 
+/** Stop limits sit past their trigger on purpose; further than this is likely a typing slip. */
+const MAX_STOP_GAP = 0.05;
+
+/** Why the typed prices need an explicit confirm, or null. `taker`: the best price on the other side of the book. */
+export function typedPriceWarning(type: TicketType, d: AdvancedDraft, p: { side: OrderSide; limitPrice: number; taker: number; last: number }): string | null {
+  const { side } = p;
+  const limitAt = (price: number) => priceWarning({ side, price, market: p.taker });
+  // draftError already keeps the trigger on its side of the market, so only the distance is left
+  const trigger = num(d.trigger);
+  const triggerFar = () => priceWarning({ side, price: trigger, market: p.last, name: "Trigger", maxCross: Infinity });
+  switch (type) {
+    case "limit":
+    case "click":
+      return limitAt(p.limitPrice);
+    case "stop_market":
+      return triggerFar();
+    case "stop_limit":
+      return triggerFar() ?? priceWarning({ side, price: num(d.stopLimit), market: trigger, name: "Limit", than: "trigger", maxCross: MAX_STOP_GAP });
+    case "scale":
+      return limitAt(num(d.priceA)) ?? limitAt(num(d.priceB));
+    default:
+      return null;
+  }
+}
+
 /** Every Scale rung must be a valid order on its own (curves can starve the end rungs). */
 export function rungError(rungs: Rung[], minOrder: number) {
   return rungs.some((r) => r.size < minOrder) ? `A ladder order would be below the minimum ${minOrder}: use fewer orders or a flatter size curve` : null;
@@ -135,6 +171,10 @@ function partsError(size: number, parts: number, minOrder: number) {
 function curveError(d: AdvancedDraft) {
   const bad = [d.priceSkew, d.sizeSkew].some((s) => !(num(s) >= 0 && num(s) <= 1));
   return bad ? "Skew must be 0 to 1" : null;
+}
+
+export function venueTwapError(minutes: string): string | null {
+  return isCount(num(minutes), VENUE_TWAP_MINUTES.min, VENUE_TWAP_MINUTES.max) ? null : "Duration must be 5 minutes to 24 hours, whole minutes";
 }
 
 function scheduleError(d: AdvancedDraft, ctx: TypeContext) {
@@ -164,7 +204,7 @@ export function draftError(type: TicketType, d: AdvancedDraft, ctx: TypeContext)
       return chaseToError(d);
     }
     case "twap":
-      return scheduleError(d, ctx);
+      return isVenueTwap(type, d, ctx.venue) ? venueTwapError(d.minutes) : scheduleError(d, ctx);
     case "chase_twap":
       if (!isCount(num(d.chasePct), 1, 100)) return "Chase duration must be 1 to 100% of the interval";
       return scheduleError(d, ctx) ?? chaseToError(d);
@@ -251,9 +291,10 @@ export function formatDuration(secs: number) {
 }
 
 /** Preview rows for the summary box: slices, lots, chase limit. */
-export function previewRows(type: TicketType, d: AdvancedDraft, p: { size: number; lot: number; quote: number; side: OrderSide; symbol: string; decimals: number }): [string, string][] {
+export function previewRows(type: TicketType, d: AdvancedDraft, p: { size: number; lot: number; quote: number; side: OrderSide; symbol: string; decimals: number; venue: Venue }): [string, string][] {
   const lots = num(d.lots);
   if (!(p.size > 0) || !(lots > 0)) return [];
+  if (isVenueTwap(type, d, p.venue)) return [["Every", `${VENUE_SLICE_SECS}s${d.irregular ? ", uneven" : ""}`], ["Runs on", "Hyperliquid, also with Desk closed"]];
   if (type === "twap" || type === "chase_twap") {
     const plan = twapPlan(p.size, lots, num(d.minutes) * SECONDS_PER_MINUTE, p.lot);
     const rows: [string, string][] = [

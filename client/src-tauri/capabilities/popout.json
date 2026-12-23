@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "popout",
+  "description": "A widget in its own window: hear events, read and save settings, open links",
+  "windows": ["widget-*"],
+  "permissions": [
+    "core:resources:allow-close",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "opener:default",
+    "store:default"
+  ]
+}

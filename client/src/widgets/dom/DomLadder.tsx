@@ -36,6 +36,9 @@ export type LadderProps = {
   lastTrade?: Pick<Trade, "price" | "side">;
   flip: boolean;
   autoCenter: boolean;
+  /** the pointer is over the rows: they stay where they are */
+  held: boolean;
+  onHold: (on: boolean) => void;
   /** bumps to re-centre once */
   centreSignal: number;
   fmt: (price: number) => string;
@@ -68,6 +71,9 @@ function useVisibleRange(scroller: RefObject<HTMLDivElement | null>) {
 export function DomLadder(p: LadderProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const { range, measure } = useVisibleRange(scroller);
+  const { onHold } = p;
+  // no pointerleave comes when the ladder goes away under the pointer (book empty)
+  useLayoutEffect(() => () => onHold(false), []);
   const [left, right] = p.flip ? [ASK, BID] : [BID, ASK];
   const midPrice = p.rows[p.midIndex]?.price;
   const lastBucket = p.lastTrade && bucketOf(p.lastTrade.price, p.step);
@@ -78,10 +84,10 @@ export function DomLadder(p: LadderProps) {
 
   useLayoutEffect(() => {
     const el = scroller.current;
-    if (!p.autoCenter || !el) return;
+    if (!p.autoCenter || p.held || !el) return;
     el.scrollTop = p.midIndex * ROW_PX - (el.clientHeight - ROW_PX) / 2;
     measure();
-  }, [p.autoCenter, p.midIndex, midPrice, p.centreSignal]);
+  }, [p.autoCenter, p.held, p.midIndex, midPrice, p.centreSignal]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-surface">
@@ -89,11 +95,13 @@ export function DomLadder(p: LadderProps) {
         <span>Orders</span>
         <span>{HEADER[left.book]}</span>
         <span>{HEADER[left.traded]}</span>
-        <span>Price</span>
+        <span className={p.held ? "text-warn" : undefined} title={p.held ? "Rows stay still while the pointer is over them" : undefined}>
+          {p.held ? "Held" : "Price"}
+        </span>
         <span>{HEADER[right.traded]}</span>
         <span>{HEADER[right.book]}</span>
       </div>
-      <div ref={scroller} onScroll={measure} onWheel={p.onManualScroll} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div ref={scroller} onScroll={measure} onWheel={p.onManualScroll} onPointerEnter={() => p.onHold(true)} onPointerLeave={() => p.onHold(false)} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {p.rows.map((row) => {
           const n = bucketOf(row.price, p.step);
           return (

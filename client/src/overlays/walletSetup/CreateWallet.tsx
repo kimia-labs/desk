@@ -10,6 +10,8 @@ import { phraseWords } from "@/overlays/walletSetup/recoveryPhrase";
 import { WalletPasswordFields, isWrongPassword, useWalletPassword } from "@/overlays/walletSetup/WalletPasswordFields";
 
 type Props = {
+  /** set = add another wallet under this name */
+  name?: string;
   onDone?: () => void;
   onError: (message: string | null) => void;
   /** true while the new wallet's phrase is on screen but not yet confirmed */
@@ -18,10 +20,11 @@ type Props = {
 
 type Created = { status: WalletStatus; words: string[] };
 
-export function CreateWallet({ onDone, onError, onPhrasePending }: Props) {
+export function CreateWallet({ name, onDone, onError, onPhrasePending }: Props) {
   const saved = useAccount((s) => s.wallet.saved);
   const [created, setCreated] = useState<Created | null>(null);
-  useApplyOnUnmount(created?.status);
+  const isAdding = name !== undefined;
+  useApplyOnUnmount(isAdding ? undefined : created?.status);
 
   const finish = (status: WalletStatus, message: string) => {
     setCreated(null);
@@ -31,14 +34,22 @@ export function CreateWallet({ onDone, onError, onPhrasePending }: Props) {
     onDone?.();
   };
 
-  if (created) return <RecoveryPhrase words={created.words} onConfirmed={() => finish(created.status, "Wallet created")} />;
-  if (saved) return <ReconnectWallet saved={saved} onDone={finish} onError={onError} />;
+  const confirmed = async () => {
+    // not saved: the wallet only keeps its "not backed up" note
+    finish(await source.walletPhraseConfirmed().catch(() => created!.status), "Wallet created");
+  };
+
+  if (created) return <RecoveryPhrase words={created.words} onConfirmed={() => void confirmed()} />;
+  if (saved && !isAdding) return <ReconnectWallet saved={saved} onDone={finish} onError={onError} />;
   return (
     <NewWalletForm
+      name={name}
       onError={onError}
       onCreated={(status, phrase) => {
         if (!phrase) return finish(status, "Wallet reconnected");
         setCreated({ status, words: phraseWords(phrase) });
+        // the dialog for another wallet stays open, so the screens behind it follow at once
+        if (isAdding) setWallet(status);
         onPhrasePending?.(true);
       }}
     />
@@ -62,9 +73,9 @@ function useApplyOnUnmount(pending: WalletStatus | undefined) {
   );
 }
 
-type FormProps = { onCreated: (status: WalletStatus, phrase?: string) => void; onError: (message: string | null) => void };
+type FormProps = { name?: string; onCreated: (status: WalletStatus, phrase?: string) => void; onError: (message: string | null) => void };
 
-function NewWalletForm({ onCreated, onError }: FormProps) {
+function NewWalletForm({ name, onCreated, onError }: FormProps) {
   const form = useWalletPassword();
   const [isBusy, setIsBusy] = useState(false);
 
@@ -74,7 +85,7 @@ function NewWalletForm({ onCreated, onError }: FormProps) {
     setIsBusy(true);
     onError(null);
     try {
-      const { status, phrase } = await source.walletCreate(form.password, form.touchId);
+      const { status, phrase } = await source.walletCreate(form.password, form.touchId, name);
       form.clear();
       onCreated(status, phrase);
     } catch (err) {
@@ -115,7 +126,7 @@ function ReconnectWallet({ saved, onDone, onError }: ReconnectProps) {
     <>
       <p className="text-[12px] text-muted-foreground">Your wallet is still saved on this device.</p>
       <Button onClick={reconnect}>Reconnect {shortKey(saved)}</Button>
-      <p className="text-[11px] text-muted-foreground">To create a new wallet, remove the saved one first in Settings › Wallet.</p>
+      <p className="text-[11px] text-muted-foreground">You can add another wallet in Settings › Wallet.</p>
     </>
   );
 }

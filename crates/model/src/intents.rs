@@ -5,21 +5,21 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use desk_model::{Error, OrderResult, Result};
+use crate::{Error, OrderResult, Result};
 
-const FILE: &str = "pacifica-intents.json";
 /// History can lag acceptance; wait this long past the signature deadline before calling it dead.
-pub(crate) const HISTORY_LAG_MS: i64 = 30_000;
+pub const HISTORY_LAG_MS: i64 = 30_000;
 const KEEP_MS: i64 = 24 * 3600 * 1000;
 
-pub(crate) struct Intents {
+pub struct Intents {
     path: Option<PathBuf>,
     map: Mutex<HashMap<String, i64>>,
 }
 
 impl Intents {
-    pub fn load(dir: Option<PathBuf>) -> Self {
-        let path = dir.map(|d| d.join(FILE));
+    /// `file` is the venue's own record file, e.g. `pacifica-intents.json`.
+    pub fn load(dir: Option<PathBuf>, file: &str) -> Self {
+        let path = dir.map(|d| d.join(file));
         let map = path
             .as_ref()
             .and_then(|p| std::fs::read(p).ok())
@@ -53,7 +53,7 @@ impl Intents {
 }
 
 /// `Ok(None)` only once the signature has expired (plus history lag) and the venue shows nothing.
-pub(crate) fn verdict(
+pub fn verdict(
     found: Option<OrderResult>,
     deadline: Option<i64>,
     now_ms: i64,
@@ -74,26 +74,26 @@ pub(crate) fn verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use desk_model::OrderStatus;
+    use crate::OrderStatus;
 
     #[test]
     fn persists_atomically_and_reloads() {
         let dir =
             std::env::temp_dir().join(format!("desk-pacifica-intents-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let a = Intents::load(Some(dir.clone()));
+        let a = Intents::load(Some(dir.clone()), "pacifica-intents.json");
         a.record("c1", 1_000, 0).unwrap();
         a.record("c1", 500, 0).unwrap(); // never shortens
         a.record("old", -KEEP_MS - 10, 0).unwrap();
         a.record("c2", 2_000, 0).unwrap(); // prunes "old"
-        let b = Intents::load(Some(dir.clone()));
+        let b = Intents::load(Some(dir.clone()), "pacifica-intents.json");
         assert_eq!(b.deadline("c1"), Some(1_000));
         assert_eq!(b.deadline("c2"), Some(2_000));
         assert_eq!(b.deadline("old"), None);
         assert!(!dir.join("pacifica-intents.json.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
         // Unwritable dir: refuse (caller must not send).
-        let bad = Intents::load(Some(PathBuf::from("/nonexistent/desk")));
+        let bad = Intents::load(Some(PathBuf::from("/nonexistent/desk")), "x.json");
         assert!(bad.record("c", 1, 0).is_err());
     }
 

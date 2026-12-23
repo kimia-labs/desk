@@ -8,7 +8,7 @@ export type Feed = { status: FeedStatus; updatedAt: number };
 
 export const STALE_AFTER_MS = 10_000;
 /** Trading venues: accounts, orders, fills. */
-export const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+export const VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid", "jupiter_predict"];
 /** Every venue with market data; `solana` spot tokens are data only. */
 export const DATA_VENUES: Venue[] = [...VENUES, "solana"];
 /** prints kept per market (newest first) */
@@ -18,6 +18,8 @@ export const LAUNCHES_KEPT = 200;
 type MarketStore = {
   /** markets + events loaded */
   ready: boolean;
+  /** desk-server lost: Pacifica and Phoenix come straight from the venues, token data is off */
+  serverDown: boolean;
   markets: Market[];
   events: PredictionEvent[];
   tickers: Record<string, Ticker>;
@@ -38,6 +40,7 @@ const initialFeed = (): Feed => ({ status: "loading", updatedAt: 0 });
 
 export const useMarket = create<MarketStore>()(() => ({
   ready: false,
+  serverDown: false,
   markets: [],
   events: [],
   tickers: {},
@@ -47,7 +50,7 @@ export const useMarket = create<MarketStore>()(() => ({
   news: [],
   poolStats: {},
   launches: [],
-  feeds: { pacifica: initialFeed(), phoenix: initialFeed(), jupiter_predict: initialFeed(), solana: initialFeed() },
+  feeds: { pacifica: initialFeed(), phoenix: initialFeed(), hyperliquid: initialFeed(), jupiter_predict: initialFeed(), solana: initialFeed() },
 }));
 
 /** Adds or replaces a spot token market (from tokenOverview). */
@@ -95,6 +98,9 @@ export function searchMarkets(markets: Market[], query: string, limit: number): 
     .slice(0, limit)
     .map((x) => x.m);
 }
+
+/** A spot market's `symbol` is its mint; this is the ticker people read ("FARTCOIN"). */
+export const spotTicker = (m: Market) => m.name.replace(/-SPOT$/, "");
 
 /** "SOL-PERP", "SOL · Merged", or the prediction question. */
 export function marketLabel(ref: MarketRef): string {

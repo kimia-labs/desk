@@ -1,13 +1,11 @@
-import { useId, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { IconShieldLock, IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Switch } from "@/components/ui/switch";
-import { NewPasswordFields } from "@/components/wallet/NewPasswordFields";
 import { source, toErrorDto } from "@/data/source";
-import { newPasswordError } from "@/lib/passwordStrength";
 import { needsMigration } from "@/lib/walletAuth";
+import { WalletPasswordFields, isWrongPassword, useWalletPassword } from "@/overlays/walletSetup/WalletPasswordFields";
 import { setWallet, useAccount } from "@/store/account";
 
 /** Keychain wallets keep working; this offers the move into the encrypted file (user: optional). */
@@ -47,38 +45,32 @@ export function MigrateWalletDialog({ open, onOpenChange }: { open: boolean; onO
 }
 
 function MigrateForm({ onDone }: { onDone: () => void }) {
-  const touchIdId = useId();
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [touchId, setTouchId] = useState(true);
+  // with other wallets here the file already has a password, and this one joins them under it
+  const form = useWalletPassword();
   const [error, setError] = useState<string>();
   const [isBusy, setBusy] = useState(false);
-  const blocker = newPasswordError(password, confirm);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (blocker || isBusy) return;
+    if (form.blocker || isBusy) return;
     setBusy(true);
     setError(undefined);
     try {
-      setWallet(await source.walletMigrate(password, touchId));
+      setWallet(await source.walletMigrate(form.password, form.touchId));
+      form.clear();
       toast.success("Wallet secured with your password");
       onDone();
     } catch (err) {
-      setError(toErrorDto(err).message);
+      const { message } = toErrorDto(err);
+      if (isWrongPassword(message)) form.markWrong();
+      else setError(message);
       setBusy(false);
     }
   };
 
   return (
     <form onSubmit={submit} className="flex flex-col gap-3">
-      <NewPasswordFields password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} error={blocker} autoFocus />
-      <div className="flex items-center justify-between gap-3">
-        <label htmlFor={touchIdId} className="text-[12px]">
-          Also unlock with Touch ID
-        </label>
-        <Switch id={touchIdId} checked={touchId} onCheckedChange={setTouchId} />
-      </div>
+      <WalletPasswordFields form={form} />
       {error && (
         <p role="alert" className="text-[11px] text-neg">
           {error}
@@ -86,7 +78,7 @@ function MigrateForm({ onDone }: { onDone: () => void }) {
       )}
       <DialogFooter>
         <Button type="button" variant="ghost" onClick={onDone}>Later</Button>
-        <Button type="submit" disabled={!!blocker || isBusy}>{isBusy ? "Moving…" : "Set password"}</Button>
+        <Button type="submit" disabled={!!form.blocker || isBusy}>{isBusy ? "Moving…" : form.passwordSet ? "Move wallet" : "Set password"}</Button>
       </DialogFooter>
     </form>
   );

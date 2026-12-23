@@ -12,12 +12,19 @@ use desk_backtest::{
 use desk_engine::algo::{
     AlgoKind, AlgoSpec, AlgoState, AlgoStatus, Curve, Fallback, Resting, Schedule, Shape, TwapSlice,
 };
-use desk_engine::pair::{PairLeg, PairLegSpec, PairSpec, PairState, PairStatus};
+use desk_engine::pair::{PairLeg, PairLegSpec, PairSpec, PairState, PairStatus, PendingOrder};
 use desk_model::*;
 use desk_wire::{CandleUpdate, ErrorKind, Merged, StatusUpdate, TradesUpdate};
 use ts_rs::{Config, TS};
 
+use crate::copy::{CopyConfig, CopyEntry, CopyFollow, CopySize, CopySource, CopyState, CopyStatus};
 use crate::dto::*;
+use crate::order_log::{OrderAction, OrderFrom, OrderLogEntry, OrderOutcomeKind};
+use crate::send::SendPreview;
+use crate::spot_limits::{SpotOrder, SpotOrderKind, SpotOrderRequest, SpotOrderStatus};
+use crate::strategies::live::StrategyLimits;
+use crate::strategies::{StrategyFill, StrategyMode, StrategyRun, StrategyStatus};
+use crate::transfers::{MoveKind, MoveStatus, OwnMove};
 
 const HEADER: &str = "// GENERATED from crates/model + client/src-tauri/src/dto.rs. Do not edit.\n\
 // Regenerate (from main/): UPDATE_TS=1 cargo test --manifest-path client/src-tauri/Cargo.toml ts_types\n";
@@ -40,8 +47,13 @@ fn generate() -> String {
         MarketKind,
         Side,
         Position,
+        MarginMode,
+        SpotBalance,
+        MarginPool,
+        VenueTwap,
         OpenOrderType,
         OpenOrder,
+        OrderTerms,
         Fill,
         VenueAccount,
         Desk,
@@ -52,6 +64,19 @@ fn generate() -> String {
         Book,
         Candle,
         FundingRate,
+        FundingPayment,
+        TransferKind,
+        Transfer,
+        VenueTransfers,
+        MoveKind,
+        MoveStatus,
+        OwnMove,
+        SendPreview,
+        VenueHistory,
+        OrderFrom,
+        OrderAction,
+        OrderOutcomeKind,
+        OrderLogEntry,
         Trade,
         PredictionOutcome,
         PredictionEvent,
@@ -65,6 +90,7 @@ fn generate() -> String {
         Size,
         TpSl,
         OrderRequest,
+        TwapRequest,
         OrderStatus,
         OrderResult,
         MarketRef,
@@ -105,6 +131,7 @@ fn generate() -> String {
         CohortPool,
         CohortPools,
         CoinRef,
+        SpotMoney,
         SpotQuoteRequest,
         SpotQuote,
         LpProtocol,
@@ -136,23 +163,60 @@ fn generate() -> String {
         BtTableText,
         CohortSpec,
         CohortSummary,
+        // paper and live strategies
+        StrategyMode,
+        StrategyStatus,
+        StrategyLimits,
+        StrategyFill,
+        StrategyRun,
         // desk-engine pairs
         PairLegSpec,
         PairSpec,
         PairStatus,
+        PendingOrder,
         PairLeg,
         PairState,
         // app
         OrderOutcome,
+        MoveOutcome,
+        SentOrder,
+        SwapOutcome,
+        SwapCheck,
+        WalletToken,
         ErrorKind,
         ErrorDto,
         WalletKind,
         WalletStorage,
         WalletStatus,
         WalletCreated,
+        WalletInfo,
+        UpdateInfo,
+        UpdateStatus,
+        HyperliquidCheck,
         WalletBalances,
+        TokenBalance,
+        PriorityLevel,
+        PriorityFee,
+        PhoenixFee,
         VenueEquity,
+        VenueFlows,
         EquityPoint,
+        OptionIv,
+        LossLimit,
+        DeadManStatus,
+        TelegramStatus,
+        OwnRpc,
+        SpotOrderKind,
+        SpotOrderStatus,
+        SpotOrderRequest,
+        SpotOrder,
+        CopySource,
+        CopySize,
+        CopyConfig,
+        CopyStatus,
+        CopyEntry,
+        CopyFollow,
+        CopyState,
         SecurityMode,
         SessionStatus,
         Merged,

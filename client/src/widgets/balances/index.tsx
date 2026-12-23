@@ -4,11 +4,12 @@ import { formatSignedUsd, formatUsd } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type Venue, type VenueAccount, type VenueStatus } from "@/model";
 import { useDesk } from "@/store/account";
+import { VenueMoney } from "./VenueMoney";
 import type { WidgetModule } from "@/widgets/types";
 
 type Config = Record<string, never>;
 
-const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+const ALL_VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid", "jupiter_predict"];
 
 const STATUS_LABEL: Record<VenueStatus, string> = {
   ok: "Connected",
@@ -18,7 +19,7 @@ const STATUS_LABEL: Record<VenueStatus, string> = {
 };
 
 function Pnl({ value, className }: { value: number; className?: string }) {
-  return <span className={cn("font-mono", value >= 0 ? "text-pos" : "text-neg", className)}>{formatSignedUsd(value)}</span>;
+  return <span className={cn("tabular-nums", value >= 0 ? "text-pos" : "text-neg", className)}>{formatSignedUsd(value)}</span>;
 }
 
 function Balances() {
@@ -27,7 +28,7 @@ function Balances() {
     <div className="flex h-full flex-col overflow-auto p-3 text-[12px]">
       <div className="px-1 pb-3">
         <p className="text-muted-foreground">Desk balance</p>
-        <p className="font-mono text-[22px] font-semibold tabular-nums">{formatUsd(desk.totalEquityUsd)}</p>
+        <p className="tabular-nums text-[22px] font-semibold">{formatUsd(desk.totalEquityUsd)}</p>
         <p className="text-muted-foreground">
           uPnL <Pnl value={desk.uPnl} />
         </p>
@@ -55,7 +56,7 @@ function VenueRow({ account: v }: { account: VenueAccount }) {
           title={STATUS_LABEL[v.status]}
           className={cn("h-2 w-2 rounded-full", STATUS_DOT[v.status])}
         />
-        <span className="ml-auto font-mono font-medium tabular-nums">{formatUsd(v.equityUsd)}</span>
+        <span className="ml-auto tabular-nums font-medium">{formatUsd(v.equityUsd)}</span>
       </div>
       <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1">
         <Stat label="Collateral" value={formatUsd(v.collateralUsd ?? 0)} />
@@ -78,6 +79,7 @@ function VenueRow({ account: v }: { account: VenueAccount }) {
       >
         <div className="h-full rounded-full bg-up" style={{ width: `${usedPct}%` }} />
       </div>
+      <VenueMoney account={v} />
     </li>
   );
 }
@@ -86,7 +88,7 @@ function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex justify-between">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="font-mono tabular-nums">{value}</dd>
+      <dd className="tabular-nums">{value}</dd>
     </div>
   );
 }

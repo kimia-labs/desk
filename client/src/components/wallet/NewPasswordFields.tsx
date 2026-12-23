@@ -1,5 +1,5 @@
 import { useId } from "react";
-import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/PasswordInput";
 import { cn } from "@/lib/utils";
 import { STRENGTH_LABEL, passwordStrength, type Strength } from "@/lib/passwordStrength";
 
@@ -26,9 +26,8 @@ export function NewPasswordFields({ password, confirm, onPassword, onConfirm, er
       <label htmlFor={`${id}-pw`} className="text-[12px] text-muted-foreground">
         Password
       </label>
-      <Input
+      <PasswordInput
         id={`${id}-pw`}
-        type="password"
         autoComplete="new-password"
         autoFocus={autoFocus}
         value={password}
@@ -41,16 +40,15 @@ export function NewPasswordFields({ password, confirm, onPassword, onConfirm, er
             <span key={bar} className={cn("h-1 flex-1 rounded-full", password && strength >= bar ? BAR_TONE[strength] : "bg-panel-2")} />
           ))}
         </div>
-        <span className="w-20 text-right text-[11px] text-muted-foreground">
+        <span className="h-4 w-20 text-right text-[11px] leading-4 text-muted-foreground">
           {password && STRENGTH_LABEL[strength]}
         </span>
       </div>
       <label htmlFor={`${id}-confirm`} className="text-[12px] text-muted-foreground">
         Confirm password
       </label>
-      <Input
+      <PasswordInput
         id={`${id}-confirm`}
-        type="password"
         autoComplete="new-password"
         value={confirm}
         onChange={(e) => onConfirm(e.target.value)}

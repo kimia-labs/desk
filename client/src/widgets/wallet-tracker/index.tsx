@@ -1,3 +1,5 @@
+import { TokenIcon } from "@/components/TokenIcon";
+import { CoinGeckoLogo } from "@/components/CoinGecko";
 import { useReducer, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { source } from "@/data/source";
@@ -30,7 +32,12 @@ function Wallet({ address }: { address: string }) {
   }
   const [holdings, pnl, trades] = poll.data;
   const symbol = new Map(holdings.rows.map((h) => [h.mint, h.symbol]));
-  const name = (mint: string) => symbol.get(mint) ?? shortKey(mint);
+  const token = (mint: string) => (
+    <>
+      <TokenIcon mint={mint} symbol={symbol.get(mint) ?? mint} />
+      {symbol.get(mint) ?? shortKey(mint)}
+    </>
+  );
   return (
     <div className="flex h-full flex-col overflow-auto text-[12px]">
       <div className="flex items-center gap-3 border-b border-line px-3 py-2">
@@ -38,14 +45,14 @@ function Wallet({ address }: { address: string }) {
         <span className="ml-auto">{holdings.totalValueUsd === undefined ? "" : formatUsd(holdings.totalValueUsd)}</span>
       </div>
       <div className="flex gap-3 border-b border-line px-3 py-1.5">
-        <span className="text-muted-foreground">PnL (all-time, CoinGecko)</span>
-        <span className={cn("font-mono tabular-nums", pnl.realizedUsd < 0 ? "text-neg" : "text-pos")}>{formatCompactUsd(pnl.realizedUsd)} realized</span>
-        <span className="font-mono tabular-nums">{formatCompactUsd(pnl.unrealizedUsd)} unrealized</span>
+        <span className="text-muted-foreground">PnL (all-time, <span className="whitespace-nowrap"><CoinGeckoLogo className="mr-1 align-[-2px]" />CoinGecko)</span></span>
+        <span className={cn("tabular-nums", pnl.realizedUsd < 0 ? "text-neg" : "text-pos")}>{formatCompactUsd(pnl.realizedUsd)} realized</span>
+        <span className="tabular-nums">{formatCompactUsd(pnl.unrealizedUsd)} unrealized</span>
       </div>
       {holdings.rows.map((h) => (
         <div key={h.mint} className="flex items-center gap-2 px-3 py-1">
-          <span className="min-w-0 flex-1 truncate">{h.symbol}</span>
-          <span className="font-mono tabular-nums">{h.valueUsd === undefined ? "" : formatCompactUsd(h.valueUsd)}</span>
+          <span className="min-w-0 flex-1 truncate"><TokenIcon mint={h.mint} symbol={h.symbol} />{h.symbol}</span>
+          <span className="tabular-nums">{h.valueUsd === undefined ? "" : formatCompactUsd(h.valueUsd)}</span>
         </div>
       ))}
       <div className="border-t border-line px-3 pt-2 pb-1 text-muted-foreground">Trades</div>
@@ -53,9 +60,9 @@ function Wallet({ address }: { address: string }) {
       {trades.rows.map((t) => (
         <div key={t.tx} className="flex items-center gap-2 px-3 py-1">
           <span className={cn("w-[4ch] capitalize", t.kind === "buy" ? "text-pos" : "text-neg")}>{t.kind}</span>
-          <span className="min-w-0 flex-1 truncate">{name(t.kind === "buy" ? t.toMint : t.fromMint)}</span>
-          <span className="font-mono tabular-nums">{formatCompactUsd(t.usd)}</span>
-          <span className="w-[5ch] text-right font-mono text-muted-foreground tabular-nums">{formatTimeAgo(t.at * 1000, now)}</span>
+          <span className="min-w-0 flex-1 truncate">{token(t.kind === "buy" ? t.toMint : t.fromMint)}</span>
+          <span className="tabular-nums">{formatCompactUsd(t.usd)}</span>
+          <span className="w-[5ch] text-right tabular-nums text-muted-foreground">{formatTimeAgo(t.at * 1000, now)}</span>
         </div>
       ))}
       <p className="mt-auto px-3 py-2 text-[10px] text-muted-foreground">{PRIVACY}</p>

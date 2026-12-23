@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { authErrorText, authFailure, needsMigration, usesTouchId } from "@/lib/walletAuth";
 import type { WalletStatus } from "@/model";
 
-const status = (patch: Partial<WalletStatus>): WalletStatus => ({ kind: "key", storage: "file", passwordSet: true, touchId: false, ...patch });
+const status = (patch: Partial<WalletStatus>): WalletStatus => ({ kind: "key", wallets: [], storage: "file", passwordSet: true, touchId: false, ...patch });
 
 test("authFailure: maps signer messages, prefixed or not", () => {
   expect(authFailure("cancelled")).toBe("cancelled");

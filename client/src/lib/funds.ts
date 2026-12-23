@@ -49,14 +49,38 @@ export function stepAfterError(e: ErrorDto): { step: FundsStep; message: string 
   return { step: "failed", message: e.message };
 }
 
+/** What each withdrawal costs at the venue, taken out of the amount that arrives. */
+const WITHDRAW_FEE_USD: Record<FundsVenue, number> = { phoenix: 0.5, pacifica: 1 };
+
 /**
- * Has the move landed? Deposits: venue collateral rose by most of the amount (fees, SOL price
- * moves). Withdrawals: the wallet balance of that asset rose at all (venue fees come off).
+ * A move with no proof on Solana that it arrived: Pacifica credits deposits and pays out
+ * withdrawals by itself, so the balance on the other side is all there is to watch.
  */
-export function isCredited(direction: FundsDirection, amount: number, before: number, now: number | undefined, solUsd?: number): boolean {
-  if (now === undefined) return false;
-  const rise = now - before;
-  if (direction === "withdraw") return rise > 0;
-  const expected = solUsd === undefined ? amount : amount * solUsd;
-  return rise >= expected * 0.9;
+export type Watched = { direction: FundsDirection; expected: number; before: number; prev: number };
+
+export const watched = (venue: FundsVenue, direction: FundsDirection, amount: number, before: number): Watched => ({
+  direction,
+  expected: direction === "withdraw" ? amount - WITHDRAW_FEE_USD[venue] : amount,
+  before,
+  prev: before,
+});
+
+/** Room for funding, fees or a small fill that lands in the same balance. */
+const isNear = (rise: number, expected: number) => Math.abs(rise - expected) <= Math.max(0.02, expected * 0.01);
+
+/**
+ * Has `move` arrived, now that its balance reads `now`? Only a rise of about the expected size
+ * counts, since the start or since the last read: other money coming in is not it. One arrival
+ * settles one move, so the rest of `open` start from after it.
+ */
+export function isCredited(move: Watched, now: number, open: Iterable<Watched> = []): boolean {
+  const hit = isNear(now - move.before, move.expected) || isNear(now - move.prev, move.expected);
+  move.prev = now;
+  if (!hit) return false;
+  for (const other of open) {
+    if (other === move || other.direction !== move.direction) continue;
+    other.before += move.expected;
+    other.prev = now;
+  }
+  return true;
 }

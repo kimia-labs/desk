@@ -26,11 +26,11 @@ use desk_model::{DerivTicker, Error, Market, Result, TokenOverview};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::cache::TtlCache;
+use crate::cache::{Old, TtlCache};
 use crate::config::Config;
 use client::CgClient;
 use limit::Class;
-pub use routes::router;
+pub use routes::{OLD_HEADER, router};
 pub use spot::SpotVenue;
 
 const TOKEN_TTL: Duration = Duration::from_secs(30);
@@ -39,6 +39,8 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 const KEY_SYNC_EVERY: Duration = Duration::from_secs(600);
 /// shortcut: opened tokens past this are served but not listed as markets; evict if it fills.
 const MAX_OPENED: usize = 500;
+/// Expired answers kept per cache for when the credits are out.
+const KEEP_OLD: usize = 500;
 
 pub struct CoinGecko {
     client: CgClient,
@@ -77,11 +79,11 @@ impl CoinGecko {
     fn new(client: CgClient, funding_exchanges: Vec<String>) -> Arc<Self> {
         Arc::new(Self {
             client,
-            tokens: TtlCache::new(TOKEN_TTL),
-            replies: TtlCache::new(REPLY_TTL),
+            tokens: TtlCache::new(TOKEN_TTL).keep_old(KEEP_OLD),
+            replies: TtlCache::new(REPLY_TTL).keep_old(KEEP_OLD),
             opened: Mutex::default(),
             funding_exchanges,
-            deriv: TtlCache::new(funding::TTL),
+            deriv: TtlCache::new(funding::TTL).keep_old(1),
             launch_scores: routes::launch::Scores::new(),
         })
     }
@@ -120,9 +122,18 @@ impl CoinGecko {
 
     /// A token's overview (2 credits: info + pools); opening one lists it as a `solana` market.
     pub async fn token(&self, mint: &str, class: Class) -> Result<TokenOverview> {
-        let token = self
+        Ok(self.token_or_old(mint, class).await?.0)
+    }
+
+    /// `token`, which may be an old one while the credits are out.
+    pub async fn token_or_old(
+        &self,
+        mint: &str,
+        class: Class,
+    ) -> Result<(TokenOverview, Option<Old>)> {
+        let (token, old) = self
             .tokens
-            .get_or_fetch(mint.to_owned(), || async {
+            .get_or_old(mint.to_owned(), || async {
                 let (info, pools) = tokio::try_join!(
                     pools::token_info(&self.client, mint, class),
                     pools::token_pools(&self.client, mint, class)
@@ -137,7 +148,7 @@ impl CoinGecko {
         if opened.len() < MAX_OPENED || opened.contains_key(mint) {
             opened.insert(mint.to_owned(), token.market.clone());
         }
-        Ok(token)
+        Ok((token, old))
     }
 
     pub fn markets(&self) -> Vec<Market> {

@@ -8,7 +8,9 @@ import { run, showRun, useBacktest, type Tab } from "../useBacktest";
 import { DataTab } from "./DataTab";
 import { EquityCard } from "./EquityCard";
 import { Header } from "./Header";
+import { HeatCard } from "./HeatCard";
 import { StatusRows } from "./StatusRows";
+import { StrategyPanel } from "./StrategyPanel";
 import { TradesCard } from "./TradesCard";
 import { TradesTab } from "./TradesTab";
 
@@ -20,6 +22,7 @@ export function ResultsPane() {
       <Header />
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-3">
         <StatusRows />
+        <StrategyPanel />
         <Body tab={tab} />
       </div>
       <footer className="shrink-0 pb-2 text-center text-[11px] text-faint">
@@ -46,6 +49,7 @@ function Body({ tab }: { tab: Tab }) {
       {tab === "overview" ? (
         <>
           <EquityCard result={shown.result} compare={compare?.result} />
+          <HeatCard result={shown.result} />
           <TradesCard result={shown.result} />
         </>
       ) : tab === "trades" ? (

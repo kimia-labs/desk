@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
-import type { OrderResult } from "@/model";
+import { describe, expect, test } from "bun:test";
+import type { Market, OrderResult, Position, VenueAccount } from "@/model";
 import {
+  availableFor,
   curvePos,
   curveWeight,
   decimal,
@@ -9,6 +10,12 @@ import {
   splitSize,
   twapPlan,
   estLiq,
+  exitWarning,
+  heldLeverage,
+  maintMarginOf,
+  minOrderSize,
+  minOrderText,
+  priceWarning,
   insufficient,
   marginFor,
   needsReview,
@@ -137,18 +144,146 @@ test("order outcome mapping", () => {
     clientId: "c", venueOrderId: null, status, filledSize: 0, avgPrice: null, txSignature: null, message: null, ...extra,
   });
   expect(orderOutcome(r("filled"), "Close SOL", 1, "150")).toEqual({ level: "success", text: "Filled Close SOL @ 150" });
-  expect(orderOutcome(r("partially_filled", { filledSize: 0.12345 }), "x", 1, "1").text).toStartWith("Filled 0.1235 / 1 · x");
+  expect(orderOutcome({ ...r("filled"), latencyMs: 1412.4 }, "x", 1, "1").text).toBe("Filled x @ 1 · 1,412 ms");
+  expect(orderOutcome(r("filled"), "x", 1, "1").text).toBe("Filled x @ 1");
+  expect(orderOutcome(r("partially_filled", { filledSize: 0.12345 }), "x", 1, "1").text).toStartWith("Filled 0.12345 / 1 · x");
+  expect(orderOutcome(r("filled", { message: "The position has NO stop-loss" }), "x", 1, "1")).toEqual({ level: "error", text: "Filled x @ 1. The position has NO stop-loss" });
+  expect(orderOutcome(r("partially_filled", { filledSize: 1, message: "The position has NO stop-loss" }), "x", 2, "1").level).toBe("error");
   expect(orderOutcome(r("pending"), "x", 1, "1").level).toBe("info");
   expect(orderOutcome(r("open"), "x", 1, "1").level).toBe("info");
   expect(orderOutcome(r("rejected", { message: "no margin" }), "x", 1, "1")).toEqual({ level: "error", text: "Order rejected: no margin" });
   expect(orderOutcome(r("cancelled"), "x", 1, "1").text).toBe("Order cancelled: x");
 });
 
-test("liq and margin math", () => {
-  expect(estLiq(200, "long", 5)).toBeCloseTo(161);
-  expect(estLiq(200, "short", 5)).toBeCloseTo(239);
-  expect(estLiq(100, "long", 1)).toBeCloseTo(0.5);
+describe("estLiq: isolated margin and separate accounts", () => {
+  const perp = (symbol: string, side: "long" | "short", size: number, mark: number, more: Partial<Position> = {}) =>
+    ({ venue: "hyperliquid", kind: "perp", symbol, side, size, entry: mark, mark, uPnl: 0, margin: 0, equityUsd: 0, ...more }) as Position;
+  const account = (equityUsd: number, positions: Position[] = [], more: Partial<VenueAccount> = {}): VenueAccount => ({ venue: "hyperliquid", status: "ok", equityUsd, uPnl: 0, positions, openOrders: [], ...more });
+  const maintOf = (s: string) => ({ SOL: 0.025, ETH: 0.01, "xyz:TSLA": 0.05 })[s];
+  const liq = (a: VenueAccount, p: Partial<Parameters<typeof estLiq>[0]> = {}) => estLiq({ account: a, maintOf, symbol: "SOL", side: "long", size: 50, price: 100, ...p });
+
+  test("a held isolated position matches the venue's own example, whatever else the account has", () => {
+    // Hyperliquid docs, clearinghouseState: 0.0335 ETH, 20x isolated, liquidationPx 2866.26936529
+    const eth = perp("ETH", "long", 0.0335, 100.02765 / 0.0335, { marginMode: "isolated", equityUsd: 4.967826 });
+    expect(liq(account(13_109, [eth]), { symbol: "ETH", size: 0, price: eth.mark })).toBeCloseTo(2866.26936529, 3);
+  });
+
+  test("a new isolated order stands on its own margin, not the account's", () => {
+    // $5,000 at 10x puts up $500: 500 + 50(x - 100) = 1.25x → 4500 / 48.75
+    expect(liq(account(100_000), { mode: "isolated", leverage: 10 })).toBeCloseTo(4500 / 48.75, 4);
+    // cross would call the same order safe at any price
+    expect(liq(account(100_000), { mode: "cross", leverage: 10 })).toBeNull();
+    // the leverage isn't known: no guess
+    expect(liq(account(100_000), { mode: "isolated" })).toBeUndefined();
+  });
+
+  test("adding to an isolated position adds its margin; going against it gives no number", () => {
+    const sol = perp("SOL", "long", 50, 100, { marginMode: "isolated", equityUsd: 500 });
+    // 1000 + 100(x - 100) = 2.5x → 9000 / 97.5
+    expect(liq(account(5_000, [sol]), { leverage: 10 })).toBeCloseTo(9000 / 97.5, 4);
+    expect(liq(account(5_000, [sol]), { side: "short", leverage: 10 })).toBeUndefined();
+  });
+
+  test("cross positions can't use the margin of isolated ones, or a builder exchange's money", () => {
+    const eth = perp("ETH", "long", 1, 3000, { marginMode: "isolated", equityUsd: 400 });
+    const pools = [{ group: "xyz", equityUsd: 600, availableUsd: 600 }];
+    // 2000 - 400 - 600 = 1000 back the order: 4000 / 48.75
+    expect(liq(account(2_000, [eth], { pools }))).toBeCloseTo(4000 / 48.75, 4);
+    // and a builder market only has its own: 600 + 10(x - 100) = 0.5x → 400 / 9.5
+    expect(liq(account(2_000, [eth], { pools }), { symbol: "xyz:TSLA", size: 10 })).toBeCloseTo(400 / 9.5, 4);
+    expect(liq(account(2_000), { symbol: "xyz:TSLA", size: 10 })).toBeUndefined();
+    // one balance for everything: how much is left can't be told
+    expect(liq(account(2_000, [eth], { balances: [{ token: "USDC", total: 2_000, held: 0, usd: 2_000 }] }))).toBeUndefined();
+  });
+});
+
+test("availableFor: a builder exchange only has its own money", () => {
+  const a: VenueAccount = { venue: "hyperliquid", status: "ok", equityUsd: 900, availableUsd: 500, uPnl: 0, positions: [], openOrders: [], pools: [{ group: "xyz", equityUsd: 40, availableUsd: 30 }] };
+  expect(availableFor(a, "SOL")).toBe(500);
+  expect(availableFor(a, "xyz:TSLA")).toBe(30);
+  expect(availableFor(a, "flx:GOLD")).toBe(0);
+  expect(availableFor(undefined, "SOL")).toBeUndefined();
+  // one balance for everything
+  expect(availableFor({ ...a, pools: undefined, balances: [{ token: "USDC", total: 900, held: 0, usd: 900 }] }, "flx:GOLD")).toBe(500);
+});
+
+describe("estLiq: cross margin", () => {
+  const perp = (symbol: string, side: "long" | "short", size: number, mark: number, liqPx?: number) => ({ venue: "pacifica", kind: "perp", symbol, side, size, entry: mark, mark, uPnl: 0, margin: 0, equityUsd: 0, liqPx }) as Position;
+  const account = (equityUsd: number, positions: Position[] = [], status: VenueAccount["status"] = "ok"): VenueAccount => ({ venue: "pacifica", status, equityUsd, uPnl: 0, positions, openOrders: [] });
+  // SOL maintenance 2.5% (20x max), BTC 1% (50x max)
+  const maintOf = (s: string) => ({ SOL: 0.025, BTC: 0.01 })[s];
+  const liq = (a: VenueAccount | undefined, side: "long" | "short", size: number, price: number, feeUsd = 0) => estLiq({ account: a, maintOf, symbol: "SOL", side, size, price, feeUsd });
+
+  test("a new position uses the whole account's equity, not the ticket's leverage", () => {
+    // $1,000, long 50 SOL @ 100: 1000 + 50(x - 100) = 0.025 * 50x → x = 4000 / 48.75
+    expect(liq(account(1000), "long", 50, 100)).toBeCloseTo(82.0513, 4);
+    // short: 1000 - 50(x - 100) = 1.25x → x = 6000 / 51.25
+    expect(liq(account(1000), "short", 50, 100)).toBeCloseTo(117.0732, 4);
+    // a $10 fee leaves $990
+    expect(liq(account(1000), "long", 50, 100, 10)).toBeCloseTo(4010 / 48.75, 4);
+    // equity covers the whole position: no price liquidates it
+    expect(liq(account(5000), "long", 50, 100)).toBeNull();
+  });
+
+  test("what is already held counts: adding, reducing past flat, other coins", () => {
+    // holds 30 long at mark 110, adds 20 @ 111: 1000 + 30(x - 110) + 20(x - 111) = 1.25x → 4520 / 48.75
+    expect(liq(account(1000, [perp("SOL", "long", 30, 110)]), "long", 20, 111)).toBeCloseTo(4520 / 48.75, 4);
+    // sells 50 against 30 long: 20 short is left. 1000 + 30(x - 100) - 50(x - 100) = 0.5x → 3000 / 20.5
+    expect(liq(account(1000, [perp("SOL", "long", 30, 100)]), "short", 50, 100)).toBeCloseTo(3000 / 20.5, 4);
+    // exactly flat: nothing left to liquidate
+    expect(liq(account(1000, [perp("SOL", "long", 50, 100)]), "short", 50, 100)).toBeUndefined();
+    // 0.1 BTC @ 50,000 needs 1% = $50 of the equity
+    expect(liq(account(1000, [perp("BTC", "long", 0.1, 50_000)]), "long", 50, 100)).toBeCloseTo(4050 / 48.75, 4);
+  });
+
+  test("no number when it can't be trusted", () => {
+    expect(liq(undefined, "long", 50, 100)).toBeUndefined();
+    expect(liq(account(1000, [], "stale"), "long", 50, 100)).toBeUndefined();
+    expect(liq(account(0), "long", 50, 100)).toBeUndefined();
+    expect(liq(account(1000, [perp("WIF", "long", 1, 2)]), "long", 50, 100)).toBeUndefined();
+    expect(liq(account(1000, [perp("BTC", "long", 0.1, 0)]), "long", 50, 100)).toBeUndefined();
+    // the venue puts the held 50 SOL at 82.05; ours agrees. If it says 95 it knows something we don't
+    expect(liq(account(1000, [perp("SOL", "long", 50, 100, 82.05)]), "long", 1, 100)).toBeGreaterThan(82);
+    expect(liq(account(1000, [perp("SOL", "long", 50, 100, 95)]), "long", 1, 100)).toBeUndefined();
+  });
+
+  test("maintenance falls back to half the initial margin at max leverage", () => {
+    expect(maintMarginOf({ maxLeverage: 20 } as Market)).toBe(0.025);
+    expect(maintMarginOf({ maxLeverage: 20, costs: { takerFee: 0, makerFee: 0, maintMargin: 0.03 } } as Market)).toBe(0.03);
+    expect(maintMarginOf({} as Market)).toBeUndefined();
+  });
+});
+
+test("margin: from the ticket's leverage, or the one the account holds the market at", () => {
   expect(marginFor(300, 5)).toBe(60);
+  expect(heldLeverage({ size: 10, mark: 100, margin: 100 } as Position)).toBe(10);
+  expect(heldLeverage({ size: 10, mark: 100, margin: 0 } as Position)).toBe(1);
+  expect(heldLeverage(undefined)).toBe(1);
+  // nothing held: the venue's own setting, when it could be read
+  expect(heldLeverage(undefined, 20)).toBe(20);
+  expect(heldLeverage(undefined, null)).toBe(1);
+  expect(heldLeverage({ size: 10, mark: 100, margin: 100 } as Position, 20)).toBe(10);
+});
+
+test("priceWarning: a slip of the finger, not a normal limit", () => {
+  const at = (side: "buy" | "sell", price: number) => priceWarning({ side, price, market: 150 });
+  expect(at("buy", 1500)).toBe("Price is 900.0% above the market");
+  expect(at("sell", 15)).toBe("Price is 90.0% below the market");
+  expect(at("buy", 15)).toBe("Price is 90.0% below the market");
+  expect(at("sell", 1500)).toBe("Price is 900.0% above the market");
+  for (const [side, price] of [["buy", 150], ["buy", 151], ["buy", 140], ["buy", 125], ["sell", 149], ["sell", 170]] as const) expect(at(side, price)).toBeNull();
+  expect(at("buy", 153)).toBe("Price is 2.0% above the market");
+  expect(priceWarning({ side: "buy", price: 1, market: 0 })).toBe("No live price to check the price against");
+});
+
+test("minOrderSize: lot, venue minimum, and the dollar minimum rounded up to a lot", () => {
+  expect(minOrderSize({ lot: 0.01 }, 196)).toBe(0.01);
+  expect(minOrderSize({ lot: 0.01, minSize: 0.05 }, 196)).toBe(0.05);
+  expect(minOrderSize({ lot: 0.01, minNotionalUsd: 10 }, 196)).toBe(0.06);
+  expect(minOrderSize({ lot: 0.01, minNotionalUsd: 10 }, 100)).toBe(0.1);
+  expect(minOrderSize({ lot: 0.01, minNotionalUsd: 10 }, 0)).toBe(0.01);
+  expect(minOrderText(0.06, "SOL", 196)).toBe("Minimum 0.06 SOL ($11.76)");
+  expect(minOrderText(0.00001, "BTC", 0)).toBe("Minimum 0.00001 BTC");
 });
 
 test("wire decimals", () => {
@@ -210,4 +345,28 @@ test("unknown balance is not zero", () => {
   expect(insufficient(10, undefined)).toBe(false);
   expect(insufficient(10, 0)).toBe(true);
   expect(insufficient(10, 10)).toBe(false);
+});
+
+test("exitWarning: a slipped digit asks, a wide stop doesn't", () => {
+  const long = (stop: number, target = 110, limit?: number) => exitWarning({ side: "long", price: 100, liqs: [], takeProfit: { trigger: target }, stopLoss: { trigger: stop, limit } });
+  expect(long(95)).toBeNull();
+  expect(long(40)).toBeNull();
+  expect(long(95, 250)).toBeNull();
+  expect(long(9.5)).toBe("Stop loss is 90.5% away from the entry");
+  expect(long(95, 1100)).toBe("Take profit is 1,000.0% away from the entry");
+  expect(long(9.5, 1100)).toBe("Take profit is 1,000.0% away from the entry. Stop loss is 90.5% away from the entry");
+  // a stop limit that can't fill leaves the position open
+  expect(long(95, 110, 950)).toBe("Stop loss limit is far from its trigger");
+  expect(exitWarning({ side: "short", price: 100, than: "mark", liqs: [], stopLoss: { trigger: 1050 } })).toBe("Stop loss is 950.0% away from the mark");
+});
+
+test("exitWarning: a stop past the liquidation price never gets its turn", () => {
+  const past = "Stop loss is past the liquidation price, so the position would be liquidated first";
+  const stop = (side: "long" | "short", trigger: number, ...liqs: (number | null | undefined)[]) => exitWarning({ side, price: 100, liqs, stopLoss: { trigger } });
+  expect([stop("long", 80, 82), stop("long", 82, 82), stop("short", 120, 117)]).toEqual([past, past, past]);
+  expect([stop("long", 85, 82), stop("short", 115, 117), stop("long", 80, null), stop("long", 80, undefined)]).toEqual([null, null, null, null]);
+  // a split: one venue is enough
+  expect(stop("long", 80, 60, 82)).toBe(past);
+  // a short that only trims a long: what is left is liquidated below, the stop above isn't past that
+  expect(stop("short", 110, 60)).toBeNull();
 });

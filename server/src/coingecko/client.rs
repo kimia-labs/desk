@@ -43,7 +43,6 @@ pub(crate) struct CgClient {
     meter: Mutex<Meter>,
     auth_failed: AtomicBool,
     retry_delay: Duration,
-    daily_cap: u32,
 }
 
 impl fmt::Debug for CgClient {
@@ -73,7 +72,6 @@ impl CgClient {
             meter: Mutex::new(Meter::new(f64::from(cfg.cg_daily_credits))),
             auth_failed: AtomicBool::new(false),
             retry_delay: RETRY_DELAY,
-            daily_cap: cfg.cg_daily_credits,
         })
     }
 
@@ -113,7 +111,6 @@ impl CgClient {
         self.meter.lock().unwrap().sync(
             key.current_total_monthly_calls,
             key.current_remaining_monthly_calls,
-            self.daily_cap,
             now_secs(),
         );
         Ok(())
@@ -145,7 +142,7 @@ impl CgClient {
     /// `(status, spent today, day budget)` for `/health`.
     pub fn usage(&self) -> (&'static str, f64, f64) {
         let now = now_secs();
-        let meter = self.meter.lock().unwrap();
+        let mut meter = self.meter.lock().unwrap();
         let status = match (self.auth_failed(), meter.state(now)) {
             (true, _) => "auth_failed",
             (false, MeterState::Exhausted { .. }) => "exhausted",

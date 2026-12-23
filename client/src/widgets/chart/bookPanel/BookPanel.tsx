@@ -1,3 +1,4 @@
+import { iconOf, isToken } from "@/lib/venueSpot";
 import { useState } from "react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -6,7 +7,7 @@ import type { Market, MarketRef } from "@/model";
 import { WidgetEmpty } from "@/board/WidgetStates";
 import { useWidgetLink } from "@/store/boards";
 import { useUi } from "@/store/ui";
-import { groupLevels, inQuote, withTotals, type BookLevel, type Row } from "@/widgets/orderbook/book";
+import { SPOT_HAS_NO_BOOK, groupLevels, inQuote, withTotals, type BookLevel, type Row } from "@/widgets/orderbook/book";
 import { Ladder, bookPriceFormatter, sizeDecimals } from "@/widgets/orderbook/Ladder";
 import { useBookLevels } from "@/widgets/orderbook/useBookLevels";
 import { Tape } from "@/widgets/trades";
@@ -34,7 +35,11 @@ export function BookPanel({ id, market, marketRef, prefs, onPrefs }: Props) {
         </TabsList>
       </Tabs>
       {tab === "book" ? (
-        <BookTab id={id} market={market} prefs={prefs} onPrefs={onPrefs} />
+        isToken(market) ? (
+          <WidgetEmpty message={SPOT_HAS_NO_BOOK} />
+        ) : (
+          <BookTab id={id} market={market} prefs={prefs} onPrefs={onPrefs} />
+        )
       ) : (
         <div className="min-h-0 flex-1">
           <Tape market={marketRef} pick="trades" empty="Waiting for trades." />
@@ -58,7 +63,7 @@ function BookTab({ id, market, prefs, onPrefs }: Omit<Props, "marketRef">) {
     <>
       <BookControls market={market} prefs={prefs} onPrefs={onPrefs} />
       {bids.length || asks.length ? (
-        <Ladder bids={bids} asks={asks} merged={false} fmt={bookPriceFormatter(market)} fmtSize={(n) => formatNumber(n, decimals)} onPick={pick} />
+        <Ladder key={`${market.id}:${step}:${prefs.unit}`} bids={bids} asks={asks} merged={false} fmt={bookPriceFormatter(market)} fmtSize={(n) => formatNumber(n, decimals)} onPick={pick} />
       ) : (
         <WidgetEmpty message="No orders on the book." />
       )}
@@ -87,7 +92,7 @@ function BookControls({ market, prefs, onPrefs }: { market: Market; prefs: BookP
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          <SelectItem value="coin">{market.symbol}</SelectItem>
+          <SelectItem value="coin">{iconOf(market).symbol}</SelectItem>
           <SelectItem value="usd">USDC</SelectItem>
         </SelectContent>
       </Select>

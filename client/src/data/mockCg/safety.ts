@@ -24,8 +24,8 @@ export const safety: Pick<DataSource, "tokenSafety"> = {
       : {
           mint,
           mintAuthority: "no",
-          freezeAuthority: "no",
-          honeypot: "unknown",
+          freezeAuthority: mint === addr("NearlyMint") ? "yes" : "no",
+          honeypot: mint === addr("GradMint") ? "yes" : "unknown",
           devAddress: addr("SynthDev"),
           devHoldingPct: 7.5,
           devSold: "yes",

@@ -5,6 +5,7 @@ import {
   IconBriefcase,
   IconCalendarEvent,
   IconCards,
+  IconCopy,
   IconChartBar,
   IconChartCandle,
   IconClipboardList,
@@ -100,4 +101,5 @@ export const WIDGET_ICON: Record<WidgetType, Icon> = {
   "sector-moves": IconChartTreemap,
   virtuals: IconRobotFace,
   trending: IconTrendingUp,
+  "copy-trading": IconCopy,
 };

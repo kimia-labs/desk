@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import ReactGridLayout, { useContainerWidth, type Compactor, type LayoutItem } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
@@ -7,7 +8,7 @@ import { WidgetFrame } from "@/board/WidgetFrame";
 import { createDefaultBoard } from "@/board/defaultBoard";
 import { followResizedEdge, undoCollisionPush } from "@/board/splitter";
 import { useActiveBoard, useBoards, type Board as BoardModel, type GridItem } from "@/store/boards";
-import { BOARD_COLS } from "@/store/boardLayout";
+import { BOARD_COLS, fitRowHeight } from "@/store/boardLayout";
 import { useSettings } from "@/store/settings";
 import { useUi } from "@/store/ui";
 import { REGISTRY } from "@/widgets/registry";
@@ -80,6 +81,19 @@ export function Board() {
 function Grid({ board }: { board: BoardModel }) {
   const compact = useSettings((s) => s.compact);
   const { width, containerRef, mounted } = useContainerWidth();
+  const [height, setHeight] = useState(0);
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [containerRef]);
+  const rowHeight = board.fitRows
+    ? fitRowHeight(height, board.fitRows, GRID.margin[1], ROW_HEIGHT_COMPACT)
+    : compact
+      ? ROW_HEIGHT_COMPACT
+      : ROW_HEIGHT;
 
   const layout = board.layout.map((item) => {
     const type = board.widgets.find((w) => w.id === item.i)?.type;
@@ -117,7 +131,7 @@ function Grid({ board }: { board: BoardModel }) {
         <ReactGridLayout
           width={width}
           layout={layout}
-          gridConfig={{ ...GRID, rowHeight: compact ? ROW_HEIGHT_COMPACT : ROW_HEIGHT }}
+          gridConfig={{ ...GRID, rowHeight }}
           dragConfig={{ enabled: true, handle: ".widget-drag-handle", cancel: "button, input, [role=menuitem]" }}
           resizeConfig={{ enabled: true, handles: [...RESIZE_HANDLES] }}
           compactor={pushDownCompactor}

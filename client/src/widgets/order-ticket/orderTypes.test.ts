@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { DEFAULT_DRAFT, algoKind, draftError, formatDuration, ladderFor, previewRows, reviewLeverage, rungError, summarizeBatch, type AdvancedDraft } from "./orderTypes";
+import { DEFAULT_DRAFT, algoKind, draftError, formatDuration, isVenueTwap, ladderFor, placesAtPrice, previewRows, reviewLeverage, rungError, summarizeBatch, typedPriceWarning, type AdvancedDraft } from "./orderTypes";
 
 const ctx = { venue: "pacifica" as const, size: 10, minOrder: 0.01, side: "buy" as const, last: 100 };
 const draft = (patch: Partial<AdvancedDraft> = {}) => ({ ...DEFAULT_DRAFT, ...patch });
@@ -48,9 +48,9 @@ test("rungError: every Scale rung meets the minimum", () => {
 });
 
 test("reviewLeverage: algos never borrow the ticket's leverage", () => {
-  expect(reviewLeverage("twap", 20)).toBe(1);
-  expect(reviewLeverage("scale_side", 20)).toBe(1);
-  expect(reviewLeverage("limit", 20)).toBe(20);
+  expect(reviewLeverage("twap", 20, undefined)).toBe(1);
+  expect(reviewLeverage("scale_side", 20, 10)).toBe(10);
+  expect(reviewLeverage("limit", 20, 10)).toBe(20);
 });
 
 test("algoKind: wire shapes in bps, seconds and integer counts", () => {
@@ -99,4 +99,33 @@ test("summarizeBatch: placed, failed, unknown ids", () => {
     ["a", "b", "c", "d"],
   );
   expect(s).toEqual({ placed: 1, failed: 2, unknownIds: ["b"], firstError: { kind: "rejected", message: "post only" } });
+});
+
+test("typedPriceWarning: limit, both scale ends, stop triggers and the limit behind them", () => {
+  const p = { side: "buy" as const, limitPrice: 1500, taker: 150, last: 150 };
+  expect(typedPriceWarning("limit", draft(), p)).toBe("Price is 900.0% above the market");
+  expect(typedPriceWarning("click", draft(), { ...p, limitPrice: 149 })).toBeNull();
+  expect(typedPriceWarning("market", draft(), p)).toBeNull();
+  expect(typedPriceWarning("scale", draft({ priceA: "145", priceB: "14.5" }), p)).toBe("Price is 90.3% below the market");
+  expect(typedPriceWarning("scale", draft({ priceA: "145", priceB: "149" }), p)).toBeNull();
+  // a buy stop waits above the market: only the distance counts
+  expect(typedPriceWarning("stop_market", draft({ trigger: "160" }), p)).toBeNull();
+  expect(typedPriceWarning("stop_market", draft({ trigger: "1600" }), p)).toBe("Trigger is 966.7% above the market");
+  expect(typedPriceWarning("stop_limit", draft({ trigger: "160", stopLimit: "162" }), p)).toBeNull();
+  expect(typedPriceWarning("stop_limit", draft({ trigger: "160", stopLimit: "190" }), p)).toBe("Limit is 18.8% above the trigger");
+});
+
+test("a book click never places an order, not even in Click mode", () => {
+  expect([placesAtPrice("click", false), placesAtPrice("limit", true), placesAtPrice("click", true)]).toEqual([false, false, true]);
+});
+
+test("a TWAP the venue runs has its own limits, and only Hyperliquid has one", () => {
+  const hl = { ...ctx, venue: "hyperliquid" as const };
+  const own = (minutes: string) => draft({ runBy: "venue", minutes, lots: "2.5" });
+  expect(draftError("twap", own("1440"), hl)).toBeNull();
+  for (const bad of ["4", "1441", "7.5", ""]) expect(draftError("twap", own(bad), hl)).toBe("Duration must be 5 minutes to 24 hours, whole minutes");
+  // the choice stays in the draft when the market changes: elsewhere Desk runs it
+  expect(isVenueTwap("twap", own("30"), "pacifica")).toBe(false);
+  expect(isVenueTwap("chase_twap", own("30"), "hyperliquid")).toBe(false);
+  expect(draftError("twap", own("30"), ctx)).toBe("Slices must be 1 to 1000");
 });

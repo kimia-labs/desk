@@ -2,6 +2,7 @@
 //! v0 tx assembly, priority fees, send + confirm, error mapping, fill parsing.
 
 use std::str::FromStr;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -11,19 +12,18 @@ use desk_model::{
     SignPurpose, Signer, Size, TimeInForce, TpSl,
 };
 use phoenix_rise::core::events::{
-    RpcInnerInstructionGroup, RpcInnerInstructionView, RpcInstructionView,
+    ParsedInstructionEvents, RpcInnerInstructionGroup, RpcInnerInstructionView, RpcInstructionView,
     parse_events_from_rpc_instructions,
 };
 use phoenix_rise::events::MarketEvent;
 use phoenix_rise::ix::diagnostics::decode_program_error;
 use phoenix_rise::ix::prelude::{
-    CancelAllParams, CancelId, CancelOrdersByIdParams, ConditionalOrders,
-    CreateConditionalOrdersAccountParams, DepositFundsParams, Direction, EmberDepositParams,
-    EmberWithdrawParams, LimitOrderParams, MarketOrderParams, OrderFlags, PHOENIX_PROGRAM_ID,
-    PlaceLimitOrderWithConditionalsParams, PlacePositionConditionalOrderParams, Side as PxSide,
-    SplApproveParams, StopLossOrderKind, SyncNativeParams, TriggerOrderParams, WithdrawFundsParams,
-    WithdrawNativeSolAction, WithdrawNativeSolParams,
-    create_associated_token_account_idempotent_ix, create_cancel_all_ix,
+    CancelId, CancelOrdersByIdParams, ConditionalOrders, CreateConditionalOrdersAccountParams,
+    DepositFundsParams, Direction, EmberDepositParams, EmberWithdrawParams, LimitOrderParams,
+    MarketOrderParams, OrderFlags, PHOENIX_PROGRAM_ID, PlaceLimitOrderWithConditionalsParams,
+    PlacePositionConditionalOrderParams, Side as PxSide, SplApproveParams, StopLossOrderKind,
+    SyncNativeParams, TriggerOrderParams, WithdrawFundsParams, WithdrawNativeSolAction,
+    WithdrawNativeSolParams, create_associated_token_account_idempotent_ix,
     create_cancel_orders_by_id_ix, create_create_conditional_orders_account_ix,
     create_deposit_funds_ix, create_deposit_native_sol_ixs, create_ember_deposit_ix,
     create_ember_withdraw_ix, create_place_limit_order_ix,
@@ -58,13 +58,35 @@ pub fn parse_pk(s: &str) -> Result<SPubkey> {
     SPubkey::from_str(s).map_err(|e| Error::Decode(format!("pubkey {s}: {e}")))
 }
 
-fn ix_err(e: impl std::fmt::Display) -> Error {
+pub(crate) fn ix_err(e: impl std::fmt::Display) -> Error {
     reject("build", e.to_string())
 }
 
 /// Cross-margin trader PDA (pda_index 0 is the only one activatable while gated).
 pub fn trader_pda(authority: &SPubkey) -> SPubkey {
     get_trader_address(authority, 0, 0)
+}
+
+/// Whose collateral an order uses: the wallet's cross account (0) or an isolated child of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trader {
+    pub authority: SPubkey,
+    pub index: u8,
+}
+
+impl Trader {
+    pub fn pda(&self) -> SPubkey {
+        get_trader_address(&self.authority, 0, self.index)
+    }
+}
+
+impl From<SPubkey> for Trader {
+    fn from(authority: SPubkey) -> Self {
+        Self {
+            authority,
+            index: 0,
+        }
+    }
 }
 
 /// Exchange account keys parsed once.
@@ -114,10 +136,44 @@ pub fn client_order_id(id: &str) -> u128 {
 // ---------- order instructions ----------
 
 pub struct OrderPlan {
+    pub trader: Trader,
+    /// An isolated order's account and margin; empty for a cross one.
+    pub before: Vec<Instruction>,
     pub ix: Instruction,
     /// Taking orders with TP/SL: the position conditional, placed after the fill in the same tx.
     pub then: Option<Instruction>,
+    /// An isolated order's unused margin back.
+    pub after: Vec<Instruction>,
     pub lots: u64,
+    /// Highest price in ticks its margin must cover.
+    pub worst: u64,
+    /// `before` opens the account.
+    pub opens_child: bool,
+}
+
+impl TriggerPair {
+    /// The legs it sets, so the ones it replaces.
+    pub fn directions(&self) -> Vec<Direction> {
+        let legs = [
+            self.greater.map(|_| Direction::GreaterThan),
+            self.less.map(|_| Direction::LessThan),
+        ];
+        legs.into_iter().flatten().collect()
+    }
+}
+
+/// Legs of the open position that `req`'s own take-profit / stop-loss replaces: both would fire
+/// otherwise. An opposite position's legs are left alone, it may survive the order.
+pub fn replaced_legs(req: &OrderRequest, m: &ApiMarket, data: &[u8]) -> Result<Vec<ActiveLeg>> {
+    let long = req.side == OrderSide::Buy;
+    let u = m.units();
+    let Some(pair) = trigger_pair(req.take_profit.as_ref(), req.stop_loss.as_ref(), long, &u)?
+    else {
+        return Ok(vec![]);
+    };
+    let mut legs = active_legs(data, asset_id(m)?, &pair.directions())?;
+    legs.retain(|l| l.buys != long);
+    Ok(legs)
 }
 
 impl OrderPlan {
@@ -145,18 +201,19 @@ pub fn order_ix(
     req: &OrderRequest,
     m: &ApiMarket,
     keys: &Keys,
-    authority: SPubkey,
+    trader: impl Into<Trader>,
     ref_ticks: Option<u64>,
     last_valid_slot: Option<u64>,
 ) -> Result<OrderPlan> {
+    let trader = trader.into();
+    let authority = trader.authority;
     if m.market_status != "active" {
         return Err(reject(
             "market_status",
             format!("{} is {}", m.symbol, m.market_status),
         ));
     }
-    if m.isolated_only {
-        // ponytail: cross-margin only in v1; isolated subaccounts (error 16390) need build_isolated_*.
+    if m.isolated_only && trader.index == 0 {
         return Err(reject("16390", format!("{} is isolated-only", m.symbol)));
     }
     let u = m.units();
@@ -172,7 +229,7 @@ pub fn order_ix(
         OrderFlags::None
     };
     let coid = client_order_id(&req.client_id);
-    let trader = trader_pda(&authority);
+    let trader_account = trader.pda();
     let orderbook = parse_pk(&m.market_pubkey)?;
     let spline = parse_pk(&m.spline_pubkey)?;
 
@@ -183,7 +240,8 @@ pub fn order_ix(
         }
         let p = b
             .trader(authority)
-            .trader_account(trader)
+            .trader_account(trader_account)
+            .subaccount_index(trader.index)
             .perp_asset_map(keys.perp_asset_map)
             .orderbook(orderbook)
             .spline_collection(spline)
@@ -209,11 +267,12 @@ pub fn order_ix(
     }
     let taking = |ix: Instruction| -> Result<(Instruction, Option<Instruction>)> {
         let then = triggers
-            .map(|t| position_tpsl_ix(m, keys, authority, t))
+            .map(|t| position_tpsl_ix(m, keys, trader, t, None))
             .transpose()?;
         Ok((ix, then))
     };
 
+    let worst;
     let (ix, then) = match &req.kind {
         OrderKind::Stop { .. } => {
             return Err(reject(
@@ -223,21 +282,21 @@ pub fn order_ix(
         }
         OrderKind::Market { slippage_bps } => {
             let r = ref_ticks.ok_or_else(|| reject("no_liquidity", "empty book side"))?;
-            taking(market(slippage_cap(
-                r,
-                slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS),
-                buy,
-            ))?)?
+            let cap = slippage_cap(r, slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS), buy);
+            worst = cap.max(r);
+            taking(market(cap)?)?
         }
         OrderKind::Limit { price, tif } => {
             // Passive rounding: never bid above / offer below what the user typed.
             let ticks = u.price_to_ticks(*price, if buy { Round::Down } else { Round::Up })?;
+            worst = ticks;
             match tif {
                 TimeInForce::Ioc => taking(market(ticks)?)?,
                 TimeInForce::Gtc | TimeInForce::PostOnly => {
                     let mut b = LimitOrderParams::builder()
                         .trader(authority)
-                        .trader_account(trader)
+                        .trader_account(trader_account)
+                        .subaccount_index(trader.index)
                         .perp_asset_map(keys.perp_asset_map)
                         .orderbook(orderbook)
                         .spline_collection(spline)
@@ -255,7 +314,7 @@ pub fn order_ix(
                     }
                     let params = b.build().map_err(ix_err)?;
                     let ix = match triggers {
-                        Some(t) => limit_with_tpsl_ix(&params, t)?,
+                        Some(t) => limit_with_tpsl_ix(&params, trader, t)?,
                         None => create_place_limit_order_ix(params).map_err(ix_err)?.into(),
                     };
                     (ix, None)
@@ -263,7 +322,16 @@ pub fn order_ix(
             }
         }
     };
-    Ok(OrderPlan { ix, then, lots })
+    Ok(OrderPlan {
+        trader,
+        before: vec![],
+        ix,
+        then,
+        after: vec![],
+        lots,
+        worst,
+        opens_child: false,
+    })
 }
 
 // ---------- TP/SL (conditional orders) ----------
@@ -365,8 +433,8 @@ fn trigger_params(req: &TpSl, leg: Leg, long: bool, u: &Units) -> Result<Trigger
     ))
 }
 
-pub fn conditional_orders_address(authority: &SPubkey) -> Result<SPubkey> {
-    get_conditional_orders_address(&trader_pda(authority)).map_err(ix_err)
+pub fn conditional_orders_address(trader: impl Into<Trader>) -> Result<SPubkey> {
+    get_conditional_orders_address(&trader.into().pda()).map_err(ix_err)
 }
 
 pub fn asset_id(m: &ApiMarket) -> Result<u32> {
@@ -375,11 +443,12 @@ pub fn asset_id(m: &ApiMarket) -> Result<u32> {
 }
 
 /// One-time, rent-bearing: must precede the first TP/SL of a trader.
-pub fn create_conditional_orders_ix(authority: SPubkey) -> Result<Instruction> {
+pub fn create_conditional_orders_ix(trader: impl Into<Trader>) -> Result<Instruction> {
+    let trader = trader.into();
     let p = CreateConditionalOrdersAccountParams::builder()
-        .payer(authority)
-        .trader_wallet(authority)
-        .trader_account(trader_pda(&authority))
+        .payer(trader.authority)
+        .trader_wallet(trader.authority)
+        .trader_account(trader.pda())
         .capacity(CONDITIONAL_ORDERS_CAPACITY)
         .build()
         .map_err(ix_err)?;
@@ -388,25 +457,30 @@ pub fn create_conditional_orders_ix(authority: SPubkey) -> Result<Instruction> {
         .into())
 }
 
-/// TP/SL on the whole open position (100%), fired on mark price, reduce-only.
+/// TP/SL on the open position, fired on mark price, reduce-only. `lots` None = all of it.
 pub fn position_tpsl_ix(
     m: &ApiMarket,
     keys: &Keys,
-    authority: SPubkey,
+    trader: impl Into<Trader>,
     t: TriggerPair,
+    lots: Option<u64>,
 ) -> Result<Instruction> {
+    let trader = trader.into();
     let mut b = PlacePositionConditionalOrderParams::builder()
-        .payer(authority)
-        .trader_account(trader_pda(&authority))
-        .position_authority(authority)
+        .payer(trader.authority)
+        .trader_account(trader.pda())
+        .position_authority(trader.authority)
         .perp_asset_map(keys.perp_asset_map)
         .orderbook(parse_pk(&m.market_pubkey)?)
         .spline_collection(parse_pk(&m.spline_pubkey)?)
         .global_trader_index(keys.global_trader_index.clone())
         .active_trader_buffer(keys.active_trader_buffer.clone())
-        .trader_conditional_orders(conditional_orders_address(&authority)?)
-        .asset_id(asset_id(m)?)
-        .size_percent(100);
+        .trader_conditional_orders(conditional_orders_address(trader)?)
+        .asset_id(asset_id(m)?);
+    b = match lots {
+        Some(lots) => b.size_base_lots(lots),
+        None => b.size_percent(100),
+    };
     if let Some(g) = t.greater {
         b = b.greater_trigger_order(g);
     }
@@ -420,7 +494,11 @@ pub fn position_tpsl_ix(
     )
 }
 
-fn limit_with_tpsl_ix(params: &LimitOrderParams, t: TriggerPair) -> Result<Instruction> {
+fn limit_with_tpsl_ix(
+    params: &LimitOrderParams,
+    trader: Trader,
+    t: TriggerPair,
+) -> Result<Instruction> {
     let mut b = PlaceLimitOrderWithConditionalsParams::builder()
         .trader_wallet(params.trader())
         .trader_account(params.trader_account())
@@ -430,7 +508,7 @@ fn limit_with_tpsl_ix(params: &LimitOrderParams, t: TriggerPair) -> Result<Instr
         .global_trader_index(params.global_trader_index().to_vec())
         .active_trader_buffer(params.active_trader_buffer().to_vec())
         .payer(params.trader())
-        .trader_conditional_orders(conditional_orders_address(&params.trader())?)
+        .trader_conditional_orders(conditional_orders_address(trader)?)
         .order_packet(params.order_packet());
     if let Some(g) = t.greater {
         b = b.greater_trigger_order(g);
@@ -450,6 +528,8 @@ fn limit_with_tpsl_ix(params: &LimitOrderParams, t: TriggerPair) -> Result<Instr
 pub struct ActiveLeg {
     pub index: u8,
     pub direction: Direction,
+    /// Closes by buying: it guards a short.
+    pub buys: bool,
 }
 
 /// Active legs on `asset_id` pointing in one of `directions`. Mirrors the SDK's
@@ -470,11 +550,80 @@ pub fn active_legs(data: &[u8], asset_id: u32, directions: &[Direction]) -> Resu
                 Direction::LessThan => order.less_trigger_order(),
             };
             if leg.is_active() {
-                legs.push(ActiveLeg { index, direction });
+                legs.push(ActiveLeg {
+                    index,
+                    direction,
+                    buys: leg.flags().is_bid(),
+                });
             }
         }
     }
     Ok(legs)
+}
+
+/// The take-profit / stop-loss that came with one resting order.
+pub struct Attached {
+    pub legs: Vec<ActiveLeg>,
+    pub pair: TriggerPair,
+    /// What the legs can close: the order's fill, as far as the venue has caught up.
+    pub fillable: u64,
+}
+
+pub fn attached_legs(data: &[u8], asset_id: u32, venue_order_id: &str) -> Result<Option<Attached>> {
+    let order_id = parse_venue_order_id(venue_order_id)?;
+    let orders = ConditionalOrders::try_from_account_bytes(data).map_err(ix_err)?;
+    for (slot, order) in orders.iter().enumerate().skip(1) {
+        let order = order.map_err(ix_err)?;
+        let parent = order.order_id();
+        let parent = (
+            parent.price_in_ticks().as_inner(),
+            parent.order_sequence_number(),
+        );
+        if order.asset_id() != asset_id || !order.is_active() || parent != order_id {
+            continue;
+        }
+        let index = u8::try_from(slot).map_err(|_| reject("bad_index", slot.to_string()))?;
+        let mut legs = vec![];
+        let mut pair = TriggerPair {
+            greater: None,
+            less: None,
+        };
+        for (direction, t) in [
+            (Direction::GreaterThan, order.greater_trigger_order()),
+            (Direction::LessThan, order.less_trigger_order()),
+        ] {
+            if !t.is_active() {
+                continue;
+            }
+            let buys = t.flags().is_bid();
+            legs.push(ActiveLeg {
+                index,
+                direction,
+                buys,
+            });
+            let again = Some(TriggerOrderParams::new(
+                direction,
+                if buys { PxSide::Bid } else { PxSide::Ask },
+                if t.flags().is_limit_order() {
+                    StopLossOrderKind::Limit
+                } else {
+                    StopLossOrderKind::IOC
+                },
+                t.trigger_price().as_inner(),
+                t.execution_price().as_inner(),
+            ));
+            match direction {
+                Direction::GreaterThan => pair.greater = again,
+                Direction::LessThan => pair.less = again,
+            }
+        }
+        return Ok(Some(Attached {
+            legs,
+            pair,
+            fillable: order.fillable_size().as_inner(),
+        }));
+    }
+    Ok(None)
 }
 
 /// `executionDirection` for `/v1/ix/cancel-conditional-order` (SDK examples' strings).
@@ -483,21 +632,6 @@ pub fn execution_direction(direction: Direction) -> &'static str {
         Direction::GreaterThan => "greater_than",
         Direction::LessThan => "less_than",
     }
-}
-
-/// Cancels every resting order this trader has on `m`.
-pub fn cancel_all_ix(m: &ApiMarket, keys: &Keys, authority: SPubkey) -> Result<Instruction> {
-    let p = CancelAllParams::builder()
-        .trader(authority)
-        .trader_account(trader_pda(&authority))
-        .perp_asset_map(keys.perp_asset_map)
-        .orderbook(parse_pk(&m.market_pubkey)?)
-        .spline_collection(parse_pk(&m.spline_pubkey)?)
-        .global_trader_index(keys.global_trader_index.clone())
-        .active_trader_buffer(keys.active_trader_buffer.clone())
-        .build()
-        .map_err(ix_err)?;
-    Ok(create_cancel_all_ix(p).map_err(ix_err)?.into())
 }
 
 /// Worst acceptable price in ticks: buy rounds up, sell rounds down (integer math).
@@ -524,19 +658,23 @@ pub fn parse_venue_order_id(id: &str) -> Result<(u64, u64)> {
 pub fn cancel_ix(
     m: &ApiMarket,
     keys: &Keys,
-    authority: SPubkey,
-    venue_order_id: &str,
+    trader: impl Into<Trader>,
+    venue_order_ids: &[String],
 ) -> Result<Instruction> {
-    let (ticks, seq) = parse_venue_order_id(venue_order_id)?;
+    let trader = trader.into();
+    let ids = venue_order_ids
+        .iter()
+        .map(|id| parse_venue_order_id(id).map(|(ticks, seq)| CancelId::new(ticks, seq)))
+        .collect::<Result<_>>()?;
     let p = CancelOrdersByIdParams::builder()
-        .trader(authority)
-        .trader_account(trader_pda(&authority))
+        .trader(trader.authority)
+        .trader_account(trader.pda())
         .perp_asset_map(keys.perp_asset_map)
         .orderbook(parse_pk(&m.market_pubkey)?)
         .spline_collection(parse_pk(&m.spline_pubkey)?)
         .global_trader_index(keys.global_trader_index.clone())
         .active_trader_buffer(keys.active_trader_buffer.clone())
-        .order_ids(vec![CancelId::new(ticks, seq)])
+        .order_ids(ids)
         .build()
         .map_err(ix_err)?;
     Ok(create_cancel_orders_by_id_ix(p).map_err(ix_err)?.into())
@@ -957,7 +1095,7 @@ pub fn map_tx_error(err: &Value, ixs: &[Instruction]) -> Error {
 
 pub struct Rpc {
     client: reqwest::Client,
-    url: String,
+    url: RwLock<String>,
 }
 
 impl Rpc {
@@ -967,16 +1105,21 @@ impl Rpc {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("reqwest"),
-            url: url.to_string(),
+            url: RwLock::new(url.to_string()),
         }
+    }
+
+    pub fn set_url(&self, url: &str) {
+        *self.url.write().unwrap_or_else(|e| e.into_inner()) = url.to_string();
     }
 
     /// JSON-RPC errors come back as `Rejected { code: "rpc:<code>" }`.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let url = self.url.read().unwrap_or_else(|e| e.into_inner()).clone();
         let resp = self
             .client
-            .post(&self.url)
+            .post(url)
             .json(&body)
             .send()
             .await
@@ -1039,13 +1182,20 @@ impl Rpc {
             .ok_or_else(|| Error::Decode("block height".into()))
     }
 
-    /// µlamports/CU: Helius `getPriorityFeeEstimate` (High), else p75 of
+    /// Opens (or keeps open) the connections an order uses at once, so it waits for no handshake.
+    pub(crate) async fn warm(&self) {
+        let ping = || self.call("getHealth", json!([]));
+        let _ = tokio::join!(ping(), ping(), ping());
+    }
+
+    /// µlamports/CU: Helius `getPriorityFeeEstimate`, else that percentile of
     /// `getRecentPrioritizationFees`; then floor + cap.
-    pub async fn priority_fee(&self, accounts: &[String], cap: u64) -> u64 {
+    pub async fn priority_fee(&self, accounts: &[String], priority: crate::Priority) -> u64 {
+        let (level, percentile) = priority.level();
         let helius = self
             .call(
                 "getPriorityFeeEstimate",
-                json!([{"accountKeys": accounts, "options": {"priorityLevel": "High"}}]),
+                json!([{"accountKeys": accounts, "options": {"priorityLevel": level}}]),
             )
             .await
             .ok()
@@ -1056,10 +1206,10 @@ impl Rpc {
                 .call("getRecentPrioritizationFees", json!([accounts]))
                 .await
                 .ok()
-                .map(|r| percentile_fee(&r, 75))
+                .map(|r| percentile_fee(&r, percentile))
                 .unwrap_or(MIN_PRIORITY_FEE),
         };
-        clamp_fee(fee, cap)
+        clamp_fee(fee, priority.cap())
     }
 
     /// Raw account bytes; `None` if the account doesn't exist.
@@ -1240,17 +1390,19 @@ async fn confirm(
     timeout: Duration,
 ) -> Result<Landed> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut last_send = None::<tokio::time::Instant>;
+    let mut last_round = None::<tokio::time::Instant>;
     loop {
-        if let Some(tx) = tx
-            && last_send.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-        {
-            if let Err(e) = rpc.send(tx).await {
+        let is_round = last_round.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+        if is_round {
+            if let Some(tx) = tx
+                && let Err(e) = rpc.send(tx).await
+            {
                 tracing::debug!(%e, "phoenix send attempt failed");
             }
-            last_send = Some(tokio::time::Instant::now());
+            last_round = Some(tokio::time::Instant::now());
         }
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // about one Solana slot
+        tokio::time::sleep(Duration::from_millis(400)).await;
         match rpc.status(sig).await {
             Ok(Some((err, conf))) if conf != "processed" => {
                 return Ok(if err.is_null() {
@@ -1262,7 +1414,8 @@ async fn confirm(
             Ok(_) => {}
             Err(e) => tracing::debug!(%e, "phoenix status poll failed"),
         }
-        if let Ok(h) = rpc.block_height().await
+        if is_round
+            && let Ok(h) = rpc.block_height().await
             && h > last_valid
         {
             return after_expiry(rpc, sig).await;
@@ -1448,9 +1601,15 @@ pub fn parse_fills(tx: &Value, coid: u128) -> Result<Fills> {
     let parsed =
         parse_events_from_rpc_instructions(&top_views, &groups, PHOENIX_PROGRAM_ID.as_ref());
 
+    // orders sharing a tx: a trade event names no order, but its instruction carries the id
+    let needle = coid.to_le_bytes();
+    let is_ours = |ins: &ParsedInstructionEvents| {
+        let ix = ins.stack_path.first().and_then(|i| top.get(*i as usize));
+        coid == 0 || ix.is_some_and(|(_, d)| d.windows(16).any(|w| w == needle))
+    };
     let coid_bytes = phoenix_rise::ix::prelude::client_order_id_to_bytes(coid);
     let mut f = Fills::default();
-    for ins in &parsed {
+    for ins in parsed.iter().filter(|i| is_ours(i)) {
         for ev in &ins.events {
             match ev {
                 MarketEvent::TradeSummary(t) => {
@@ -1552,6 +1711,7 @@ pub(crate) mod tests {
             risk_factors: None,
             funding_interval_seconds: Some(3600),
             stats_snapshot: None,
+            metadata: None,
         }
     }
 
@@ -1638,7 +1798,7 @@ pub(crate) mod tests {
         let then = p.then.expect("position conditional");
         assert_eq!(then.program_id, *PHOENIX_PROGRAM_ID);
         assert_eq!(then.accounts.len(), 13);
-        let cond = conditional_orders_address(&auth()).unwrap();
+        let cond = conditional_orders_address(auth()).unwrap();
         assert!(
             then.accounts
                 .iter()
@@ -1667,13 +1827,13 @@ pub(crate) mod tests {
         let without = order_ix(&plain, &sol_market(), &keys(), auth(), None, None).unwrap();
         assert!(with.then.is_none());
         assert_ne!(with.ix.data[..8], without.ix.data[..8]);
-        let cond = conditional_orders_address(&auth()).unwrap();
+        let cond = conditional_orders_address(auth()).unwrap();
         assert!(with.ix.accounts.iter().any(|a| a.pubkey == cond));
     }
 
     /// Conditional-orders account bytes, layout from the SDK's own fixture; discriminant seen
     /// on a live mainnet account. Each entry: (slot, asset, greater active, less active).
-    fn conditional_account(slots: &[(usize, u32, bool, bool)]) -> Vec<u8> {
+    pub fn conditional_account(slots: &[(usize, u32, bool, bool)]) -> Vec<u8> {
         const HEADER: usize = 96;
         const SLOT: usize = 112;
         let capacity = 4;
@@ -1691,12 +1851,25 @@ pub(crate) mod tests {
         b
     }
 
+    /// Hangs `slot`'s below-leg on a resting order, triggering at `trigger` ticks.
+    pub fn attach(data: &mut [u8], slot: usize, order: (u64, u64), trigger: u64) {
+        let o = 96 + slot * 112;
+        data[o + 8..o + 16].copy_from_slice(&order.0.to_le_bytes());
+        data[o + 16..o + 24].copy_from_slice(&order.1.to_le_bytes());
+        data[o + 88..o + 96].copy_from_slice(&trigger.to_le_bytes());
+        data[o + 96..o + 104].copy_from_slice(&(trigger * 9 / 10).to_le_bytes());
+    }
+
     #[test]
     fn active_legs_use_raw_slot_index() {
         let data =
             conditional_account(&[(1, 7, true, false), (2, 9, true, true), (3, 7, false, true)]);
         let both = [Direction::GreaterThan, Direction::LessThan];
-        let leg = |index, direction| ActiveLeg { index, direction };
+        let leg = |index, direction| ActiveLeg {
+            index,
+            direction,
+            buys: false,
+        };
         assert_eq!(
             active_legs(&data, 7, &both).unwrap(),
             [leg(1, Direction::GreaterThan), leg(3, Direction::LessThan)]
@@ -1715,12 +1888,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn create_account_and_cancel_all_build() {
+    fn create_account_builds() {
         let c = create_conditional_orders_ix(auth()).unwrap();
         assert_eq!(c.data[8..], [CONDITIONAL_ORDERS_CAPACITY]);
         assert!(c.accounts.iter().any(|a| a.pubkey == auth() && a.is_signer));
-        let all = cancel_all_ix(&sol_market(), &keys(), auth()).unwrap();
-        assert_eq!(all.program_id, *PHOENIX_PROGRAM_ID);
     }
 
     #[test]
@@ -1731,7 +1902,7 @@ pub(crate) mod tests {
         let t = trigger_pair(Some(&leg("70", None)), None, true, &u)
             .unwrap()
             .unwrap();
-        assert!(position_tpsl_ix(&m, &keys(), auth(), t).is_err());
+        assert!(position_tpsl_ix(&m, &keys(), auth(), t, None).is_err());
     }
 
     #[test]
@@ -1999,6 +2170,28 @@ pub(crate) mod tests {
         assert!(size <= MAX_TX_BYTES, "{size} bytes");
     }
 
+    /// A move: cancel and the new order, with a stop, in one packet.
+    #[test]
+    fn a_move_fits_one_packet() {
+        let auth = spk(&FakeSigner::new().pubkey());
+        let kind = OrderKind::Limit {
+            price: Decimal::from(60),
+            tif: TimeInForce::PostOnly,
+        };
+        let mut r = req(kind, OrderSide::Buy, "1", false);
+        r.stop_loss = Some(leg("40", None));
+        let mut ixs = vec![cancel_ix(&sol_market(), &keys(), auth, &["6107:42".into()]).unwrap()];
+        ixs.extend(
+            order_ix(&r, &sol_market(), &keys(), auth, None, None)
+                .unwrap()
+                .ixs(),
+        );
+        let full = with_budget(MAX_CU, 1, &ixs);
+        let m = compile(&auth, &full, Hash::new_from_array([9; 32])).unwrap();
+        let size = wire(&[[0u8; 64]], &message_bytes(&m)).len();
+        assert!(size <= MAX_TX_BYTES, "{size} bytes");
+    }
+
     /// Build -> sign -> serialize, then decode the wire with the Solana SDK and check it.
     #[tokio::test]
     async fn signed_v0_tx_roundtrips() {
@@ -2061,10 +2254,10 @@ pub(crate) mod tests {
     #[test]
     fn cancel_ix_carries_cancel_id() {
         let auth = spk(&FakeSigner::new().pubkey());
-        let ix = cancel_ix(&sol_market(), &keys(), auth, "6107:42").unwrap();
+        let ix = cancel_ix(&sol_market(), &keys(), auth, &["6107:42".into()]).unwrap();
         let tail = [6107u64.to_le_bytes(), 42u64.to_le_bytes()].concat();
         assert!(ix.data.windows(16).any(|w| w == tail.as_slice()));
-        assert!(cancel_ix(&sol_market(), &keys(), auth, "nope").is_err());
+        assert!(cancel_ix(&sol_market(), &keys(), auth, &["nope".into()]).is_err());
     }
 
     #[test]
@@ -2212,6 +2405,17 @@ pub(crate) mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_new_address_is_used_from_the_next_call_on() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let rpc = Rpc::new("http://127.0.0.1:9");
+        rpc.set_url(&format!("http://{}", l.local_addr().unwrap()));
+        let call = rpc.call("getSlot", json!([]));
+        let _ = tokio::time::timeout(Duration::from_millis(300), call).await;
+        assert!(l.accept().is_ok());
+    }
+
     /// Keyed RPC URLs must never surface in errors (they end up in toasts and logs).
     #[tokio::test]
     async fn rpc_errors_never_leak_api_key() {
@@ -2346,6 +2550,82 @@ pub(crate) mod tests {
         assert_eq!(r.status, OrderStatus::Filled);
         assert_eq!(r.filled_size, 0.05);
         assert_eq!(r.avg_price, Some(61.11));
+    }
+
+    /// Two scale orders in one tx: each must report its own fill, not the sum.
+    #[test]
+    fn fills_belong_to_their_own_order() {
+        let mut v: Value = serde_json::from_str(include_str!("../fixtures/fill_tx.json")).unwrap();
+        let ids = [
+            "0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a60",
+            "0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a61",
+            "0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a62",
+        ];
+        let tx = &mut v["result"];
+        let order = tx["transaction"]["message"]["instructions"][1].clone();
+        let events = tx["meta"]["innerInstructions"][0].clone();
+        assert_eq!(events["index"], 1);
+        let base = tx["transaction"]["message"]["instructions"]
+            .as_array()
+            .unwrap()
+            .len();
+        for (i, id) in ids.iter().enumerate() {
+            let mut r = req(
+                OrderKind::Market { slippage_bps: None },
+                OrderSide::Buy,
+                "0.05",
+                false,
+            );
+            r.client_id = (*id).into();
+            let ix = order_ix(&r, &sol_market(), &keys(), auth(), Some(6111), None).unwrap();
+            let mut top = order.clone();
+            top["data"] = json!(bs58::encode(&ix.ix.data).into_string());
+            let list = tx["transaction"]["message"]["instructions"].as_array_mut();
+            // the first takes the original's place, the last one never fills
+            match i {
+                0 => list.unwrap()[1] = top,
+                _ => list.unwrap().push(top),
+            }
+            if i == 1 {
+                let mut g = events.clone();
+                g["index"] = json!(base);
+                tx["meta"]["innerInstructions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(g);
+            }
+        }
+        let lots = |id| {
+            parse_fills(&v["result"], client_order_id(id))
+                .unwrap()
+                .base_lots
+        };
+        assert_eq!(ids.map(lots), [5, 5, 0]);
+    }
+
+    /// A long's exits are replaced by a buy's; a short's survive it.
+    #[test]
+    fn an_entry_replaces_only_its_own_sides_legs() {
+        let mut r = req(
+            OrderKind::Market { slippage_bps: None },
+            OrderSide::Buy,
+            "1",
+            false,
+        );
+        let m = sol_market();
+        let mut data = conditional_account(&[(1, asset_id(&m).unwrap(), true, true)]);
+        assert!(
+            replaced_legs(&r, &m, &data).unwrap().is_empty(),
+            "no exits of its own"
+        );
+        r.stop_loss = Some(leg("40", None));
+        let legs = replaced_legs(&r, &m, &data).unwrap();
+        let found: Vec<_> = legs.iter().map(|l| (l.index, l.direction)).collect();
+        assert_eq!(found, [(1, Direction::LessThan)], "the take-profit stays");
+        for flags in [64 + 17, 88 + 17] {
+            data[96 + 112 + flags] |= 1 << 2;
+        }
+        assert!(replaced_legs(&r, &m, &data).unwrap().is_empty());
     }
 
     #[test]

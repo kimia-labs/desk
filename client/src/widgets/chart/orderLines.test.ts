@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Desk, OpenOrder, Position, VenueAccount } from "@/model";
-import { orderLines, pruneMoved, reducesPosition, snapToTick, type LineScope } from "./orderLines";
+import { orderLines, pruneMoved, snapToTick, type LineScope } from "./orderLines";
 
 const SOL = { symbol: "SOL", venue: "phoenix" as const, tick: 0.01, decimals: 2, lot: 0.1 };
 const scope: LineScope = { market: SOL, merged: false };
@@ -9,7 +9,7 @@ const position = (extra: Partial<Position> = {}): Position => ({
   venue: "phoenix", kind: "perp", symbol: "SOL", side: "long", size: 8, entry: 199.9, mark: 201, uPnl: 8.8, margin: 160, equityUsd: 168.8, ...extra,
 });
 const order = (extra: Partial<OpenOrder> = {}): OpenOrder => ({
-  venue: "phoenix", symbol: "SOL", side: "buy", price: 195, size: 2, status: "open", orderType: "limit", venueOrderId: "o1", ...extra,
+  venue: "phoenix", symbol: "SOL", side: "buy", price: 195, size: 2, status: "open", orderType: "limit", venueOrderId: "o1", reduceOnly: false, ...extra,
 });
 const account = (venue: VenueAccount["venue"], positions: Position[], openOrders: OpenOrder[]): VenueAccount => ({
   venue, status: "ok", equityUsd: 0, uPnl: 0, positions, openOrders,
@@ -19,8 +19,8 @@ const desk = (...venues: VenueAccount[]): Desk => ({ totalEquityUsd: 0, uPnl: 0,
 const summary = (lines: ReturnType<typeof orderLines>) => lines.map((l) => [l.label, l.price, l.draggable]);
 
 test("position with liq, TP/SL legs and a resting limit", () => {
-  const tp = order({ side: "sell", price: undefined, orderType: "take_profit_market", triggerPrice: 220, venueOrderId: "tp" });
-  const sl = order({ side: "sell", price: 180, orderType: "stop_limit", triggerPrice: 181, venueOrderId: "sl" });
+  const tp = order({ side: "sell", price: undefined, orderType: "take_profit_market", triggerPrice: 220, venueOrderId: "tp", reduceOnly: true });
+  const sl = order({ side: "sell", price: 180, orderType: "stop_limit", triggerPrice: 181, venueOrderId: "sl", reduceOnly: true });
   const p = position({ liqPx: 150.5, takeProfit: 220, stopLoss: 181 });
   const lines = orderLines(desk(account("phoenix", [p], [tp, sl, order()])), scope);
   expect(summary(lines)).toEqual([
@@ -35,7 +35,7 @@ test("position with liq, TP/SL legs and a resting limit", () => {
 });
 
 test("TP/SL fall back to the trigger row when the position has no price", () => {
-  const sl = order({ side: "sell", price: undefined, orderType: "stop_market", triggerPrice: 185, venueOrderId: "sl" });
+  const sl = order({ side: "sell", price: undefined, orderType: "stop_market", triggerPrice: 185, venueOrderId: "sl", reduceOnly: true });
   const lines = orderLines(desk(account("phoenix", [position()], [sl])), scope);
   expect(summary(lines)).toEqual([["Entry 8 @ 199.90", 199.9, false], ["SL 185.00", 185, true]]);
 });
@@ -86,11 +86,9 @@ test("snapToTick rounds to the tick without float noise", () => {
   expect(snapToTick(201.37, { tick: 0.5, decimals: 1 })).toBe(201.5);
 });
 
-test("reducesPosition: closing-side limit on an open position only", () => {
-  const long = desk(account("phoenix", [position()], []));
-  expect(reducesPosition(order({ side: "sell" }), long)).toBe(true);
-  expect(reducesPosition(order({ side: "buy" }), long)).toBe(false);
-  expect(reducesPosition(order({ side: "sell", symbol: "BTC" }), long)).toBe(false);
-  expect(reducesPosition(order({ side: "buy" }), desk(account("phoenix", [position({ side: "short" })], [])))).toBe(true);
-  expect(reducesPosition(order({ side: "sell" }), null)).toBe(false);
+test("a stop entry has its own line and is never the position's SL", () => {
+  const entry = order({ side: "sell", price: undefined, orderType: "stop_market", triggerPrice: 185, venueOrderId: "se" });
+  const lines = orderLines(desk(account("phoenix", [position()], [entry])), scope);
+  expect(summary(lines)).toEqual([["Entry 8 @ 199.90", 199.9, false], ["Stop sell 2 @ 185.00", 185, true]]);
+  expect(lines[1].action).toMatchObject({ kind: "stop", order: entry });
 });

@@ -27,6 +27,9 @@ fn empty(venue: VenueId, status: VenueStatus) -> VenueAccount {
         collateral_usd: None,
         available_usd: None,
         margin_used_usd: None,
+        balances: vec![],
+        pools: vec![],
+        twaps: vec![],
     }
 }
 

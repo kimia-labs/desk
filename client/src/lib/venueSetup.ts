@@ -1,6 +1,9 @@
 import { toast } from "sonner";
 import { source, toErrorDto } from "@/data/source";
+import { shortKey } from "@/lib/format";
+import { openExternal } from "@/lib/persist";
 import { authorize } from "@/lib/touchId";
+import type { WalletStatus } from "@/model";
 import { setWallet } from "@/store/account";
 import { useUi } from "@/store/ui";
 
@@ -61,4 +64,39 @@ export async function approvePacificaKey() {
   // key is bound either way; a failed refresh just leaves the old status
   await source.walletStatus().then(setWallet, () => {});
   toast.success("Pacifica trading key approved");
+}
+
+export const HYPERLIQUID_API_URL = "https://app.hyperliquid.xyz/API";
+export const HYPERLIQUID_FUNDS_URL = "https://app.hyperliquid.xyz/portfolio";
+
+export function linkedHyperliquid(wallet: WalletStatus) {
+  setWallet(wallet);
+  useUi.getState().setVenueGate("hyperliquid", null);
+  toast.success("Hyperliquid linked", { description: wallet.hyperliquid && `Trades go to ${shortKey(wallet.hyperliquid)}` });
+}
+
+/** Reads the account now; the answer also reaches the desk. */
+export async function refreshHyperliquid() {
+  try {
+    await source.account("hyperliquid");
+    toast.success("Hyperliquid balances updated");
+  } catch (e) {
+    toast.error("Hyperliquid balances not updated", { description: toErrorDto(e).message });
+  }
+}
+
+/** Deposits and withdrawals need the main EVM wallet, which Desk never holds: they happen on
+ *  Hyperliquid, and the balances are read again when the user is back. */
+export function openHyperliquidFunds() {
+  void openExternal(HYPERLIQUID_FUNDS_URL);
+  window.addEventListener("focus", () => void refreshHyperliquid(), { once: true });
+}
+
+export async function unlinkHyperliquid() {
+  try {
+    setWallet(await source.hyperliquidUnlink());
+    toast.success("Hyperliquid unlinked. Open orders and positions stay on Hyperliquid.");
+  } catch (e) {
+    toast.error("Hyperliquid not unlinked", { description: toErrorDto(e).message });
+  }
 }

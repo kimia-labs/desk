@@ -46,9 +46,9 @@ export function HotkeyRows() {
               onClick={() => setRecording(action)}
               onBlur={() => isRecording && setRecording(null)}
               onKeyDown={isRecording ? record(action) : undefined}
-              className={cn("min-w-24 font-mono", isRecording && "text-warn")}
+              className={cn("min-w-24 tabular-nums", isRecording && "text-warn")}
             >
-              {isRecording ? "Press keys…" : <kbd>{formatCombo(hotkeys[action])}</kbd>}
+              {isRecording ? "Press keys…" : hotkeys[action] ? <kbd>{formatCombo(hotkeys[action])}</kbd> : "Set keys"}
             </Button>
           </SettingRow>
         );

@@ -1,6 +1,6 @@
 import type { DerivTicker, Ticker, Venue } from "@/model";
 
-export const OWN_VENUES: Venue[] = ["pacifica", "phoenix"];
+export const OWN_VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid"];
 
 export type BasisRow = {
   exchange: string;

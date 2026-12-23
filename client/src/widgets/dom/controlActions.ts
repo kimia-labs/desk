@@ -1,6 +1,7 @@
 import { toast } from "sonner";
-import { cancelAllOrders, closePosition, plural, reversePosition } from "@/lib/tradeActions";
-import type { Market, OpenOrder, OrderSide, Position } from "@/model";
+import { asksFirst, cancelAllOrders, closePosition, plural, reversePosition } from "@/lib/tradeActions";
+import type { Book, Market, OpenOrder, OrderSide, Position } from "@/model";
+import { useSettings } from "@/store/settings";
 import type { DomFlags, DomOrder } from "./actions";
 import { cancelOrders } from "./cancel";
 import type { ConfirmRequest } from "./useClickTrader";
@@ -15,8 +16,8 @@ export type ActionContext = {
   confirm: (r: ConfirmRequest) => void;
   size: number;
   flags: DomFlags;
-  bestBid?: number;
-  bestAsk?: number;
+  /** The live book, never the frozen or grouped rows on screen: those are old prices, or a step off the real best. */
+  book?: Book;
   position?: Position;
   /** own resting orders on this market */
   orders: OpenOrder[];
@@ -24,9 +25,12 @@ export type ActionContext = {
 
 const SIDE_WORD: Record<OrderSide, string> = { buy: "bid", sell: "ask" };
 
-/** Button handlers: destructive multi-order actions confirm first (like Positions / hotkeys). */
+/** Button handlers: destructive multi-order actions confirm first (like Positions / hotkeys) unless that is turned off. */
 export function controlActions(ctx: ActionContext): Record<DomAction, () => void> {
-  const { market, trader, confirm, size, flags } = ctx;
+  const { market, trader, size, flags } = ctx;
+  const asks = () => (ctx.position && asksFirst(ctx.position)) || useSettings.getState().confirmActions;
+  const confirm = (r: ConfirmRequest) => (asks() ? ctx.confirm(r) : r.onConfirm());
+  const [bestBid, bestAsk] = [ctx.book?.bids[0]?.price, ctx.book?.asks[0]?.price];
 
   const withPosition = (run: (p: Position) => void) => () => {
     if (!ctx.position) return void toast.info(`No open ${market.name} position`);
@@ -38,7 +42,7 @@ export function controlActions(ctx: ActionContext): Record<DomAction, () => void
       title: `Flatten ${market.name} ${p.side}?`,
       description: "Reduce-only market close of the whole position.",
       confirmLabel: "Flatten",
-      onConfirm: () => void trader.run(() => closePosition(p)),
+      onConfirm: () => void trader.run(() => closePosition(p, 1, "ladder")),
     }),
   );
 
@@ -47,7 +51,7 @@ export function controlActions(ctx: ActionContext): Record<DomAction, () => void
       title: `Reverse ${market.name} ${p.side}?`,
       description: `Closes at market, then opens the same size ${p.side === "long" ? "short" : "long"} once the close fills.`,
       confirmLabel: "Reverse",
-      onConfirm: () => void trader.run(() => reversePosition(p)),
+      onConfirm: () => void trader.run(() => reversePosition(p, "ladder")),
     }),
   );
 
@@ -62,20 +66,20 @@ export function controlActions(ctx: ActionContext): Record<DomAction, () => void
     if (ctx.orders.length === 0) return void toast.info(`No open ${market.symbol} orders`);
     confirm({
       title: `Cancel ${plural(ctx.orders.length, `${market.symbol} order`)}?`,
-      description: "Every open order on this market. TP/SL orders stay.",
+      description: "Every open order on this market, and TWAPs the venue runs. TP/SL orders stay.",
       confirmLabel: "Cancel orders",
-      onConfirm: () => void trader.run(() => cancelAllOrders([market.venue], market.symbol)),
+      onConfirm: () => void trader.run(() => cancelAllOrders([market.venue], market.symbol, "ladder")),
     });
   };
 
   const atMarket = (side: OrderSide) => () => {
-    const reference = side === "buy" ? ctx.bestAsk : ctx.bestBid;
+    const reference = side === "buy" ? bestAsk : bestBid;
     if (reference === undefined) return void toast.info("Waiting for the book");
     trader.place({ side, size, reduce: flags.reduce, post: false }, reference);
   };
 
   const atBest = (side: OrderSide) => () => {
-    const price = side === "buy" ? ctx.bestBid : ctx.bestAsk;
+    const price = side === "buy" ? bestBid : bestAsk;
     if (price === undefined) return void toast.info("Waiting for the book");
     trader.place({ side, size, price, ...flags }, price);
   };

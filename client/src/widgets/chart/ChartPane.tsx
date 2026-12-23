@@ -5,29 +5,33 @@ import type { Market, MarketRef } from "@/model";
 import { useWidgetLink } from "@/store/boards";
 import { useMarket } from "@/store/market";
 import { useSubs } from "@/data/connect";
-import { NEG, NEUTRAL_400, POS, UP } from "./colors";
-import { LimitMenu, type LimitPick } from "./LimitMenu";
+import { NEG, MUTED, POS, UP } from "./colors";
+import { PriceMenu, type PricePick } from "./PriceMenu";
+import { ChartAlerts } from "./ChartAlerts";
 import { ChartOrders } from "./ChartOrders";
 import { OhlcLegend } from "./OhlcLegend";
 import { snapToTick } from "./orderLines";
 import { ticksClearOf } from "./axisTicks";
-import { HISTORY_BARS, PROVIDER, deeperBars, deskProvider, loadedHistory, timeframeMs, toInterval, toSymbol } from "./provider";
+import { publishPriceView } from "./labelSlots";
+import { HISTORY_BARS, PROVIDER, deeperBars, deskProvider, loadedHistory, toSymbol } from "./provider";
+import { feedOf, timeframeMs } from "./timeframes";
 import { useDrawingPersistence, type SavedDrawings } from "./drawings";
-import { DEFAULT_SCALE, INDICATORS, type ChartConfig, type ChartType, type ConfigPatch } from "./chartConfig";
+import { DEFAULT_SCALE, type ChartConfig, type ChartType, type ConfigPatch } from "./chartConfig";
+import { chartIndicators } from "./indicators";
 import { BottomBar } from "./bottomBar/BottomBar";
 import { presetWindow, type RangePreset } from "./bottomBar/ranges";
 import { DesignerBar } from "./designer/DesignerBar";
 import { useDesigner } from "./designer/useDesigner";
 
-// Greys = Tailwind neutral (panel 800, line 700, muted 400, crosshair 500).
-// Candles = pos/neg tokens; line series = up (accent blue).
-const LINE = "#404040";
-const FONT = '"Manrope Variable", system-ui, sans-serif';
-const THEME = { background: "#262626", textColor: NEUTRAL_400, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
+// Greys = index.css tokens (panel, line, muted).
+// Candles = pos/neg tokens; line series = up (white accent).
+const LINE = "#353637";
+const FONT = '"Figtree Variable", system-ui, sans-serif';
+const THEME = { background: "#212223", textColor: MUTED, gridColor: LINE, borderColor: LINE, upColor: POS, downColor: NEG, fontFamily: FONT };
 const RENDER_CONFIG = {
   layout: { fontFamily: FONT, fontSize: 11 },
   grid: { vertLines: { visible: true, color: LINE }, horzLines: { visible: true, color: LINE } },
-  crosshair: { style: "dashed", color: "#737373", width: 1 },
+  crosshair: { style: "dashed", color: "#4a4b4d", width: 1 },
   candles: { wickUpColor: POS, wickDownColor: NEG, borderVisible: true, borderUpColor: POS, borderDownColor: NEG },
   line: { color: UP, width: 2 },
   // ponytail: top margin is % of pane height (Vela's unit), so the OHLC legend band holds for panes ≥ ~200px; size it from a ResizeObserver if tiny charts collide
@@ -54,15 +58,16 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
   /** price-pane value under the crosshair; null off the plot or over a study pane */
   const crosshairPrice = useRef<number | null>(null);
   const [chart, setChart] = useState<Vela | null>(null);
-  const [limitPick, setLimitPick] = useState<LimitPick | null>(null);
+  const [pricePick, setPricePick] = useState<PricePick | null>(null);
   const link = useWidgetLink(id);
   const gutter = useToolbarGutter(containerRef);
 
   const isPrediction = market.kind === "prediction";
   const priceStyle: ChartType = isPrediction ? "line" : config.chartType;
   const symbol = toSymbol(market.id);
-  const interval = toInterval(config.timeframe);
-  useSubs(interval ? [{ type: "candles", venue: market.venue, symbol: market.symbol, interval }] : []);
+  const feed = feedOf(config.timeframe, market.venue);
+  useSubs(feed ? [{ type: "candles", venue: market.venue, symbol: market.symbol, interval: feed.interval }] : []);
+  const ratio = feed?.ratio ?? 1;
   const indicatorKey = config.indicators.join(",");
   const scale = config.scale ?? DEFAULT_SCALE;
   const predictionRef = useRef(isPrediction);
@@ -88,7 +93,7 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
     let busy = false;
     return chart.on("viewport:changed", (view) => {
       if (busy) return;
-      const bars = deeperBars(view, loadedHistory(market.id, config.timeframe), barMs, Date.now());
+      const bars = deeperBars(view, loadedHistory(market.id, config.timeframe), barMs, Date.now(), ratio);
       if (bars === null) return;
       busy = true;
       const keep = chart.getVisibleRange();
@@ -97,7 +102,7 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
         .then(() => keep && chart.setVisibleRange(keep))
         .finally(() => (busy = false));
     });
-  }, [chart, market.id, config.timeframe]);
+  }, [chart, market.id, config.timeframe, ratio]);
 
   useEffect(() => {
     chart?.renderer.set("priceStyle", priceStyle);
@@ -120,7 +125,7 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
   useEffect(() => {
     if (!chart) return;
     const lastOf = (s: ReturnType<typeof useMarket.getState>) => s.tickers[market.id]?.last;
-    const apply = (last?: number) => chart.renderer.set("priceAxisTicks", last === undefined ? null : ticksClearOf(last));
+    const apply = (last?: number) => chart.renderer.set("priceAxisTicks", last === undefined ? null : ticksClearOf(last, (view) => publishPriceView(chart, view)));
     apply(lastOf(useMarket.getState()));
     return useMarket.subscribe((s, prev) => {
       if (lastOf(s) !== lastOf(prev)) apply(lastOf(s));
@@ -130,7 +135,7 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
   useEffect(() => {
     if (!chart) return;
     const ids = indicatorKey.split(",");
-    const handles = INDICATORS.filter((i) => ids.includes(i.id)).map((i) => chart.addNativeIndicator(i.type, { inputs: i.inputs }));
+    const handles = chartIndicators(ids).map((i) => chart.addNativeIndicator(i.type, { inputs: i.inputs }));
     return () => handles.forEach((h) => h.remove());
   }, [chart, indicatorKey]);
 
@@ -178,23 +183,24 @@ export function ChartPane({ id, config, market, marketRef, update }: Props) {
   };
 
   // Portalled menus bubble React events here too: only the plot itself opens the menu.
-  const openLimitMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+  const openPriceMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const price = crosshairPrice.current;
     if (isPrediction || price === null || !containerRef.current?.contains(e.target as Node)) return;
     e.preventDefault();
     const rect = e.currentTarget.getBoundingClientRect();
     const last = useMarket.getState().tickers[market.id]?.last;
-    setLimitPick({ at: { x: e.clientX - rect.left, y: e.clientY - rect.top }, price: snapToTick(price, market), last });
+    setPricePick({ at: { x: e.clientX - rect.left, y: e.clientY - rect.top }, price: snapToTick(price, market), last });
   };
 
   return (
     <>
-      <div className="relative min-h-0 flex-1" onPointerMove={trackPointer} onContextMenu={openLimitMenu}>
+      <div className="relative min-h-0 flex-1" onPointerMove={trackPointer} onContextMenu={openPriceMenu}>
         <div ref={containerRef} className={hostLineSelected ? `${CHART_CONTAINER} ${HIDE_DRAWING_POPUP}` : CHART_CONTAINER} />
         <OhlcLegend chart={chart} left={gutter + LEGEND_INSET_PX} />
-        {market.kind === "perp" && <ChartOrders chart={chart} market={market} merged={marketRef.venue === "merged"} pointer={pointer} />}
+        {market.kind === "perp" && <ChartOrders chart={chart} market={market} merged={marketRef.venue === "merged"} zones={config.zones ?? false} pointer={pointer} />}
+        {!isPrediction && <ChartAlerts chart={chart} market={market} pointer={pointer} />}
         <DesignerBar draft={designer.draft} hint={designer.hint} price={designer.price} onSend={designer.send} onDiscard={designer.discard} />
-        <LimitMenu pick={limitPick} market={market} marketRef={marketRef} link={link} onClose={() => setLimitPick(null)} />
+        <PriceMenu pick={pricePick} market={market} marketRef={marketRef} link={link} onClose={() => setPricePick(null)} />
       </div>
       <BottomBar chart={chart} scale={scale} onScale={(next) => update({ scale: next })} onRange={applyRange} />
     </>

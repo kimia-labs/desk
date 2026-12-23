@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use desk_model::{
-    Book, Candle, Costs, Decimal, Error, Fill, Level, Market, MarketKind, OpenOrder, OpenOrderType,
-    OrderSide, OrderStatus, Position, Result, Side, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Costs, Decimal, Error, Fill, FundingPayment, Level, MarginMode, Market,
+    MarketKind, OpenOrder, OpenOrderType, OrderSide, OrderStatus, Position, Result, Side, Transfer,
+    TransferKind, VenueAccount, VenueId, VenueStatus,
 };
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::de::DeserializeOwned;
@@ -204,6 +205,15 @@ pub struct ApiMarket {
     pub funding_interval_seconds: Option<i64>,
     #[serde(default)]
     pub stats_snapshot: Option<StatsSnapshot>,
+    #[serde(default)]
+    pub metadata: Option<MarketMetadata>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketMetadata {
+    #[serde(default)]
+    pub logo_uri: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -278,7 +288,7 @@ impl ApiMarket {
             costs: self.costs(),
             address: None,
             pool: None,
-            image: None,
+            image: self.metadata.as_ref().and_then(|m| m.logo_uri.clone()),
             coin_id: None,
             dex: None,
         }
@@ -502,9 +512,29 @@ pub struct ApiTrigger {
     /// "ioc" | "limit" (SDK `StopLossOrderKind` display form).
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub use_percent: bool,
+    #[serde(default)]
+    pub percent: Option<f64>,
+    /// What this leg can still close; one attached to an unfilled order can't close anything.
+    #[serde(default)]
+    pub fillable_size_lots: Option<String>,
 }
 
 impl ApiTrigger {
+    /// How much of a position of `size` it closes. Legacy rows don't say: all of it.
+    fn covers(&self, size: f64, u: &Units) -> f64 {
+        let lots = self
+            .fillable_size_lots
+            .as_ref()
+            .and_then(|l| l.parse().ok());
+        match (self.use_percent, self.percent, lots) {
+            (true, Some(p), _) => size * p / 100.0,
+            (false, _, Some(lots)) => u.lots_to_size(lots).to_f64().unwrap_or(0.0),
+            _ => size,
+        }
+    }
+
     fn is_limit(&self) -> bool {
         self.kind.eq_ignore_ascii_case("limit")
     }
@@ -527,6 +557,8 @@ pub struct ApiOrder {
     pub size_remaining_lots: String,
     #[serde(default)]
     pub initial_size_lots: Option<String>,
+    #[serde(default)]
+    pub reduce_only: bool,
 }
 
 /// `{value, decimals, ui}`.
@@ -579,15 +611,17 @@ pub fn account_to_model(
     let mut positions = Vec::new();
     let mut open_orders = Vec::new();
     for sub in &snap.subaccounts {
-        if sub.subaccount_index == 0 {
-            open_orders.extend(sub_open_orders(sub, units));
-        }
+        let is_cross = sub.subaccount_index == 0;
+        open_orders.extend(sub_open_orders(sub, units));
         collateral += int(&sub.collateral)? as f64 / 1e6;
         if let Some(m) = &sub.margin {
             equity += m.portfolio_value.f();
             upnl += m.unrealized_pnl.f();
             used += m.initial_margin.f();
-            avail += (m.effective_collateral.f() - m.initial_margin.f()).max(0.0);
+            // what an isolated position doesn't use is its own, not free for other orders
+            if is_cross {
+                avail = (m.effective_collateral.f() - m.initial_margin.f()).max(0.0);
+            }
         }
         for p in &sub.positions {
             let lots = int(&p.base_position_lots)?;
@@ -600,9 +634,7 @@ pub fn account_to_model(
             };
             let size = u.lots_to_size(lots.abs()).to_f64().unwrap_or(0.0);
             let long = lots > 0;
-            if sub.subaccount_index == 0 {
-                open_orders.extend(trigger_rows(p, long, size, u));
-            }
+            open_orders.extend(trigger_rows(p, long, size, u));
             let pm = sub.margin.as_ref().and_then(|m| m.positions.get(&p.symbol));
             let vq = int(&p.virtual_quote_position_lots)? as f64 / 1e6;
             let (mark, u_pnl, margin, liq_px) = match pm {
@@ -618,6 +650,10 @@ pub fn account_to_model(
                 }
                 None => (0.0, 0.0, 0.0, None),
             };
+            let margin = match is_cross {
+                true => margin,
+                false => int(&sub.collateral)? as f64 / 1e6,
+            };
             positions.push(Position {
                 venue: VenueId::Phoenix,
                 kind: MarketKind::Perp,
@@ -632,16 +668,24 @@ pub fn account_to_model(
                 equity_usd: margin + u_pnl,
                 claimable: None,
                 position_pubkey: None,
-                take_profit: first_trigger_price(
+                take_profit: exit_level(
                     &p.conditional_take_profit_triggers,
                     &p.take_profit_triggers,
+                    size,
+                    !long,
                     u,
                 ),
-                stop_loss: first_trigger_price(
+                stop_loss: exit_level(
                     &p.conditional_stop_loss_triggers,
                     &p.stop_loss_triggers,
+                    size,
+                    long,
                     u,
                 ),
+                margin_mode: Some(match is_cross {
+                    true => MarginMode::Cross,
+                    false => MarginMode::Isolated,
+                }),
             });
         }
     }
@@ -655,6 +699,9 @@ pub fn account_to_model(
         collateral_usd: Some(collateral),
         available_usd: Some(avail),
         margin_used_usd: Some(used),
+        balances: vec![],
+        pools: vec![],
+        twaps: vec![],
     })
 }
 
@@ -662,15 +709,17 @@ fn ticks_price(ticks: &str, u: &Units) -> Option<f64> {
     u.ticks_to_price(ticks.parse().ok()?).to_f64()
 }
 
-fn first_trigger_price(
+fn exit_level(
     conditional: &[ApiTriggerRow],
     legacy: &[ApiTriggerRow],
+    size: f64,
+    from_above: bool,
     u: &Units,
 ) -> Option<f64> {
-    conditional
-        .iter()
-        .chain(legacy)
-        .find_map(|r| ticks_price(&r.trigger.trigger_price_ticks, u))
+    let rows = conditional.iter().chain(legacy).map(|r| &r.trigger);
+    let rows =
+        rows.filter_map(|t| Some((ticks_price(&t.trigger_price_ticks, u)?, t.covers(size, u))));
+    desk_model::covering_level(rows.collect(), size, from_above)
 }
 
 /// Conditional TP/SL legs as open-order rows. Legacy stop-loss rows are left out: Desk can't
@@ -721,10 +770,37 @@ fn trigger_row(
         status: OrderStatus::Open,
         order_type,
         trigger_price: Some(ticks_price(&t.trigger_price_ticks, u)?),
+        reduce_only: true,
+        terms: None,
         venue_order_id: conditional_order_id(leg_direction(leg, long)),
         client_id: None,
         created_at: None,
     })
+}
+
+/// `(lots an order of account `index` has filled, signed lots held on its market)`; None when it
+/// isn't listed.
+pub fn fill_of(
+    st: &TraderStateResponse,
+    index: u8,
+    symbol: &str,
+    venue_order_id: &str,
+) -> Option<(u64, i64)> {
+    let sub = st
+        .snapshot
+        .subaccounts
+        .iter()
+        .find(|s| s.subaccount_index == index)?;
+    let mut orders = (sub.orders.iter())
+        .filter(|g| g.symbol == symbol)
+        .flat_map(|g| &g.orders);
+    let o = orders
+        .find(|o| format!("{}:{}", o.price_ticks, o.order_sequence_number) == venue_order_id)?;
+    let size: u64 = o.initial_size_lots.as_ref()?.parse().ok()?;
+    let left: u64 = o.size_remaining_lots.parse().ok()?;
+    let held = (sub.positions.iter().find(|p| p.symbol == symbol))
+        .map_or(Some(0), |p| p.base_position_lots.parse().ok())?;
+    Some((size.saturating_sub(left), held))
 }
 
 /// Resting orders; `venue_order_id` = "{priceTicks}:{seq}" (what `cancel_ix` parses).
@@ -758,6 +834,8 @@ fn sub_open_orders(sub: &Subaccount, units: &HashMap<String, Units>) -> Vec<Open
                 status: OrderStatus::Open,
                 order_type: OpenOrderType::Limit,
                 trigger_price: None,
+                reduce_only: o.reduce_only,
+                terms: None,
                 venue_order_id: format!("{ticks}:{seq}"),
                 client_id: None,
                 created_at: None,
@@ -797,7 +875,7 @@ pub fn trades_to_fills(page: &TradeHistoryPage) -> Vec<Fill> {
     page.data.iter().filter_map(trade_to_fill).collect()
 }
 
-fn trade_to_fill(t: &ApiTrade) -> Option<Fill> {
+pub(crate) fn trade_to_fill(t: &ApiTrade) -> Option<Fill> {
     let delta: f64 = t.base_lots_delta.parse().ok()?;
     let id = match &t.fill_id {
         Some(id) => id.clone(),
@@ -817,7 +895,85 @@ fn trade_to_fill(t: &ApiTrade) -> Option<Fill> {
         fee_usd: t.fees.parse().ok()?,
         pnl_usd: t.realized_pnl.parse().ok(),
         at: rfc3339_to_ms(&t.timestamp)?,
+        order_id: None,
+        tx_sig: t.signature.clone(),
     })
+}
+
+// ---------- own funding and collateral moves, newest first ----------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryPage<T> {
+    #[serde(alias = "events")]
+    pub data: Vec<T>,
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// `/trader/{authority}/funding-history` row.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiFunding {
+    pub timestamp: String,
+    pub symbol: String,
+    /// USD, positive = received.
+    pub funding_payment: String,
+    pub position_size: String,
+}
+
+/// `/v1/users/{authority}/collateral-history-v2` row.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiCollateral {
+    pub timestamp: String,
+    pub category: String,
+    pub symbol: String,
+    /// Native units, signed.
+    pub amount: i64,
+    pub value_usd: Option<f64>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+pub fn funding_payment(r: &ApiFunding) -> Result<FundingPayment> {
+    let bad = || Error::Decode("funding history row".into());
+    Ok(FundingPayment {
+        symbol: r.symbol.clone(),
+        payout_usd: r.funding_payment.parse().map_err(|_| bad())?,
+        position_size: r.position_size.parse::<f64>().map_err(|_| bad())?.abs(),
+        at: rfc3339_to_ms(&r.timestamp).ok_or_else(bad)?,
+    })
+}
+
+/// None for moves inside the account (between subaccounts, swaps, liquidations).
+pub fn transfer(r: &ApiCollateral) -> Result<Option<Transfer>> {
+    let kind = match r.category.as_str() {
+        "deposit" => TransferKind::Deposit,
+        "withdrawal" => TransferKind::Withdrawal,
+        _ => return Ok(None),
+    };
+    let usd = match r.value_usd {
+        Some(usd) => usd,
+        None if r.symbol == "USDC" => r.amount as f64 / 1e6,
+        None => {
+            return Err(Error::Decode(format!(
+                "no USD value for a {} move",
+                r.symbol
+            )));
+        }
+    };
+    let at = rfc3339_to_ms(&r.timestamp);
+    let unit = if r.symbol == "SOL" { 1e9 } else { 1e6 };
+    Ok(Some(Transfer {
+        kind,
+        usd,
+        asset: r.symbol.clone(),
+        amount: r.amount as f64 / unit,
+        tx: r.signature.clone(),
+        at: at.ok_or_else(|| Error::Decode("collateral history row".into()))?,
+    }))
 }
 
 /// "2025-06-01T12:00:00.250Z" / "...+02:00" -> unix ms. No date crate for one field.
@@ -883,6 +1039,24 @@ mod tests {
         bg.await.unwrap();
         assert_eq!(rx.recv().await, Some("user"));
         assert_eq!(rx.recv().await, Some("background"));
+    }
+
+    #[test]
+    fn market_carries_the_venue_logo() {
+        let base = r#""symbol":"TSLA","marketStatus":"active","marketPubkey":"m","splinePubkey":"s","tickSize":10,"baseLotsDecimals":3"#;
+        let image = |rest: &str| {
+            serde_json::from_str::<ApiMarket>(&format!("{{{base}{rest}}}"))
+                .unwrap()
+                .to_model()
+                .image
+        };
+        let logo = r#","metadata":{"name":"Tesla","logoUri":"https://phoenixcdn.trade/t.svg"}"#;
+        assert_eq!(
+            image(logo).as_deref(),
+            Some("https://phoenixcdn.trade/t.svg")
+        );
+        assert_eq!(image(r#","metadata":{"logoUri":null}"#), None);
+        assert_eq!(image(""), None);
     }
 
     fn units() -> HashMap<String, Units> {
@@ -1061,7 +1235,8 @@ mod tests {
         assert!((p.u_pnl + 0.0003).abs() < 1e-9);
         assert!((p.liq_px.unwrap() - 32608.14).abs() < 1e-9);
         let o = &a.open_orders[0];
-        assert_eq!(a.open_orders.len(), 1);
+        // the isolated account's too
+        assert_eq!(a.open_orders.len(), 2);
         assert_eq!(
             (o.side, o.price, o.size),
             (OrderSide::Buy, Some(60.0), 0.05)
@@ -1091,6 +1266,37 @@ mod tests {
         assert_eq!((o.trigger_price, o.price), (Some(70.0), Some(69.9)));
         assert_eq!((o.side, o.size), (OrderSide::Sell, 1.0));
         assert_eq!(o.venue_order_id, "cond:gt");
+        assert!(o.is_protective());
+    }
+
+    /// The nearest stop that has the whole position covered, not whichever comes first.
+    #[test]
+    fn the_shown_stop_covers_the_whole_position() {
+        let row = |ticks: u32, lots: u32, percent: bool| {
+            serde_json::json!({"trigger":{"triggerPriceTicks":ticks.to_string(),"kind":"ioc",
+                "fillableSizeLots":lots.to_string(),"usePercent":percent,"percent":100}})
+        };
+        let stop = |rows: serde_json::Value| {
+            let rows: Vec<ApiTriggerRow> = serde_json::from_value(rows).unwrap();
+            exit_level(&rows, &[], 1.0, true, &units()["SOL"])
+        };
+        // 100 lots = 1 SOL
+        assert_eq!(
+            stop(serde_json::json!([row(5000, 0, true), row(5500, 0, true)])),
+            Some(55.0)
+        );
+        assert_eq!(
+            stop(serde_json::json!([
+                row(5500, 40, false),
+                row(5000, 0, true)
+            ])),
+            Some(50.0)
+        );
+        assert_eq!(
+            stop(serde_json::json!([row(5500, 0, false)])),
+            None,
+            "its order never filled"
+        );
     }
 
     #[test]
@@ -1109,9 +1315,50 @@ mod tests {
             (OrderSide::Sell, 0.5, 150.25)
         );
         assert_eq!((f[0].fee_usd, f[0].pnl_usd), (0.04, Some(1.5)));
+        assert_eq!(f[0].tx_sig.as_deref(), Some("s"));
         assert_eq!(f[0].at, 1_748_779_200_250);
         assert_eq!((f[1].id.as_str(), f[1].side), ("s2:7:3", OrderSide::Buy));
         assert_eq!(f[1].at, 1_748_779_200_000);
+    }
+
+    /// Live rows (public account), plus a priced SOL withdrawal.
+    #[test]
+    fn collateral_history_counts_only_money_in_and_out() {
+        let page: HistoryPage<ApiCollateral> = serde_json::from_str(
+            r#"{"data":[
+            {"category":"transfer","symbol":"USDC","amount":-30933,"valueUsd":null,"timestamp":"2026-12-23T13:09:40Z"},
+            {"category":"deposit","symbol":"USDC","amount":150000000000,"valueUsd":150000.0,"timestamp":"2026-12-03T03:54:59Z"},
+            {"category":"withdrawal","symbol":"SOL","amount":-250000000,"valueUsd":-30.5,"signature":"5ig","timestamp":"2026-12-02T00:00:00Z"},
+            {"category":"deposit","symbol":"USDC","amount":1000000,"valueUsd":null,"timestamp":"2026-12-01T00:00:00Z"}
+            ],"nextCursor":"b2w=","hasMore":true}"#,
+        )
+        .unwrap();
+        let got: Vec<_> = page.data.iter().map(|r| transfer(r).unwrap()).collect();
+        assert_eq!(got[0], None);
+        let usd: Vec<f64> = got[1..].iter().flatten().map(|t| t.usd).collect();
+        assert_eq!(usd, [150_000.0, -30.5, 1.0]);
+        let sol = got[2].as_ref().unwrap();
+        assert_eq!((sol.asset.as_str(), sol.amount), ("SOL", -0.25));
+        assert_eq!(sol.tx.as_deref(), Some("5ig"));
+        let unpriced = ApiCollateral {
+            category: "deposit".into(),
+            symbol: "SOL".into(),
+            amount: 1,
+            value_usd: None,
+            timestamp: "2026-12-01T00:00:00Z".into(),
+            signature: None,
+        };
+        assert!(transfer(&unpriced).is_err());
+    }
+
+    #[test]
+    fn funding_history_rows() {
+        let page: HistoryPage<ApiFunding> = serde_json::from_str(
+            r#"{"events":[{"timestamp":"2026-12-23T13:00:00Z","symbol":"ETH","subaccountIndex":0,"fundingPayment":"-0.232965","fundingRatePercentage":"0.000592","positionSize":"-25.885","positionSide":"Short"}],"hasMore":false}"#,
+        )
+        .unwrap();
+        let f = funding_payment(&page.data[0]).unwrap();
+        assert_eq!((f.payout_usd, f.position_size), (-0.232965, 25.885));
     }
 
     #[test]

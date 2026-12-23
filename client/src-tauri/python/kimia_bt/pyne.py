@@ -16,6 +16,7 @@ from pynecore import lib  # noqa: E402
 from pynecore.core.ohlcv import OHLCVWriter  # noqa: E402
 from pynecore.core.script_runner import ScriptRunner  # noqa: E402
 from pynecore.core.syminfo import SymInfo  # noqa: E402
+from pynecore.lib import strategy as _strategy  # noqa: E402
 from pynecore.lib.strategy import Order, SimPosition, _order_type_close  # noqa: E402
 from pynecore.types.ohlcv import OHLCV  # noqa: E402
 
@@ -53,13 +54,25 @@ def runner(run: Run) -> ScriptRunner:
             "initial_capital": run.spec.capital,
             "commission_type": "percent",
             "commission_value": main.costs.taker_fee * 100,
-            "slippage": perp.slippage_ticks([b.close for b in main.bars], run.spec.slippage_bps,
+            "slippage": perp.slippage_ticks(_slippage_closes(run), run.spec.slippage_bps,
                                             main.tick),
             # exchange-style maintenance liquidation replaces TradingView's margin calls
             "margin_long": 0,
             "margin_short": 0,
         },
     )
+
+
+def _slippage_closes(run: Run) -> list[float]:
+    """Paper/live re-run the same history plus one bar each time: price slippage on the warm-up
+    bars only, so past fills (and sizes built on them) never move between runs."""
+    return [b.close for b in run.markets[0].bars
+            if run.live_from is None or b.time < run.live_from]
+
+
+def block_orders(blocked: bool) -> None:
+    """While blocked, every strategy.* order call does nothing (entry, exit, close, cancel)."""
+    _strategy._orders_blocked = blocked
 
 
 def symbol_info(m: MarketData, interval: str) -> SymInfo:

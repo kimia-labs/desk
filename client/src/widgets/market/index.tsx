@@ -1,27 +1,52 @@
 import type { ReactNode } from "react";
 import { CoinIcon, VenueLogo } from "@/components/market";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { formatCompactUsd, formatCountdown, formatPct } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
 import type { Market, MarketRef, Ticker } from "@/model";
 import { FeedGate, WidgetEmpty, WidgetLoading } from "@/board/WidgetStates";
 import { tickerSub, useSubs } from "@/data/connect";
+import { useBoards } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
 import { ChangeWithArrow } from "@/widgets/ChangeWithArrow";
 import { formatTickerPrice, LastPrice } from "@/widgets/market-header/MarketStats";
 import type { WidgetModule } from "@/widgets/types";
 import { fundingApr, nextFundingAt } from "./fields";
+import { MoveHex } from "./MoveHex";
+import { VolSurface } from "./VolSurface";
 
-type Config = { market?: MarketRef };
+type Config = { market?: MarketRef; view?: "stats" | "volatility" };
 
 const MISSING = "—";
 
-function View({ market: ref }: { config: Config; market: MarketRef }) {
+function View({ id, config, market: ref }: { id: string; config: Config; market: MarketRef }) {
   const market = findMarket(ref);
   if (!market) return <WidgetEmpty message="Market not found." />;
+  const view = config.view ?? "stats";
   return (
-    <FeedGate venues={[market.venue]}>
-      <Card market={market} />
-    </FeedGate>
+    <div className="flex h-full flex-col">
+      <ToggleGroup
+        type="single"
+        size="sm"
+        variant="outline"
+        value={view}
+        onValueChange={(v) => v && useBoards.getState().updateWidget(id, { config: { ...config, view: v as Config["view"] } })}
+        aria-label="View"
+        className="shrink-0 px-3 pt-2"
+      >
+        <ToggleGroupItem value="stats">Stats</ToggleGroupItem>
+        <ToggleGroupItem value="volatility">Volatility</ToggleGroupItem>
+      </ToggleGroup>
+      <div className="min-h-0 flex-1">
+        {view === "volatility" ? (
+          <VolSurface coin={market.symbol} />
+        ) : (
+          <FeedGate venues={[market.venue]}>
+            <Card market={market} />
+          </FeedGate>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -60,6 +85,7 @@ function Card({ market }: { market: Market }) {
           <FundingCountdown ticker={ticker} />
         </Stat>
       </dl>
+      <MoveHex market={market} />
     </div>
   );
 }
@@ -68,7 +94,7 @@ function Stat({ label, children }: { label: string; children: ReactNode }) {
   return (
     <>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="text-right font-mono tabular-nums">{children}</dd>
+      <dd className="text-right tabular-nums">{children}</dd>
     </>
   );
 }
@@ -80,14 +106,14 @@ function FundingCountdown({ ticker }: { ticker: Ticker }) {
 }
 
 function Settings(_: { config: Config; onChange: (c: Config) => void }) {
-  return <p className="text-[12px] text-muted-foreground">Follows the selected market. No options.</p>;
+  return <p className="text-[12px] text-muted-foreground">Follows the selected market. Volatility: BTC and ETH options, from Deribit.</p>;
 }
 
 const market: WidgetModule<Config> = {
   type: "market",
   title: "Market",
   defaultConfig: { market: { symbol: "SOL", venue: "phoenix" } },
-  defaultSize: { w: 3, h: 8 },
+  defaultSize: { w: 4, h: 13 },
   minSize: { w: 2, h: 6 },
   Settings,
   View,

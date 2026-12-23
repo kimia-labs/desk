@@ -1,5 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { IconArrowDown, IconArrowUp, IconStar, IconStarFilled } from "@tabler/icons-react";
+import { CoinIcon } from "@/components/market";
+import { iconOf, isVenueSpot } from "@/lib/venueSpot";
 import { formatCents, formatCompactUsd, formatNumber, formatPct } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type Market, type MarketKind, type MarketRef } from "@/model";
@@ -34,7 +36,7 @@ const COLUMNS: Record<PickerView, Column[]> = {
 /** Stats a kind doesn't have, left blank (not "—") in the mixed view. */
 const MISSING: Record<MarketKind, SortKey[]> = { perp: [], spot: ["funding", "oi"], prediction: ["change", "funding", "oi"] };
 const FUNDING_DECIMALS = 4;
-const NUM = "px-2 text-right font-mono tabular-nums whitespace-nowrap";
+const NUM = "px-2 text-right tabular-nums whitespace-nowrap";
 const NONE = "—";
 const MINUS = "−";
 
@@ -178,8 +180,9 @@ function MarketCell({ row, favorite, reason, onToggleFavorite }: MarketCellProps
       <button type="button" tabIndex={-1} onClick={toggle} aria-label={favorite ? "Remove favorite" : "Add favorite"} aria-pressed={favorite}>
         <Star className={cn("h-3.5 w-3.5", favorite ? "text-warn" : "text-faint hover:text-foreground")} aria-hidden />
       </button>
+      {row.market?.kind !== "prediction" && <CoinIcon {...(market && isVenueSpot(market) ? iconOf(market) : { symbol: market?.kind === "spot" ? market.name : row.symbol, src: market?.image })} size={16} />}
       <span className="max-w-[24ch] truncate">{market?.name ?? `${row.symbol} · Merged`}</span>
-      {market?.maxLeverage ? <Tag className="bg-up/15 font-mono font-medium text-up">{market.maxLeverage}x</Tag> : null}
+      {market?.maxLeverage ? <Tag className="bg-up/15 tabular-nums font-medium text-up">{market.maxLeverage}x</Tag> : null}
       <Tag className="text-faint">{market ? VENUE_LABEL[market.venue].toLowerCase() : "merged"}</Tag>
       {reason && <span className="truncate text-[11px] text-faint">{reason}</span>}
     </div>

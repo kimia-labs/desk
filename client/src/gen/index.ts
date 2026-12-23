@@ -1,7 +1,7 @@
 // GENERATED from crates/model + client/src-tauri/src/dto.rs. Do not edit.
 // Regenerate (from main/): UPDATE_TS=1 cargo test --manifest-path client/src-tauri/Cargo.toml ts_types
 
-export type VenueId = "pacifica" | "phoenix" | "jupiter_predict" | "solana";
+export type VenueId = "pacifica" | "phoenix" | "jupiter_predict" | "hyperliquid" | "solana";
 
 export type VenueStatus = "ok" | "stale" | "disconnected" | "needs_key";
 
@@ -33,7 +33,39 @@ positionPubkey?: string,
 /**
  * Perps: active take-profit / stop-loss trigger prices on this position.
  */
-takeProfit?: number, stopLoss?: number, };
+takeProfit?: number, stopLoss?: number, 
+/**
+ * Perps: None = the venue doesn't say.
+ */
+marginMode?: MarginMode, };
+
+export type MarginMode = "cross" | "isolated";
+
+export type SpotBalance = { 
+/**
+ * "HYPE", "USDC".
+ */
+token: string, total: number, 
+/**
+ * Part of `total` held by open orders (or, on a unified account, by positions).
+ */
+held: number, 
+/**
+ * None when Desk has no price for it.
+ */
+usd?: number, 
+/**
+ * The venue's own market that sells it for dollars.
+ */
+symbol?: string, };
+
+export type MarginPool = { group: string, equityUsd: number, availableUsd: number, };
+
+export type VenueTwap = { venue: VenueId, id: string, symbol: string, side: OrderSide, size: number, filled: number, avgPrice?: number, minutes: number, reduceOnly: boolean, 
+/**
+ * Unix ms.
+ */
+startedAt: number, };
 
 export type OpenOrderType = "limit" | "market" | "stop_market" | "stop_limit" | "take_profit_market" | "take_profit_limit";
 
@@ -53,11 +85,21 @@ size: number, status: OrderStatus, orderType: OpenOrderType,
 /**
  * Trigger orders: the price that fires them.
  */
-triggerPrice?: number, venueOrderId: string, clientId?: string, 
+triggerPrice?: number, 
+/**
+ * Can only close a position. A trigger order without it OPENS one.
+ */
+reduceOnly: boolean, 
+/**
+ * What a replacement must carry over. None = not known, so it can't be re-placed safely.
+ */
+terms?: OrderTerms, venueOrderId: string, clientId?: string, 
 /**
  * Unix ms.
  */
 createdAt?: number, };
+
+export type OrderTerms = { postOnly: boolean, takeProfit?: TpSl | null, stopLoss?: TpSl | null, };
 
 export type Fill = { id: string, venue: VenueId, symbol: string, side: OrderSide, price: number, size: number, feeUsd: number, 
 /**
@@ -67,9 +109,25 @@ pnlUsd?: number,
 /**
  * Unix ms.
  */
-at: number, };
+at: number, 
+/**
+ * The venue's id of the order it filled.
+ */
+orderId?: string, 
+/**
+ * On-chain venues.
+ */
+txSig?: string, };
 
-export type VenueAccount = { venue: VenueId, status: VenueStatus, equityUsd: number, uPnl: number, positions: Array<Position>, openOrders: Array<OpenOrder>, collateralUsd?: number, availableUsd?: number, marginUsedUsd?: number, };
+export type VenueAccount = { venue: VenueId, status: VenueStatus, equityUsd: number, uPnl: number, positions: Array<Position>, openOrders: Array<OpenOrder>, collateralUsd?: number, availableUsd?: number, marginUsedUsd?: number, 
+/**
+ * Venues with a spot side (Hyperliquid).
+ */
+balances?: Array<SpotBalance>, pools?: Array<MarginPool>, 
+/**
+ * Running TWAPs the venue works itself.
+ */
+twaps?: Array<VenueTwap>, };
 
 export type Desk = { totalEquityUsd: number, uPnl: number, venues: Array<VenueAccount>, };
 
@@ -95,7 +153,7 @@ decimals: number, tick: number,
  */
 lot?: number, minSize?: number, maxLeverage?: number, eventId?: string, 
 /**
- * Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
+ * Isolated-margin only: some Phoenix and Hyperliquid builder perps.
  */
 isolatedOnly: boolean, 
 /**
@@ -211,6 +269,148 @@ time: number,
  * Hourly, as a fraction. Positive = longs pay shorts.
  */
 rate: number, };
+
+export type FundingPayment = { symbol: string, 
+/**
+ * USD; positive = received.
+ */
+payoutUsd: number, 
+/**
+ * Position size it was paid on, base units (unsigned).
+ */
+positionSize: number, 
+/**
+ * Unix ms.
+ */
+at: number, };
+
+export type TransferKind = "deposit" | "withdrawal" | "internal";
+
+export type Transfer = { kind: TransferKind, 
+/**
+ * USD when it moved.
+ */
+usd: number, asset: string, 
+/**
+ * Of `asset`, signed like `usd`.
+ */
+amount: number, 
+/**
+ * Unix ms.
+ */
+at: number, 
+/**
+ * The venue's transaction id (a Solana signature or a Hyperliquid hash), when it gives one.
+ */
+tx: string | null, };
+
+export type VenueTransfers = { venue: VenueId, transfers: Array<Transfer>, 
+/**
+ * Unix ms since when none is missing; 0 = since the first one.
+ */
+from: number, 
+/**
+ * Why the list couldn't be read.
+ */
+problem: string | null, };
+
+export type MoveKind = "deposit" | "withdrawal" | "send";
+
+export type MoveStatus = "sent" | "done" | "failed";
+
+export type OwnMove = { id: string, owner: string, kind: MoveKind, 
+/**
+ * None for a send.
+ */
+venue: VenueId | null, 
+/**
+ * "SOL", "USDC" or a mint.
+ */
+asset: string, 
+/**
+ * Always positive.
+ */
+amount: number, 
+/**
+ * Where a send went.
+ */
+to: string | null, 
+/**
+ * Unix ms.
+ */
+at: number, status: MoveStatus, 
+/**
+ * Solana signature.
+ */
+tx: string | null, 
+/**
+ * Why it failed.
+ */
+note: string | null, 
+/**
+ * Block height after which `tx` can't land any more.
+ */
+lastValid: number | null, };
+
+export type SendPreview = { id: string, to: string, 
+/**
+ * None: SOL.
+ */
+mint: string | null, 
+/**
+ * Exact decimal string.
+ */
+amount: string, 
+/**
+ * The most the network takes.
+ */
+networkFeeSol: number, 
+/**
+ * One-time cost of the receiver's token account; 0 when it exists.
+ */
+accountCostSol: number, 
+/**
+ * Things to be sure about before sending.
+ */
+warnings: Array<string>, };
+
+export type VenueHistory = { venue: VenueId, fills: Array<Fill>, 
+/**
+ * Unix ms since when no fill is missing; 0 = since the first one. None: never read.
+ */
+from: number | null, funding: Array<FundingPayment>, 
+/**
+ * The same for `funding`.
+ */
+fundingFrom: number | null, 
+/**
+ * Why the newest rows may be missing: the venue couldn't be read just now.
+ */
+problem: string | null, };
+
+export type OrderFrom = "desk" | "ticket" | "quick_buy" | "hotkey" | "chart" | "ladder" | "positions" | "orders" | "panic" | "cli" | "algo" | "pair" | "strategy" | "loss_limit" | "stop_guard" | "copy" | "spot_order" | "telegram";
+
+export type OrderAction = "place" | "swap" | "cancel" | "move" | "cancel_all" | "set_stops" | "check";
+
+export type OrderOutcomeKind = "sent" | "accepted" | "refused" | "unknown";
+
+export type OrderLogEntry = { id: string, 
+/**
+ * Unix ms when it left.
+ */
+at: number, from: OrderFrom, wallet: string | null, venue: VenueId, action: OrderAction, symbol: string | null, 
+/**
+ * "buy 2 at 140, post only".
+ */
+what: string, clientId: string | null, outcome: OrderOutcomeKind, 
+/**
+ * What the venue said, or why it was refused.
+ */
+answer: string | null, venueOrderId: string | null, txSignature: string | null, 
+/**
+ * Without the time Touch ID waited, when it got that far.
+ */
+latencyMs: number | null, };
 
 export type Trade = { price: number, 
 /**
@@ -340,6 +540,20 @@ leverage?: number | null,
  */
 takeProfit?: TpSl | null, stopLoss?: TpSl | null, };
 
+export type TwapRequest = { symbol: string, side: OrderSide, 
+/**
+ * Base units.
+ */
+size: string, minutes: number, reduceOnly: boolean, 
+/**
+ * Uneven time between slices.
+ */
+randomize: boolean, 
+/**
+ * Perps only; unchanged when None.
+ */
+leverage?: number | null, };
+
 export type OrderStatus = "filled" | "partially_filled" | "open" | "pending" | "cancelled" | "rejected";
 
 export type OrderResult = { clientId: string, venueOrderId: string | null, status: OrderStatus, filledSize: number, avgPrice: number | null, 
@@ -434,7 +648,17 @@ export type CohortPools = { recordedSince: number, pools: Array<CohortPool>, };
 
 export type CoinRef = { id: string, symbol: string, name: string, image?: string, solanaMint?: string, };
 
-export type SpotQuoteRequest = { mint: string, side: OrderSide, size: Size, slippageBps: number, };
+export type SpotMoney = "usdc" | "sol";
+
+export type SpotQuoteRequest = { mint: string, side: OrderSide, size: Size, slippageBps: number, 
+/**
+ * What a buy pays with and a sell pays out. Absent: USDC.
+ */
+money?: SpotMoney, 
+/**
+ * A buy that spends exactly this much of `money`; `size` is not used then.
+ */
+spend?: string, };
 
 export type SpotQuote = { inMint: string, outMint: string, inAmount: number, outAmount: number, inUsd: number, outUsd: number, refPx: number, 
 /**
@@ -450,7 +674,19 @@ export type LpProtocol = "orca";
 
 export type LpPosition = { protocol: LpProtocol, pool: string, positionId: string, lowerPx?: number, upperPx?: number, inRange?: boolean, amountBase: number, amountQuote: number, valueUsd?: number, feesUsd?: number, entryPx?: number, depositedUsd?: number, openedAt?: number, };
 
-export type JournalEntry = { id: string, at: number, venue: VenueId, market: MarketRef, side: OrderSide, size: number, fillPx: number, fee: number, preMid?: number, preMark?: number, txSig?: string, blockTime?: number, quote?: SpotQuote, notes?: string, tags?: Array<string>, };
+export type JournalEntry = { id: string, 
+/**
+ * Public key of the wallet that sent it.
+ */
+wallet?: string, at: number, venue: VenueId, market: MarketRef, side: OrderSide, size: number, fillPx: number, 
+/**
+ * 0 = not known.
+ */
+fee: number, preMid?: number, preMark?: number, orderId?: string, txSig?: string, blockTime?: number, quote?: SpotQuote, 
+/**
+ * Submit to the venue's answer (see `SentOrder`).
+ */
+latencyMs?: number, notes?: string, tags?: Array<string>, };
 
 export type Schedule = { durationSecs: number, slices: number, 
 /**
@@ -487,7 +723,7 @@ offsetBps: number,
 /**
  * From the nearest to the farthest order.
  */
-rangeBps: number, priceCurve: Curve, sizeCurve: Curve, postOnly: boolean, };
+rangeBps: number, priceCurve: Curve, sizeCurve: Curve, postOnly: boolean, } | { "type": "trail", distanceBps: number, };
 
 export type AlgoSpec = { venue: VenueId, 
 /**
@@ -507,9 +743,13 @@ export type Resting = { venueOrderId: string, clientId: string, price: string, s
  */
 filled: string, 
 /**
- * Seen in an account snapshot: from then on, gone from the book = filled.
+ * Seen in an account snapshot: from then on, missing from the book = ask the venue.
  */
-seen: boolean, };
+seen: boolean, 
+/**
+ * Unix ms; 0 when saved by an older Desk.
+ */
+placedAt: number, };
 
 export type AlgoState = { id: string, spec: AlgoSpec, status: AlgoStatus, filled: string, avgPrice?: number | null, 
 /**
@@ -523,7 +763,12 @@ ladder: Array<Resting>,
 /**
  * Chase start quote, kept so "Chase To" survives pause/resume.
  */
-anchor?: string | null, message?: string | null, 
+anchor?: string | null, 
+/**
+ * The stop this trail set on the venue, removed when the position closes. None while a
+ * tighter one the user set protects the position.
+ */
+stop?: string | null, message?: string | null, 
 /**
  * Unix ms.
  */
@@ -629,6 +874,68 @@ diedPct?: number,
  */
 estCredits: number, childRunIds: Array<string>, };
 
+export type StrategyMode = "paper" | "live";
+
+export type StrategyStatus = "running" | "paused" | "stopped";
+
+export type StrategyLimits = { maxPositionUsd: number, maxDailyLossUsd: number, maxOrdersPerHour: number, leverage: number, 
+/**
+ * A stop on the venue this far (%) from the average entry. It works with Desk closed.
+ */
+stopLossPct?: number | null, };
+
+export type StrategyFill = { 
+/**
+ * Unix ms.
+ */
+at: number, side: OrderSide, size: number, price: number, fee: number, 
+/**
+ * Closed by this fill, before fees. USD.
+ */
+pnl: number, };
+
+export type StrategyRun = { id: string, mode: StrategyMode, status: StrategyStatus, 
+/**
+ * Why it paused or stopped, or what it is waiting for.
+ */
+message?: string, backtestId: string, spec: RunSpec, 
+/**
+ * Unix ms.
+ */
+startedAt: number, 
+/**
+ * Bars decided so far.
+ */
+bars: number, 
+/**
+ * Open time (unix s) of the last decided bar.
+ */
+lastBar: number, 
+/**
+ * Signed position the strategy last asked for.
+ */
+target: number, 
+/**
+ * Signed.
+ */
+position: number, avgPrice: number, 
+/**
+ * Last seen middle price.
+ */
+price: number, equity: number, pnl: number, 
+/**
+ * Since 00:00 UTC.
+ */
+dayPnl: number, fees: number, funding: number, closedTrades: number, 
+/**
+ * Newest first.
+ */
+fills: Array<StrategyFill>, limits?: StrategyLimits, 
+/**
+ * Paper: what is missing before it can go live; absent = ready.
+ */
+liveNeeds?: string, };
+
 export type PairLegSpec = { venue: VenueId, 
 /**
  * The venue's own symbol ("XAU" on Pacifica, "GOLD" on Phoenix).
@@ -657,6 +964,20 @@ coinId?: string | null, };
 
 export type PairStatus = "opening" | "open" | "closing" | "closed" | "failed" | "unhedged";
 
+export type PendingOrder = { clientId: string, 
+/**
+ * Adds to the leg (open), or takes from it (trim, close).
+ */
+isOpen: boolean, size: string, 
+/**
+ * The wallet's whole position in the leg's direction just before; None: unreadable.
+ */
+heldBefore: string | null, 
+/**
+ * Unix ms.
+ */
+at: number, };
+
 export type PairLeg = { venue: VenueId, symbol: string, 
 /**
  * What this pair holds on the venue now, base units.
@@ -673,7 +994,7 @@ fundingUsd: number,
 /**
  * True when `funding_usd` is the hourly estimate, not the venue's own payments.
  */
-fundingEstimated: boolean, };
+fundingEstimated: boolean, pending?: PendingOrder | null, };
 
 export type PairState = { id: string, long: PairLeg, short: PairLeg, leverage: number, maxSlippageBps: number, autoClose: boolean, status: PairStatus, message?: string | null, 
 /**
@@ -690,6 +1011,45 @@ openedAt: number, updatedAt: number,
 fundingHour: number, };
 
 export type OrderOutcome = { result?: OrderResult, error?: ErrorDto, };
+
+export type MoveOutcome = { result?: SentOrder, error?: ErrorDto, };
+
+export type SentOrder = { 
+/**
+ * Without the time spent signing, which is where Touch ID waits for the user.
+ * None when it was only confirmed later.
+ */
+latencyMs: number | null, 
+/**
+ * Spot swaps: network + priority fee. None = not known; venue fills carry their own fees.
+ */
+feeUsd: number | null, clientId: string, venueOrderId: string | null, status: OrderStatus, filledSize: number, avgPrice: number | null, 
+/**
+ * On-chain venues.
+ */
+txSignature: string | null, 
+/**
+ * Rejection / info text for the toast.
+ */
+message: string | null, };
+
+export type SwapOutcome = "filled" | "pending" | "dropped";
+
+export type SwapCheck = { quote: SpotQuote, 
+/**
+ * Unix ms.
+ */
+sentAt: number, txSignature: string, outcome: SwapOutcome, 
+/**
+ * With `Filled`.
+ */
+result: SentOrder | null, 
+/**
+ * Sent by a spot order or copy trading, not from the window.
+ */
+auto: boolean, };
+
+export type WalletToken = { mint: string, amount: number, usd: number | null, };
 
 export type ErrorKind = "network" | "timeout" | "http" | "rate_limited" | "rejected" | "geo_blocked" | "not_onboarded" | "auth" | "signer" | "decode" | "unknown" | "other";
 
@@ -709,6 +1069,14 @@ export type WalletStatus = { kind: WalletKind, pubkey?: string,
  */
 pacificaAgent?: string, 
 /**
+ * Linked Hyperliquid account (0x address); its API wallet key signs the trades.
+ */
+hyperliquid?: string, 
+/**
+ * Address of an API wallet made here that waits for approval on Hyperliquid.
+ */
+hyperliquidPending?: string, 
+/**
  * Kind `none` only: a wallet still stored in the Keychain after Disconnect.
  * `wallet_create` ("Connect") reconnects it instead of making a new one.
  */
@@ -717,6 +1085,10 @@ saved?: string,
  * With `saved`: `key` (Export works while disconnected) or `watch_only` (nothing to export).
  */
 savedKind?: WalletKind, 
+/**
+ * Every wallet on this Mac, oldest first; the one in use is `active`.
+ */
+wallets: Array<WalletInfo>, 
 /**
  * `keychain`: made before the encrypted file; the UI offers to move it (`wallet_migrate`).
  */
@@ -732,15 +1104,254 @@ touchId: boolean, };
 
 export type WalletCreated = { status: WalletStatus, phrase?: string, };
 
+export type WalletInfo = { id: string, name: string, pubkey: string, kind: WalletKind, active: boolean, 
+/**
+ * Made here, and its recovery phrase was never confirmed nor its key exported.
+ */
+needsBackup: boolean, };
+
+export type UpdateInfo = { version: string, 
+/**
+ * Plain text.
+ */
+notes?: string | null, };
+
+export type UpdateStatus = { 
+/**
+ * False = this build has no update key and address: it never checks.
+ */
+configured: boolean, 
+/**
+ * Version running now.
+ */
+current: string, available?: UpdateInfo | null, };
+
+export type HyperliquidCheck = { "state": "waiting" } | { "state": "linked", wallet: WalletStatus, expiresAt?: number | null, } | { "state": "other_account", account: string, } | { "state": "expired" } | { "state": "unusable" };
+
 export type WalletBalances = { sol: number, usdc: number, };
 
-export type VenueEquity = { venue: VenueId, equityUsd: number, };
+export type TokenBalance = { amount: string, decimals: number, };
+
+export type PriorityLevel = "off" | "auto" | "fast";
+
+export type PriorityFee = { level: PriorityLevel, maxLamports: number, };
+
+export type PhoenixFee = "low" | "normal" | "high";
+
+export type VenueEquity = { venue: VenueId, equityUsd: number, uPnl: number, 
+/**
+ * When this venue's values were read (unix ms); older than the point's `time` while another
+ * venue moved.
+ */
+at: number, };
+
+export type VenueFlows = { venue: VenueId, 
+/**
+ * Deposits, withdrawals and transfers.
+ */
+transfers: Array<Transfer> | null, funding: Array<FundingPayment> | null, };
 
 export type EquityPoint = { 
 /**
  * Unix ms.
  */
 time: number, totalEquityUsd: number, uPnl: number, venues: Array<VenueEquity>, };
+
+export type OptionIv = { 
+/**
+ * Venue code, "26MAR27"; expires 08:00 UTC that day.
+ */
+expiry: string, strike: number, isCall: boolean, 
+/**
+ * Yearly, as a fraction.
+ */
+iv: number, 
+/**
+ * USD price of the coin for this expiry.
+ */
+forward: number, };
+
+export type LossLimit = { 
+/**
+ * None = no limit.
+ */
+limitUsd?: number | null, pnlUsd: number, 
+/**
+ * Reached today: only closing trades go through.
+ */
+locked: boolean, 
+/**
+ * Unix ms.
+ */
+resetsAt: number, 
+/**
+ * Unix ms; set when Desk wasn't open around 00:00 UTC, so open positions count from here.
+ */
+countedSince?: number | null, 
+/**
+ * Venues the last check couldn't read.
+ */
+unread: Array<VenueId>, 
+/**
+ * Close everything when the limit is hit.
+ */
+flatten: boolean, 
+/**
+ * The saved limit was lost: opening trades wait until the user sets it again.
+ */
+unreadable: boolean, };
+
+export type DeadManStatus = { 
+/**
+ * None = off.
+ */
+minutes?: number | null, 
+/**
+ * Quitting leaves it running too.
+ */
+onQuit: boolean, 
+/**
+ * Unix ms: when the orders go unless Desk renews it. None = not set on the venue now.
+ */
+cancelsAt?: number | null, 
+/**
+ * Why it doesn't work right now.
+ */
+problem?: string | null, };
+
+export type TelegramStatus = { 
+/**
+ * Who alerts go to; None = not connected.
+ */
+chat?: string | null, 
+/**
+ * That chat may send commands.
+ */
+commands: boolean, 
+/**
+ * Why commands don't arrive right now.
+ */
+problem?: string | null, };
+
+export type OwnRpc = { address: string | null, };
+
+export type SpotOrderKind = "buy_below" | "sell_above" | "stop_loss";
+
+export type SpotOrderStatus = "waiting" | "sending" | "unknown" | "filled" | "failed" | "cancelled";
+
+export type SpotOrderRequest = { mint: string, ticker: string, kind: SpotOrderKind, 
+/**
+ * USD per token.
+ */
+price: number, 
+/**
+ * USDC or SOL to spend; tokens to sell.
+ */
+amount: string, money: SpotMoney, slippageBps: number, fee: PriorityFee, };
+
+export type SpotOrder = { id: string, status: SpotOrderStatus, 
+/**
+ * Why it hasn't acted, or how it ended.
+ */
+note: string | null, 
+/**
+ * The swap it was sent as; saved before the send.
+ */
+quoteId: string | null, filledSize: number | null, avgPrice: number | null, 
+/**
+ * Unix ms.
+ */
+createdAt: number, updatedAt: number, 
+/**
+ * Swaps that failed without moving anything.
+ */
+fails: number, mint: string, ticker: string, kind: SpotOrderKind, 
+/**
+ * USD per token.
+ */
+price: number, 
+/**
+ * USDC or SOL to spend; tokens to sell.
+ */
+amount: string, money: SpotMoney, slippageBps: number, fee: PriorityFee, };
+
+export type CopySource = "solana" | "hyperliquid";
+
+export type CopySize = { "type": "fixed", "value": number } | { "type": "percent", "value": number };
+
+export type CopyConfig = { source: CopySource, address: string, name: string, size: CopySize, 
+/**
+ * USD. Perps count with their full size, not their margin.
+ */
+maxTradeUsd: number, 
+/**
+ * USD a day (UTC), across new trades.
+ */
+maxDayUsd: number, 
+/**
+ * USD in copied trades that are still open, at what they cost.
+ */
+maxOpenUsd: number, 
+/**
+ * How far the price may be from theirs, percent.
+ */
+maxDriftPct: number, slippageBps: number, 
+/**
+ * Also copy their sells and closes.
+ */
+copyExits: boolean, 
+/**
+ * Mints, tickers or coins never bought.
+ */
+blocklist: Array<string>, 
+/**
+ * Priority fee of the swaps.
+ */
+fee: PriorityFee, };
+
+export type CopyStatus = "skipped" | "sending" | "copied" | "failed" | "unknown";
+
+export type CopyEntry = { id: string, followId: string, 
+/**
+ * Unix ms of their trade.
+ */
+at: number, 
+/**
+ * "Buy BONK", "Close SOL long".
+ */
+what: string, 
+/**
+ * Of Desk's own trade.
+ */
+usd: number | null, status: CopyStatus, note: string | null, 
+/**
+ * Mint or coin.
+ */
+symbol: string, 
+/**
+ * It opens or adds.
+ */
+opens: boolean, 
+/**
+ * Perps: long side. Spot: always.
+ */
+long: boolean, 
+/**
+ * Quote id of the swap, or client id of the order.
+ */
+orderId: string | null, };
+
+export type CopyFollow = { id: string, config: CopyConfig, on: boolean, spentTodayUsd: number, openUsd: number, 
+/**
+ * Why their trades can't be read right now.
+ */
+problem: string | null, };
+
+export type CopyState = { follows: Array<CopyFollow>, 
+/**
+ * Newest first.
+ */
+log: Array<CopyEntry>, };
 
 export type SecurityMode = { "mode": "every_trade" } | { "mode": "session", minutes: number | null, };
 

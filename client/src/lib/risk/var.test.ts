@@ -65,7 +65,7 @@ test("short history asset is left out and flagged", () => {
 });
 
 test("stablecoins have r = 0 on every date without a series", () => {
-  const usdc: Exposure = { market: { venue: "solana", symbol: "EPjFWdd5AufqSSqeM2qACyxTv7AWX2rdbVEjNxZr6TRq" }, usd: 5000 };
+  const usdc: Exposure = { market: { venue: "solana", symbol: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v" }, usd: 5000 };
   const r = historicalVar([...exposures, usdc], series(), NOW);
   expect(r.scenarios).toBe(90);
   expect(r.var95).toBeCloseTo(39.55, 6);

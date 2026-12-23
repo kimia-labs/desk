@@ -74,6 +74,9 @@ pub enum SignPurpose {
     Approve,
     Deposit,
     Withdraw,
+    /// Funds to another address. Never covered by a session or by an approval for anything
+    /// else: only by one given for that very send.
+    Send,
 }
 
 /// Holds a key, never exposes it. Venue crates receive `&dyn Signer`.
@@ -95,6 +98,17 @@ pub trait Signer: Send + Sync {
             out.push(self.sign(m, purpose).await?);
         }
         Ok(out)
+    }
+    /// True when signing now would stop for Touch ID or a password to unlock the session.
+    fn is_locked(&self) -> bool {
+        false
+    }
+    /// secp256k1 signature (`r || s || v`, v = 27 or 28) of a 32-byte digest, for EVM-style
+    /// venues (Hyperliquid). Only a key stored for such a venue can do it.
+    async fn sign_evm(&self, _digest: [u8; 32], _purpose: SignPurpose) -> Result<[u8; 65]> {
+        Err(crate::Error::Signer(
+            "this key can't sign for Hyperliquid".into(),
+        ))
     }
 }
 

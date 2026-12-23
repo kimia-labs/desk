@@ -1,3 +1,6 @@
+import { OwnAddressNote } from "@/components/CoinGecko";
+import { TokenIcon } from "@/components/TokenIcon";
+import { CoinIcon } from "@/components/market";
 import { useMemo, useState, type ReactNode } from "react";
 import { NumericInput } from "@/components/ui/numeric-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -57,7 +60,13 @@ export function RiskOverview() {
   const money = useMoney();
 
   if (wallet.loading) return <WidgetLoading />;
-  if (exps.length === 0 && maxLoss === 0) return <WidgetEmpty message="No positions or holdings to measure." />;
+  if (exps.length === 0 && maxLoss === 0)
+    return (
+      <div className="flex h-full flex-col">
+        <WidgetEmpty message="No positions or holdings to measure." />
+        {pubkey && <OwnAddressNote className="p-2" />}
+      </div>
+    );
   const { net, gross, top, hhi } = concentration(exps);
   return (
     <div className="flex h-full flex-col gap-3 overflow-auto p-3 text-[12px]">
@@ -96,6 +105,7 @@ export function RiskOverview() {
         )}
       </Block>
       <StressBlock exps={exps} listed={wallet.data?.listed} money={money} />
+      {pubkey && <OwnAddressNote />}
     </div>
   );
 }
@@ -157,7 +167,7 @@ function StressBlock({ exps, listed, money }: { exps: Exposure[]; listed?: Set<s
             <span>
               {VENUE_LABEL[a.venue]} {a.liquidated && <span className="font-medium text-neg">liquidated</span>}
             </span>
-            <span className="font-mono tabular-nums">{money(a.pnl, true)}</span>
+            <span className="tabular-nums">{money(a.pnl, true)}</span>
           </li>
         ))}
       </ul>
@@ -175,9 +185,14 @@ function ExposureList({ title, rows, money }: { title?: string; rows: Exposure[]
           .map((e) => (
             <li key={exposureKey(e.market)} className="flex justify-between">
               <span>
+                {e.market.venue === "solana" ? (
+                  <TokenIcon mint={e.market.symbol} symbol={e.label ?? e.market.symbol} />
+                ) : e.market.venue !== "jupiter_predict" ? (
+                  <CoinIcon symbol={e.market.symbol} size={16} className="mr-1.5 inline-flex align-middle" />
+                ) : null}
                 {e.label ?? e.market.symbol} <span className="text-muted-foreground">{e.market.venue === "merged" ? "" : VENUE_LABEL[e.market.venue]}</span>
               </span>
-              <span className="font-mono tabular-nums">{money(e.usd, true)}</span>
+              <span className="tabular-nums">{money(e.usd, true)}</span>
             </li>
           ))}
       </ul>
@@ -198,7 +213,7 @@ function Stat({ label, value, big }: { label: string; value: string; big?: boole
   return (
     <div className="flex flex-col">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className={cn("font-mono tabular-nums", big && "text-[15px] font-medium")}>{value}</dd>
+      <dd className={cn("tabular-nums", big && "text-[15px] font-medium")}>{value}</dd>
     </div>
   );
 }

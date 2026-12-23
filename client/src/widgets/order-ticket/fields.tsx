@@ -9,7 +9,7 @@ import { INPUT_CLASS } from "./TpslSection";
 const SHIFT_STEP_MULTIPLIER = 10;
 /** Input chrome comes from the AmountField wrapper; strip the shadcn box. */
 const BARE_INPUT_CLASS =
-  "h-auto min-w-0 flex-1 rounded-none border-0 bg-transparent p-0 font-mono text-[18px] shadow-none outline-none placeholder:text-faint focus-visible:ring-0 aria-invalid:ring-0 md:text-[18px] dark:bg-transparent";
+  "h-auto min-w-0 flex-1 rounded-none border-0 bg-transparent p-0 tabular-nums text-[18px] shadow-none outline-none placeholder:text-faint focus-visible:ring-0 aria-invalid:ring-0 md:text-[18px] dark:bg-transparent";
 const ARROW_DIRECTION: Record<string, 1 | -1 | undefined> = { ArrowUp: 1, ArrowDown: -1 };
 
 export function Segmented({
@@ -87,7 +87,7 @@ export function AmountField({
         <Label htmlFor={id} className="text-[12px] font-normal text-muted-foreground">
           {label}
         </Label>
-        {aside && <span className="font-mono text-[11px] text-muted-foreground">{aside}</span>}
+        {aside && <span className="tabular-nums text-[11px] text-muted-foreground">{aside}</span>}
       </div>
       <div className="flex h-12 items-center gap-2 rounded-control bg-background/40 px-3 ring-ring/50 focus-within:ring-2">
         <NumericInput
@@ -109,7 +109,7 @@ export function AmountField({
               type="button"
               tabIndex={-1}
               onClick={c.onClick}
-              className="h-7 truncate rounded-md bg-background/40 px-1 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-panel-2 hover:text-foreground"
+              className="h-7 truncate rounded-md bg-fill-strong px-0.5 tabular-nums text-[11px] font-medium text-foreground transition-opacity hover:opacity-80"
             >
               {c.label}
             </button>

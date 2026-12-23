@@ -58,6 +58,7 @@ export function duplicateBoard(source: Board, name: string): Board {
   return {
     id: newId("board"),
     name,
+    fitRows: source.fitRows,
     widgets: source.widgets.map((w) => ({ ...w, id: idMap.get(w.id)!, config: structuredClone(w.config) })),
     layout: source.layout.map((l) => ({ ...l, i: idMap.get(l.i)! })),
   };

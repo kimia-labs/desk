@@ -9,6 +9,7 @@ async-trait.workspace = true
 bs58.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 ts-rs = { version = "12", optional = true }
@@ -16,6 +17,3 @@ ts-rs = { version = "12", optional = true }
 [features]
 # TypeScript bindings (`ts_rs::TS`) for the app's generated client/src/gen types. Attributes only.
 ts = ["dep:ts-rs"]
-
-[dev-dependencies]
-serde_json.workspace = true

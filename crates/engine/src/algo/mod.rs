@@ -1,4 +1,4 @@
-//! Algo orders (Chase, TWAP, Chase TWAP, Swarm, Scale Side) run as one tokio task each.
+//! Algo orders (Chase, TWAP, Chase TWAP, Swarm, Scale Side, Trail) run as one tokio task each.
 //!
 //! - The runner is venue-agnostic: it places child orders through `desk_model::Venue` with the
 //!   signer handed to it at start/resume, and drops that signer when the task ends (done,
@@ -12,9 +12,9 @@ pub mod plan;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_model::{
     Book, Decimal, Error, Market, OrderSide, Pubkey, Result, Signer, Venue, VenueAccount, VenueId,
@@ -30,11 +30,15 @@ const TWAP_MAX_SECS: u64 = 12 * 60 * 60;
 const MAX_SLICES: u32 = 1_000;
 const MAX_JITTER_PCT: u8 = 50;
 const MAX_LOTS: u32 = 50;
+const TRAIL_MIN_BPS: u32 = 10;
 const SCALE_MIN_ORDERS: u32 = 2;
 const SCALE_MAX_ORDERS: u32 = 50;
 const MAX_CHASE_BPS: u32 = 5_000;
 /// Offset + range must stay under 100% or buy prices go negative.
 const MAX_LADDER_BPS: u32 = 9_000;
+const SETTLE_POLL: Duration = Duration::from_millis(20);
+/// An account snapshot older than the order must not make it look gone.
+const FORGET_AFTER_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +99,10 @@ pub enum AlgoKind {
         size_curve: Curve,
         post_only: bool,
     },
+    /// Moves the open position's venue stop-loss this far behind the best price seen, only ever
+    /// tighter. The stop lives on the venue: if the app dies, the last one still protects. It
+    /// rests there before the algo runs; when that fails, nothing starts.
+    Trail { distance_bps: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,8 +164,8 @@ impl Curve {
 pub enum AlgoStatus {
     Running,
     /// Not trading, no orders resting, no signer held. `algo_resume` needs a fresh Touch ID.
-    /// Exception: an algo restored after a crash keeps its orders until resumed or cancelled
-    /// (its message says so).
+    /// Exception: one restored after a crash, or paused while its orders couldn't be cancelled
+    /// (Desk locked, venue down), keeps them until resumed or cancelled. Its message says so.
     Paused,
     Done,
     Cancelled,
@@ -185,8 +193,11 @@ pub struct Resting {
     /// Filled so far (already counted in `AlgoState::filled`).
     #[cfg_attr(feature = "ts", ts(type = "string"))]
     pub filled: Decimal,
-    /// Seen in an account snapshot: from then on, gone from the book = filled.
+    /// Seen in an account snapshot: from then on, missing from the book = ask the venue.
     pub seen: bool,
+    /// Unix ms; 0 when saved by an older Desk.
+    #[serde(default)]
+    pub placed_at: i64,
 }
 
 /// Progress and everything needed to resume. Streamed as `{"type":"algo","data":...}`.
@@ -210,6 +221,11 @@ pub struct AlgoState {
     /// Chase start quote, kept so "Chase To" survives pause/resume.
     #[cfg_attr(feature = "ts", ts(as = "Option<String>"))]
     pub anchor: Option<Decimal>,
+    /// The stop this trail set on the venue, removed when the position closes. None while a
+    /// tighter one the user set protects the position.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<String>"))]
+    pub stop: Option<Decimal>,
     pub message: Option<String>,
     /// Unix ms.
     pub started_at: i64,
@@ -264,6 +280,16 @@ pub struct Exec {
     pub signer: Arc<dyn Signer>,
     pub owner: Pubkey,
     pub rules: MarketRules,
+}
+
+pub fn venue_name(v: VenueId) -> &'static str {
+    match v {
+        VenueId::Pacifica => "Pacifica",
+        VenueId::Phoenix => "Phoenix",
+        VenueId::JupiterPredict => "Jupiter",
+        VenueId::Hyperliquid => "Hyperliquid",
+        VenueId::Solana => "Solana",
+    }
 }
 
 fn reject(message: String) -> Error {
@@ -385,12 +411,46 @@ impl AlgoSpec {
                 check_curve(size_curve)?;
                 check_lots(size, *orders, rules)?;
             }
+            AlgoKind::Trail { distance_bps } => {
+                check(
+                    (TRAIL_MIN_BPS..=MAX_CHASE_BPS).contains(distance_bps),
+                    || "trailing distance must be 0.1% to 50%".into(),
+                )?;
+                check(self.reduce_only, || {
+                    "a trailing stop only closes a position".into()
+                })?;
+            }
         }
         Ok(size)
     }
 }
 
 impl AlgoState {
+    fn has_orders(&self) -> bool {
+        self.resting.is_some() || !self.ladder.is_empty()
+    }
+
+    /// Worth keeping across a restart: it can go on, or it left orders on the venue.
+    pub fn is_saved(&self) -> bool {
+        self.status.is_live() || self.has_orders()
+    }
+
+    /// Each order it has on the book: "buy 1 SOL at 100".
+    pub fn order_lines(&self) -> Vec<String> {
+        let side = match self.spec.side {
+            OrderSide::Buy => "buy",
+            OrderSide::Sell => "sell",
+        };
+        (self.resting.iter())
+            .chain(&self.ladder)
+            .map(|r| {
+                let left = (r.size - r.filled).normalize();
+                let price = r.price.normalize();
+                format!("{side} {left} {} at {price}", self.spec.symbol)
+            })
+            .collect()
+    }
+
     fn new(id: String, spec: AlgoSpec) -> Self {
         let now = now_ms();
         Self {
@@ -404,6 +464,7 @@ impl AlgoState {
             resting: None,
             ladder: vec![],
             anchor: None,
+            stop: None,
             message: None,
             started_at: now,
             updated_at: now,
@@ -456,6 +517,13 @@ impl Feeds {
             .send_replace(Some(a.clone()));
     }
 
+    /// Another wallet: the last one's positions must not steer its algos.
+    fn clear_accounts(&self) {
+        for feed in lock(&self.accounts).values() {
+            feed.send_replace(None);
+        }
+    }
+
     fn quotes(&self, venue: VenueId, symbol: &str) -> watch::Receiver<Option<Stamped>> {
         lock(&self.quotes)
             .entry((venue, symbol.to_owned()))
@@ -488,9 +556,17 @@ struct Shared {
     algos: Mutex<HashMap<String, Entry>>,
     feeds: Feeds,
     changes: mpsc::UnboundedSender<AlgoState>,
+    /// True while Desk is about to lock: algos pull their opening orders and wait.
+    locking: watch::Sender<bool>,
+    /// Algos that did.
+    standing: Mutex<HashSet<String>>,
 }
 
 impl Shared {
+    fn stood_by(&self, id: &str) {
+        lock(&self.standing).insert(id.to_owned());
+    }
+
     fn publish(&self, state: &AlgoState, task_ended: bool) {
         if let Some(e) = lock(&self.algos).get_mut(&state.id) {
             e.state = state.clone();
@@ -514,6 +590,8 @@ impl Runner {
             algos: Mutex::default(),
             feeds: Feeds::default(),
             changes,
+            locking: watch::channel(false).0,
+            standing: Mutex::default(),
         });
         (Self { shared }, rx)
     }
@@ -525,11 +603,10 @@ impl Runner {
     /// Saved algos come back paused, never trading on their own.
     pub fn restore(&self, saved: Vec<AlgoState>) {
         let mut algos = lock(&self.shared.algos);
-        for mut state in saved.into_iter().filter(|s| s.status.is_live()) {
+        for mut state in saved.into_iter().filter(AlgoState::is_saved) {
             if state.status == AlgoStatus::Running {
                 state.status = AlgoStatus::Paused;
-                let resting = state.resting.is_some() || !state.ladder.is_empty();
-                state.message = Some(if resting {
+                state.message = Some(if state.has_orders() {
                     "restored after restart with orders still on the book: resume to manage them, \
                      or cancel them from Orders"
                         .into()
@@ -541,23 +618,43 @@ impl Runner {
         }
     }
 
-    /// Must be called inside a tokio runtime.
-    pub fn start(&self, mut spec: AlgoSpec, exec: Exec) -> Result<AlgoState> {
+    /// Drops every algo and takes over `saved` (another wallet's). Only while none runs.
+    pub fn replace(&self, saved: Vec<AlgoState>) {
+        lock(&self.shared.algos).clear();
+        self.shared.feeds.clear_accounts();
+        self.restore(saved);
+    }
+
+    /// Must be called inside a tokio runtime. A trailing stop first gets its stop onto the
+    /// venue; any failure there is this call's error and no algo exists.
+    pub async fn start(&self, mut spec: AlgoSpec, exec: Exec) -> Result<AlgoState> {
         spec.size = spec.validate(&exec.rules)?;
         let mut rng = Rng::from_entropy();
-        let state = AlgoState::new(uuid(rng.next_u64(), rng.next_u64()), spec);
-        Ok(self.spawn(&mut lock(&self.shared.algos), state, exec))
+        let mut state = AlgoState::new(uuid(rng.next_u64(), rng.next_u64()), spec);
+        check_alone(&lock(&self.shared.algos), &state.spec)?;
+        check(exec::protect(&mut state, &exec).await?, || {
+            format!("no open {} position to protect", state.spec.symbol)
+        })?;
+        let mut algos = lock(&self.shared.algos);
+        check_alone(&algos, &state.spec)?;
+        Ok(self.spawn(&mut algos, state, exec))
     }
 
     /// Check and spawn under one lock, so two concurrent resumes can't both start a task.
-    pub fn resume(&self, id: &str, exec: Exec) -> Result<AlgoState> {
+    pub async fn resume(&self, id: &str, exec: Exec) -> Result<AlgoState> {
+        let paused = |algos: &HashMap<String, Entry>| {
+            let e = algos.get(id).ok_or_else(|| unknown(id))?;
+            check(
+                e.state.status == AlgoStatus::Paused && e.ctl.is_none(),
+                || format!("algo is {:?}, not paused", e.state.status),
+            )?;
+            Ok(e.state.clone())
+        };
+        let mut state = paused(&lock(&self.shared.algos))?;
+        // A position closed meanwhile: the task cleans up and ends.
+        exec::protect(&mut state, &exec).await?;
         let mut algos = lock(&self.shared.algos);
-        let e = algos.get(id).ok_or_else(|| unknown(id))?;
-        check(
-            e.state.status == AlgoStatus::Paused && e.ctl.is_none(),
-            || format!("algo is {:?}, not paused", e.state.status),
-        )?;
-        let state = e.state.clone();
+        paused(&algos)?;
         Ok(self.spawn(&mut algos, state, exec))
     }
 
@@ -590,6 +687,80 @@ impl Runner {
         e.state.updated_at = now_ms();
         let _ = self.shared.changes.send(e.state.clone());
         Ok(())
+    }
+
+    /// Stops every algo that places orders. Trailing stops go on: they only protect, and end by
+    /// themselves once the position is closed. Waits up to `within` for orders on their way;
+    /// returns the algos still busy then, or with an order left on the venue.
+    pub async fn stop_all(&self, within: Duration) -> Vec<AlgoState> {
+        let ids: Vec<String> = (self.list().into_iter())
+            .filter(|a| a.status.is_live() && !matches!(a.spec.kind, AlgoKind::Trail { .. }))
+            .map(|a| a.id)
+            .collect();
+        for id in &ids {
+            let _ = self.cancel(id);
+        }
+        let give_up = Instant::now() + within;
+        loop {
+            let left: Vec<AlgoState> = (ids.iter())
+                .filter_map(|id| self.get(id))
+                .filter(|a| a.status == AlgoStatus::Running || a.has_orders())
+                .collect();
+            let is_busy = left.iter().any(|a| a.status == AlgoStatus::Running);
+            if !is_busy || Instant::now() >= give_up {
+                return left;
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+    }
+
+    /// Call before the keys go: opening orders are pulled while that can still be signed.
+    /// Returns the running algos that keep an order on the venue or are still busy. Nothing new
+    /// is sent until `lock_done`.
+    pub async fn before_lock(&self, within: Duration) -> Vec<AlgoState> {
+        lock(&self.shared.standing).clear();
+        self.shared.locking.send_replace(true);
+        let give_up = Instant::now() + within;
+        loop {
+            let running: Vec<AlgoState> = (self.list().into_iter())
+                .filter(|a| {
+                    a.status == AlgoStatus::Running
+                        && !matches!(a.spec.kind, AlgoKind::Trail { .. })
+                })
+                .collect();
+            let standing = lock(&self.shared.standing).clone();
+            let is_busy = |a: &AlgoState| !standing.contains(&a.id);
+            if !running.iter().any(is_busy) || Instant::now() >= give_up {
+                let left = running.into_iter();
+                return left.filter(|a| a.has_orders() || is_busy(a)).collect();
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
+        }
+    }
+
+    pub fn lock_done(&self) {
+        self.shared.locking.send_replace(false);
+    }
+
+    /// Ended algos drop orders the venue no longer lists, so they aren't reported again.
+    pub fn forget_gone(&self, a: &VenueAccount) {
+        let is_listed = |r: &Resting| {
+            (a.open_orders.iter()).any(|o| {
+                o.venue_order_id == r.venue_order_id || o.client_id.as_ref() == Some(&r.client_id)
+            })
+        };
+        for e in lock(&self.shared.algos).values_mut() {
+            let s = &mut e.state;
+            let is_old = now_ms() - s.updated_at > FORGET_AFTER_MS;
+            if s.spec.venue != a.venue || s.status.is_live() || !s.has_orders() || !is_old {
+                continue;
+            }
+            s.resting.take_if(|r| !is_listed(r));
+            s.ladder.retain(is_listed);
+            if !s.has_orders() {
+                let _ = self.shared.changes.send(s.clone());
+            }
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<AlgoState> {
@@ -632,7 +803,7 @@ impl Runner {
         exec: Exec,
     ) -> AlgoState {
         state.status = AlgoStatus::Running;
-        state.message = None;
+        state.message = state.stop.map(|s| format!("stop at {s}"));
         state.updated_at = now_ms();
         let (ctl, ctl_rx) = watch::channel(Control::Run);
         algos.insert(
@@ -647,6 +818,19 @@ impl Runner {
         tokio::spawn(exec::drive(ctx));
         state
     }
+}
+
+/// Two trails would fight over the position's one stop.
+fn check_alone(algos: &HashMap<String, Entry>, spec: &AlgoSpec) -> Result<()> {
+    let is_trail = |s: &AlgoSpec| matches!(s.kind, AlgoKind::Trail { .. });
+    let twin = algos.values().map(|e| &e.state).any(|s| {
+        s.status.is_live()
+            && is_trail(&s.spec)
+            && (s.spec.venue, &s.spec.symbol, s.spec.side) == (spec.venue, &spec.symbol, spec.side)
+    });
+    check(!(is_trail(spec) && twin), || {
+        "this position already has a trailing stop: cancel it in Algos first".into()
+    })
 }
 
 fn unknown(id: &str) -> Error {

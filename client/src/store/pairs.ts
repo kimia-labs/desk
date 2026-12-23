@@ -1,8 +1,8 @@
 import { useEffect } from "react";
-import { toast } from "sonner";
 import { create } from "zustand";
 import type { PairState } from "@/gen";
 import { source } from "@/data/source";
+import { notifyUser } from "@/lib/notify";
 import { ALERT_TEXT, pairAlerts, pairCoin, pairMetrics, type PairAlert } from "@/lib/pairs";
 import { hasWallet, useAccount } from "@/store/account";
 import { useMarket } from "@/store/market";
@@ -21,10 +21,10 @@ export function putPair(pair: PairState) {
   usePairs.setState({ pairs: [pair, ...rest].sort((a, b) => b.openedAt - a.openedAt) });
 }
 
-/** Conditions already toasted, per pair: a toast fires only on the transition into one. */
+/** Conditions already told, per pair: an alert fires only on the transition into one. */
 const raised = new Map<string, Set<PairAlert>>();
 
-function checkAlerts(pairs: PairState[]) {
+export function checkAlerts(pairs: PairState[]) {
   const positions = useAccount.getState().desk?.venues.flatMap((v) => v.positions) ?? [];
   const { tickers } = useMarket.getState();
   const held = pairs.filter((p) => p.status === "open" || p.status === "unhedged");
@@ -32,27 +32,29 @@ function checkAlerts(pairs: PairState[]) {
   for (const pair of held) {
     const now = new Set(pairAlerts(pairMetrics(pair, positions, tickers)));
     const before = raised.get(pair.id) ?? new Set();
-    for (const alert of now) if (!before.has(alert)) toast.warning(`${pairCoin(pair)} pair: ${ALERT_TEXT[alert]}`, { duration: 15_000 });
+    for (const alert of now) if (!before.has(alert)) notifyUser(`${pairCoin(pair)} pair: ${ALERT_TEXT[alert]}`, { id: `pair-${pair.id}-${alert}`, duration: Infinity });
     raised.set(pair.id, now);
   }
 }
 
-async function poll() {
-  if (!source || !hasWallet(useAccount.getState().wallet)) return;
+async function poll(alerts: boolean) {
+  const { wallet } = useAccount.getState();
+  if (!source || !hasWallet(wallet)) return;
   try {
     const pairs = await source.pairs();
+    if (useAccount.getState().wallet.pubkey !== wallet.pubkey) return;
     usePairs.setState({ pairs });
-    checkAlerts(pairs);
+    if (alerts) checkAlerts(pairs);
   } catch {
     // next poll retries; Positions keeps the last list
   }
 }
 
-/** Mounted once (App): keeps the pair list fresh and raises pair alerts. */
-export function usePairWatch() {
+/** Mounted once per window: keeps the pair list fresh. Only the main window raises the alerts, or each would come twice. */
+export function usePairWatch(alerts = true) {
   useEffect(() => {
-    void poll();
-    const timer = setInterval(poll, POLL_MS);
+    void poll(alerts);
+    const timer = setInterval(() => void poll(alerts), POLL_MS);
     return () => clearInterval(timer);
-  }, []);
+  }, [alerts]);
 }

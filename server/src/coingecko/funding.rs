@@ -12,6 +12,7 @@ use tokio::time::MissedTickBehavior;
 use super::CoinGecko;
 use super::dto::de_f64_str;
 use super::limit::Class;
+use crate::cache::Old;
 use crate::history::{History, now_secs};
 
 /// One call per exchange (7 by default) per `TTL`: ~3.1 credits/min, the "Derivatives" line.
@@ -120,8 +121,8 @@ fn normalize(exchange: &str, t: RawTicker) -> Option<DerivTicker> {
 }
 
 /// Every configured exchange's perps, shared for `TTL`. One exchange failing drops only its rows.
-pub async fn tickers(cg: &CoinGecko) -> Result<Vec<DerivTicker>> {
-    cg.deriv.get_or_fetch((), || fetch(cg)).await
+pub async fn tickers(cg: &CoinGecko) -> Result<(Vec<DerivTicker>, Option<Old>)> {
+    cg.deriv.get_or_old((), || fetch(cg)).await
 }
 
 async fn fetch(cg: &CoinGecko) -> Result<Vec<DerivTicker>> {
@@ -163,7 +164,9 @@ pub async fn record(cg: Arc<CoinGecko>, history: Arc<History>) {
     loop {
         tick.tick().await;
         let stored = match tickers(&cg).await {
-            Ok(rows) => deriv_tick(db, now_secs(), &rows).await.map_err(db_error),
+            // an old answer is not a new snapshot
+            Ok((_, Some(_))) => continue,
+            Ok((rows, None)) => deriv_tick(db, now_secs(), &rows).await.map_err(db_error),
             Err(e) => Err(e),
         };
         if let Err(e) = stored {
@@ -320,8 +323,8 @@ mod tests {
         fake.reply("/derivatives/exchanges/bybit", [Reply::error_code(500, 0)]);
         let mut cg = cg(&fake.url);
         Arc::get_mut(&mut cg).unwrap().funding_exchanges = vec!["pacifica".into(), "bybit".into()];
-        assert_eq!(tickers(&cg).await.unwrap().len(), 3);
-        assert_eq!(tickers(&cg).await.unwrap().len(), 3);
+        assert_eq!(tickers(&cg).await.unwrap().0.len(), 3);
+        assert_eq!(tickers(&cg).await.unwrap().0.len(), 3);
         assert_eq!(fake.hits("/derivatives/exchanges/pacifica"), 1, "shared");
     }
 

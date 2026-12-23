@@ -5,6 +5,7 @@ import type { RunSummary } from "@/gen";
 import { formatSignedUsd, formatTimeAgo } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { specSubtitle } from "../math";
+import { MarketLogo } from "../MarketLogo";
 import { Pills } from "../Pills";
 import { compareWith, setTab, showRun, useBacktest, type Tab } from "../useBacktest";
 
@@ -24,7 +25,10 @@ export function Header() {
       <History />
       <div className="min-w-0 flex-1">
         <h2 className="truncate text-[15px] font-medium">{shown?.spec.strategy ?? name ?? "Backtest"}</h2>
-        <p className="truncate text-[12px] text-faint">{shown ? specSubtitle(shown.spec) : "No runs yet"}</p>
+        <p className="flex items-center gap-1.5 text-[12px] text-faint">
+          {shown?.spec.markets[0] && <MarketLogo id={shown.spec.markets[0]} withVenue />}
+          <span className="truncate">{shown ? specSubtitle(shown.spec) : "No runs yet"}</span>
+        </p>
       </div>
       <Pills label="View" value={tab} options={TABS} onChange={(t: Tab) => setTab(t)} />
     </header>
@@ -77,13 +81,14 @@ function History() {
                     className="flex min-w-0 flex-1 items-center gap-2 rounded-control px-2 py-1.5 text-left outline-none hover:bg-panel-2 focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span className={cn("size-2 shrink-0 rounded-full", STATUS_DOT[r.status])} aria-label={r.status.replace("_", " ")} />
+                    {r.spec.markets[0] && <MarketLogo id={r.spec.markets[0]} size={18} withVenue />}
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[12px]">{r.spec.strategy}</span>
                       <span className="block truncate text-[11px] text-faint">
                         {specSubtitle(r.spec)} · {formatTimeAgo(r.createdAt, now)} ago
                       </span>
                     </span>
-                    <span className={cn("shrink-0 font-mono text-[12px]", pnl === undefined ? "text-faint" : pnl >= 0 ? "text-pos" : "text-neg")}>
+                    <span className={cn("shrink-0 tabular-nums text-[12px]", pnl === undefined ? "text-faint" : pnl >= 0 ? "text-pos" : "text-neg")}>
                       {pnl === undefined ? r.status.replace("_", " ") : formatSignedUsd(pnl, 0)}
                     </span>
                   </button>

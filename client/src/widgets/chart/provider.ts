@@ -1,27 +1,15 @@
 import type { BarRange, DataProvider, OHLCV } from "@luxalgo/vela";
 import type { Candle } from "@/model";
 import { onCandle } from "@/data/connect";
-import { source, type Interval } from "@/data/source";
+import { source } from "@/data/source";
 import { marketById, useMarket } from "@/store/market";
+import { barStart, feedOf, foldBars, timeframeMs, withPart } from "./timeframes";
 
 // Vela ↔ DataSource. Vela speaks ms + its timeframe codes; the source speaks unix seconds + intervals.
 // Predictions plot as Yes probability 0–100.
 
 export const PROVIDER = "desk";
 const DEFAULT_BARS = 500;
-
-const INTERVALS: Record<string, { interval: Interval; s: number }> = {
-  "1S": { interval: "1s", s: 1 },
-  "1": { interval: "1m", s: 60 },
-  "5": { interval: "5m", s: 300 },
-  "15": { interval: "15m", s: 900 },
-  "60": { interval: "1h", s: 3600 },
-  "240": { interval: "4h", s: 14_400 },
-  D: { interval: "1d", s: 86_400 },
-};
-
-/** Timeframe code → source interval (chart widget declares the candle sub with it). */
-export const toInterval = (timeframe: string) => INTERVALS[timeframe]?.interval;
 
 /** Vela symbols can't hold a second ":", so the venue separator becomes the first "-". */
 export const toSymbol = (marketId: string) => `${PROVIDER}:${marketId.replace(":", "-")}`;
@@ -35,6 +23,8 @@ const scaleOf = (marketId: string) => (marketById(marketId)?.kind === "predictio
 
 /** Newest bar getBars returned per chart, so live ticks extend it instead of resetting its open. */
 const lastBars = new Map<string, OHLCV>();
+/** The small candles inside the newest bar, for a timeframe built from smaller ones. */
+const partsOf = new Map<string, OHLCV[]>();
 const barKey = (ticker: string, timeframe: string) => `${ticker}|${timeframe}`;
 
 /**
@@ -42,7 +32,7 @@ const barKey = (ticker: string, timeframe: string) => `${ticker}|${timeframe}`;
  * barely at all), so the ticker keeps the last bar moving between them.
  */
 export function tickBar(bar: OHLCV | undefined, price: number, nowMs: number, barMs: number): OHLCV {
-  const time = Math.floor(nowMs / barMs) * barMs;
+  const time = barStart(nowMs, barMs);
   if (bar && bar.time === time) return { ...bar, close: price, high: Math.max(bar.high, price), low: Math.min(bar.low, price) };
   const open = bar && bar.time < time ? bar.close : price;
   return { time, open, high: Math.max(open, price), low: Math.min(open, price), close: price, volume: 0 };
@@ -78,17 +68,16 @@ const historyKey = (marketId: string, timeframe: string) => `${marketId}|${timef
 export const loadedHistory = (marketId: string, timeframe: string) => loaded.get(historyKey(marketId, timeframe));
 
 /** Next `bars` depth when the view `[fromMs, toMs]` nears the oldest loaded bar; null = stay. */
-export function deeperBars(view: { from: number; to: number }, h: LoadedHistory | undefined, barMs: number, nowMs: number): number | null {
+export function deeperBars(view: { from: number; to: number }, h: LoadedHistory | undefined, barMs: number, nowMs: number, ratio = 1): number | null {
   if (!h || view.from > h.oldestMs + (view.to - view.from) * EDGE_SHARE) return null;
   // asked for older than the venue gave: that's the market's start, nothing more to load
   if (h.oldestMs - h.requestedFromMs > 2 * barMs) return null;
+  // a bar built from smaller candles costs that many of the request's limit
+  const maxBars = Math.floor(MAX_HISTORY_BARS / ratio);
   const loadedBars = Math.round((nowMs - h.oldestMs) / barMs);
-  if (loadedBars >= MAX_HISTORY_BARS) return null;
-  return Math.min(Math.max(loadedBars * 2, HISTORY_BARS * 2), MAX_HISTORY_BARS);
+  if (loadedBars >= maxBars) return null;
+  return Math.min(Math.max(loadedBars * 2, HISTORY_BARS * 2), maxBars);
 }
-
-/** Timeframe code → bar length in ms (undefined for unknown codes). */
-export const timeframeMs = (timeframe: string) => (INTERVALS[timeframe] ? INTERVALS[timeframe].s * 1000 : undefined);
 
 /** A venue candle replaces the forming bar unless it is for an older bar (a late final update). */
 export const candleWins = (bar: OHLCV | undefined, candle: OHLCV) => !bar || candle.time >= bar.time;
@@ -107,12 +96,16 @@ export const deskProvider: DataProvider = {
 
   async getBars(ticker: string, timeframe: string, range: BarRange) {
     const market = marketById(toMarketId(ticker));
-    const tf = INTERVALS[timeframe];
-    if (!market || !tf) return [];
+    const feed = market && feedOf(timeframe, market.venue);
+    const barMs = timeframeMs(timeframe);
+    if (!feed || !barMs) return [];
     const to = range.to !== undefined ? Math.floor(range.to / 1000) : Math.floor(Date.now() / 1000);
-    const from = range.from !== undefined ? Math.floor(range.from / 1000) : to - (range.limit ?? DEFAULT_BARS) * tf.s;
-    const candles = await source.candles(market.venue, market.symbol, tf.interval, from, to).catch(() => []);
-    const bars = candles.map((c) => toBar(c, scaleOf(market.id)));
+    const asked = range.from !== undefined ? Math.floor(range.from / 1000) : to - ((range.limit ?? DEFAULT_BARS) * barMs) / 1000;
+    // whole bars only: a built one needs all its smaller candles
+    const from = feed.ratio > 1 ? barStart(asked * 1000, barMs) / 1000 : asked;
+    const candles = await source.candles(market.venue, market.symbol, feed.interval, from, to).catch(() => []);
+    const small = candles.map((c) => toBar(c, scaleOf(market.id)));
+    const bars = feed.ratio > 1 ? foldBars(small, barMs) : small;
     if (bars[0]) {
       // keep the deepest reach: tail refreshes (recent ranges) must not shrink it
       const prev = loadedHistory(market.id, timeframe);
@@ -123,24 +116,34 @@ export const deskProvider: DataProvider = {
     }
     const newest = bars.at(-1);
     const key = barKey(ticker, timeframe);
-    if (newest && candleWins(lastBars.get(key), newest)) lastBars.set(key, newest);
+    if (newest && candleWins(lastBars.get(key), newest)) {
+      lastBars.set(key, newest);
+      if (feed.ratio > 1) partsOf.set(key, small.filter((b) => b.time >= newest.time));
+    }
     return range.limit ? bars.slice(-range.limit) : bars;
   },
 
   subscribe(ticker: string, timeframe: string, onBar: (bar: OHLCV) => void) {
     const marketId = toMarketId(ticker);
-    const tf = INTERVALS[timeframe];
-    if (!tf) return () => {};
+    const market = marketById(marketId);
+    const feed = market && feedOf(timeframe, market.venue);
+    const barMs = timeframeMs(timeframe);
+    if (!feed || !barMs) return () => {};
     const key = barKey(ticker, timeframe);
     const scale = scaleOf(marketId);
-    const barMs = tf.s * 1000;
     const emit = (bar: OHLCV) => {
       gapFillers(lastBars.get(key), bar.time, barMs).forEach(onBar);
       lastBars.set(key, bar);
       onBar(bar);
     };
-    const offCandle = onCandle(marketId, tf.interval, (c) => {
-      const bar = toBar(c, scale);
+    const offCandle = onCandle(marketId, feed.interval, (c) => {
+      let bar = toBar(c, scale);
+      if (feed.ratio > 1) {
+        if (!candleWins(lastBars.get(key), { ...bar, time: barStart(bar.time, barMs) })) return;
+        const parts = withPart(partsOf.get(key) ?? [], bar, barMs);
+        partsOf.set(key, parts);
+        bar = foldBars(parts, barMs)[0];
+      }
       if (candleWins(lastBars.get(key), bar)) emit(bar);
     });
     // store writes are batched per flush (~50ms); act only when this market's price moved

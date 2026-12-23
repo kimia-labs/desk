@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { VenueLogo } from "@/components/market";
+import { MarketName } from "@/components/MarketName";
 import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
 import { formatNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -13,7 +13,7 @@ import { crossings, watchRows } from "./watch";
 
 type Config = Record<string, never>;
 
-const PERP_VENUES: Venue[] = ["pacifica", "phoenix"];
+const PERP_VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid"];
 const HEALTH_TEXT: Record<Health, string> = { ok: "text-pos", warn: "text-warn", danger: "text-neg" };
 
 function LiquidationWatch() {
@@ -48,13 +48,12 @@ function LiquidationWatch() {
           return (
             <tr key={key} className="border-t border-line">
               <td className="flex items-center gap-2 px-3 py-1">
-                <VenueLogo venue={position.venue} />
-                <span>{market?.name ?? position.symbol}</span>
+                <MarketName venue={position.venue} symbol={position.symbol} />
                 <span className="capitalize text-muted-foreground">{position.side}</span>
               </td>
-              <td className="px-3 py-1 text-right font-mono tabular-nums">{formatNumber(position.mark, decimals)}</td>
-              <td className="px-3 py-1 text-right font-mono tabular-nums">{formatNumber(position.liqPx ?? 0, decimals)}</td>
-              <td className={cn("px-3 py-1 text-right font-mono tabular-nums", HEALTH_TEXT[liqHealth(distance)])}>{formatNumber(distance * 100, 1)}%</td>
+              <td className="px-3 py-1 text-right tabular-nums">{formatNumber(position.mark, decimals)}</td>
+              <td className="px-3 py-1 text-right tabular-nums">{formatNumber(position.liqPx ?? 0, decimals)}</td>
+              <td className={cn("px-3 py-1 text-right tabular-nums", HEALTH_TEXT[liqHealth(distance)])}>{formatNumber(distance * 100, 1)}%</td>
             </tr>
           );
         })}

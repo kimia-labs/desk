@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { toast } from "sonner";
-import { IconKeyboard, IconX } from "@tabler/icons-react";
+import { IconX } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { bindProblem, commandForCombo } from "@/lib/cli/binds";
@@ -11,9 +11,11 @@ import { parse } from "@/lib/cli/parser";
 import { expand } from "@/lib/cli/resolve";
 import { runCli } from "@/lib/cli/run";
 import { shortKey } from "@/lib/format";
-import { actionForCombo, formatCombo, isModalOpen, isTyping, keyCombo } from "@/lib/hotkeys";
+import { actionForCombo, formatCombo, isModalOpen, keyCombo } from "@/lib/hotkeys";
 import { cn } from "@/lib/utils";
 import type { MarketRef } from "@/model";
+import { blockedByTyping } from "@/shell/tradingHotkeys";
+import { switchWallet } from "@/overlays/settings/walletActions";
 import { useAccount } from "@/store/account";
 import { useBoards } from "@/store/boards";
 import { useCli, type BindScope, type CliBind } from "@/store/cli";
@@ -58,12 +60,12 @@ async function runBind(command: string, market: MarketRef | undefined) {
 
 /** Ignored while typing or with a dialog open; trading hotkeys win a shared combo. */
 function onBindKey(e: KeyboardEvent) {
-  if (e.repeat || isTyping(e.target) || isModalOpen()) return;
+  if (e.repeat || isModalOpen()) return;
   const combo = keyCombo(e);
   if (!combo || actionForCombo(useSettings.getState().hotkeys, combo)) return;
   const market = focusedMarket(useBoards.getState());
   const command = commandForCombo(useCli.getState().binds, combo, market?.symbol);
-  if (!command) return;
+  if (!command || blockedByTyping(e.target)) return;
   e.preventDefault();
   void runBind(command, market);
 }
@@ -82,7 +84,14 @@ export function useCliBinds() {
 
 // ---- popover ----
 
-export function HotkeysPopover({ className }: { className?: string }) {
+type PopoverProps = { open: boolean; onOpenChange: (open: boolean) => void; children: ReactNode };
+
+/** Opens under `children` (the menu that offers it). */
+export function HotkeysPopover({ open, onOpenChange, children }: PopoverProps) {
+  const anchor = useRef<HTMLDivElement>(null);
+  const restoreFocus = () => {
+    if (document.activeElement === document.body) anchor.current?.querySelector("button")?.focus();
+  };
   useCliBinds();
   const focusedSymbol = useBoards((s) => focusedMarket(s)?.symbol);
   const markets = useMarket((s) => s.markets);
@@ -92,22 +101,20 @@ export function HotkeysPopover({ className }: { className?: string }) {
   const symbols = perpSymbols.includes(symbol) ? perpSymbols : [symbol, ...perpSymbols];
 
   return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <button type="button" aria-label="Hotkeys" className={className}>
-          <IconKeyboard size={16} />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="w-[380px] gap-3 p-3">
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <PopoverAnchor asChild>
+        <div ref={anchor}>{children}</div>
+      </PopoverAnchor>
+      <PopoverContent align="end" aria-label="Hotkeys" onCloseAutoFocus={restoreFocus} className="w-[380px] gap-3 p-3">
         <div className="flex items-center gap-2">
           <span className="mr-auto text-[13px] font-medium">Hotkeys</span>
           <Select value={symbol} onValueChange={setPicked}>
-            <SelectTrigger size="sm" aria-label="Symbol" className="font-mono">
+            <SelectTrigger size="sm" aria-label="Symbol" className="tabular-nums">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               {symbols.map((s) => (
-                <SelectItem key={s} value={s} className="font-mono">
+                <SelectItem key={s} value={s} className="tabular-nums">
                   {s}
                 </SelectItem>
               ))}
@@ -151,19 +158,25 @@ export function HotkeysPopover({ className }: { className?: string }) {
   );
 }
 
-/** One wallet today; the selector is where sub-accounts will go. */
 function AccountSelect() {
-  const pubkey = useAccount((s) => (s.wallet.kind === "none" ? undefined : s.wallet.pubkey));
-  const value = pubkey ?? NO_WALLET;
+  const wallets = useAccount((s) => s.wallet.wallets);
+  const pubkey = useAccount((s) => s.wallet.pubkey);
+  const pick = (id: string) => {
+    const to = wallets.find((w) => w.id === id);
+    if (to) void switchWallet(to);
+  };
   return (
-    <Select value={value}>
-      <SelectTrigger size="sm" aria-label="Account" className="font-mono">
+    <Select value={wallets.find((w) => w.pubkey === pubkey)?.id ?? NO_WALLET} onValueChange={pick}>
+      <SelectTrigger size="sm" aria-label="Account" className="tabular-nums">
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value={value} className="font-mono">
-          {pubkey ? shortKey(pubkey) : "No wallet"}
-        </SelectItem>
+        {!pubkey && <SelectItem value={NO_WALLET}>No wallet</SelectItem>}
+        {wallets.map((w) => (
+          <SelectItem key={w.id} value={w.id} className="tabular-nums">
+            {w.name} · {shortKey(w.pubkey)}
+          </SelectItem>
+        ))}
       </SelectContent>
     </Select>
   );
@@ -180,7 +193,7 @@ function BindsPanel({ scope, symbol }: { scope: BindScope; symbol: string }) {
         <ul className={LIST}>
           {binds.map((b) => (
             <li key={b.combo} className={ROW}>
-              <kbd className="min-w-10 font-mono text-[11px] text-muted-foreground">{formatCombo(b.combo)}</kbd>
+              <kbd className="min-w-10 tabular-nums text-[11px] text-muted-foreground">{formatCombo(b.combo)}</kbd>
               <span className="min-w-0 flex-1 truncate font-mono">{b.command}</span>
               <RemoveButton label={`Remove bind ${formatCombo(b.combo)}`} onClick={() => remove(b.combo)} />
             </li>
@@ -248,7 +261,7 @@ function BindForm({ scope, symbol }: { scope: BindScope; symbol: string }) {
           onKeyDown={record}
           onBlur={() => setRecording(false)}
           aria-label={combo ? `Key ${formatCombo(combo)}, click to record another` : "Record a key"}
-          className={cn("min-w-20 font-mono", recording && "ring-2 ring-ring")}
+          className={cn("min-w-20 tabular-nums", recording && "ring-2 ring-ring")}
         >
           {recording ? "Press keys…" : combo ? formatCombo(combo) : "Record key"}
         </Button>

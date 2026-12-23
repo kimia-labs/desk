@@ -14,6 +14,15 @@ jobs:
       run:
         working-directory: client
     steps:
+      # First, so a missing address stops the run before the long build. The app is useless without
+      # it: this is both its default server and the only one its content policy lets it reach.
+      - name: Server address
+        working-directory: .
+        env:
+          URL: ${{ vars.DESK_SERVER_URL }}
+        run: |
+          [[ "$URL" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "::error::set the repository variable DESK_SERVER_URL to the hosted desk-server, like https://desk.example.com (no path, no slash at the end). See docs/release.md"; exit 1; }
+          echo "VITE_DESK_SERVER_URL=$URL" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: rustup toolchain install
@@ -38,9 +47,28 @@ jobs:
       - run: src-tauri/scripts/build-python.sh
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      # tauri bundler imports the cert, signs, notarizes and staples from these
-      - run: bun run tauri build --bundles dmg --config src-tauri/tauri.release.conf.json
+      # Turns the updater on in this build. Off while UPDATER_PUBKEY is unset (docs/release.md);
+      # half a setup stops the release instead of shipping an app that can't update.
+      - name: Updater config
+        if: vars.UPDATER_PUBKEY != ''
         env:
+          PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+          ENDPOINT: ${{ vars.UPDATER_ENDPOINT }}
+          PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          [ -n "$ENDPOINT" ] && [ -n "$PRIVATE_KEY" ] || { echo "::error::set UPDATER_ENDPOINT and TAURI_SIGNING_PRIVATE_KEY too"; exit 1; }
+          VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
+          [ "v$VERSION" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME is not v$VERSION (tauri.conf.json)"; exit 1; }
+          jq -n --arg key "$PUBKEY" --arg url "$ENDPOINT" '{
+            bundle: {createUpdaterArtifacts: true},
+            plugins: {updater: {pubkey: $key, endpoints: [$url], requireSignedVersion: true}}
+          }' > "$RUNNER_TEMP/updater.conf.json"
+          echo "UPDATER_CONFIG=--config $RUNNER_TEMP/updater.conf.json" >> "$GITHUB_ENV"
+      # tauri bundler imports the cert, signs, notarizes and staples from these
+      - run: bun run tauri build --bundles app,dmg --config src-tauri/tauri.release.conf.json $UPDATER_CONFIG
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           HELIUS_RPC_URL: ${{ secrets.HELIUS_RPC_URL }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -56,6 +84,26 @@ jobs:
           spctl --assess --type execute --verbose "$APP"
           "$APP/Contents/Resources/python/bin/python3" -I -B -c "import kimia_bt.engine"
           du -sh "$APP/Contents/Resources/python" src-tauri/target/release/bundle/dmg/*.dmg
-      - run: gh release create "$GITHUB_REF_NAME" src-tauri/target/release/bundle/dmg/*.dmg --draft --generate-notes
+      # latest.json is what installed apps read: version, notes, download address, signature
+      - name: Update manifest
+        if: vars.UPDATER_PUBKEY != ''
+        env:
+          DOWNLOADS: ${{ vars.UPDATER_DOWNLOADS || format('https://github.com/{0}/releases/download', github.repository) }}
+        run: |
+          mkdir "$RUNNER_TEMP/update"
+          # checkout leaves an annotated tag without its message
+          git fetch -f origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          cp src-tauri/target/release/bundle/macos/*.app.tar.gz "$RUNNER_TEMP/update/Desk.app.tar.gz"
+          jq -n --arg version "$(jq -r .version src-tauri/tauri.conf.json)" \
+            --arg notes "$(git tag -l --format='%(contents:subject)%0a%(contents:body)' "$GITHUB_REF_NAME")" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg url "$DOWNLOADS/$GITHUB_REF_NAME/Desk.app.tar.gz" \
+            --rawfile signature src-tauri/target/release/bundle/macos/*.app.tar.gz.sig \
+            '{version: $version, notes: $notes, pub_date: $date,
+              platforms: {"darwin-aarch64": {url: $url, signature: ($signature | rtrimstr("\n"))}}}' > "$RUNNER_TEMP/update/latest.json"
+      - run: |
+          FILES=(src-tauri/target/release/bundle/dmg/*.dmg)
+          [ -d "$RUNNER_TEMP/update" ] && FILES+=("$RUNNER_TEMP"/update/*)
+          gh release create "$GITHUB_REF_NAME" "${FILES[@]}" --draft --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

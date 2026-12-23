@@ -29,10 +29,10 @@ test("bps sign: premium positive, discount negative", () => {
 
 test("own venues price both legs from their ticker, others from one CoinGecko row", () => {
   const rows = basisRows(
-    [cg("pacifica", 200, 150, { fundingApr: 0.3 }), cg("hyperliquid", 101, 100), cg("bybit", 101)],
+    [cg("pacifica", 200, 150, { fundingApr: 0.3 }), cg("okx", 101, 100), cg("bybit", 101)],
     [{ venue: "pacifica", symbol: "SOL", ticker: ticker(100.5, 100) }],
   );
-  expect(rows.map((r) => r.exchange)).toEqual(["pacifica", "hyperliquid", "bybit"]);
+  expect(rows.map((r) => r.exchange)).toEqual(["pacifica", "okx", "bybit"]);
   expect(rows[0].basisBps).toBeCloseTo(50);
   expect(rows[0].fundingApr).toBe(0.3);
   expect(rows[1].basisBps).toBeCloseTo(100);
@@ -46,9 +46,9 @@ test("own venue without its ticker is skipped, not filled from CoinGecko", () =>
 });
 
 test("on-chain basis vs Solana spot; none without spot", () => {
-  const [row] = basisRows([cg("hyperliquid", 202, 200)], [], 200);
+  const [row] = basisRows([cg("okx", 202, 200)], [], 200);
   expect(row.onchainBps).toBeCloseTo(100);
-  expect(basisRows([cg("hyperliquid", 202, 200)], [])[0].onchainBps).toBeUndefined();
+  expect(basisRows([cg("okx", 202, 200)], [])[0].onchainBps).toBeUndefined();
 });
 
 test("base symbol strips quote suffixes, keeps multiplier contracts apart", () => {

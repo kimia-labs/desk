@@ -80,7 +80,7 @@ function Item({ market, ticker, onSelect, hidden }: ItemProps) {
     >
       <CoinIcon symbol={market.symbol} size={14} />
       <span className="font-medium">{market.symbol}</span>
-      <span className="font-mono tabular-nums">{ticker ? formatNumber(ticker.last, market.decimals) : "—"}</span>
+      <span className="tabular-nums">{ticker ? formatNumber(ticker.last, market.decimals) : "—"}</span>
       {ticker && <ChangeText value={ticker.change24h} className="tabular-nums" />}
     </button>
   );

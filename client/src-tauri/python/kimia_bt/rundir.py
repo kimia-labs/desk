@@ -54,6 +54,8 @@ class Run:
     dir: Path
     spec: Spec
     markets: list[MarketData]  # in spec order; markets[0] is the traded one
+    # Paper/live only (unix s): bars before this one warm the strategy up and place no orders.
+    live_from: int | None = None
 
     @property
     def strategy_path(self) -> Path:
@@ -77,7 +79,7 @@ def load(run_dir: Path) -> Run:
         slippage_bps=float(s["slippageBps"]),
     )
     markets = [_market(run_dir, m) for m in raw["markets"]]
-    return Run(dir=run_dir, spec=spec, markets=markets)
+    return Run(dir=run_dir, spec=spec, markets=markets, live_from=raw.get("liveFrom"))
 
 
 def _market(run_dir: Path, m: dict) -> MarketData:

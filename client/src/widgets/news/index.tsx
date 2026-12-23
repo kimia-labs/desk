@@ -1,3 +1,4 @@
+import { CoinGeckoLogo } from "@/components/CoinGecko";
 import { useState } from "react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { source } from "@/data/source";
@@ -80,13 +81,13 @@ function NewsRow({ item, unread, now, onOpen }: { item: NewsItem; unread: boolea
           aria-hidden
           className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-panel-2 text-[11px] font-semibold"
         >
-          {item.source[0]}
+          {item.source === "CoinGecko" ? <CoinGeckoLogo size={14} /> : item.source[0]}
         </span>
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="line-clamp-2 text-[12px] leading-snug">{item.title}</span>
           <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <span>{item.source}</span>
-            <span className="font-mono">{formatTimeAgo(item.publishedAt, now)}</span>
+            <span className="tabular-nums">{formatTimeAgo(item.publishedAt, now)}</span>
             {item.coins.map((c) => (
               <span key={c} className="rounded-sm bg-panel-2 px-1 text-foreground">
                 {c}

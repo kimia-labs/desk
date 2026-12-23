@@ -5,9 +5,14 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useSubs } from "@/data/connect";
 import { formatNumber } from "@/lib/format";
-import { closePosition, placeLimitAtBest, reversePosition } from "@/lib/tradeActions";
+import { asksFirst, closePosition, placeLimitAtBest, reversePosition } from "@/lib/tradeActions";
 import type { Position } from "@/model";
 import { marketById, useMarket } from "@/store/market";
+import type { LinkColor } from "@/store/boards";
+import { ExitsDialog } from "./ExitsDialog";
+import { addToPosition } from "./openMarket";
+import { MarginDialog } from "./MarginDialog";
+import { canTakeOut } from "./isolatedMargin";
 
 /** Reduce-only partial closes sent without a dialog; 100% is the caller's Close dialog. */
 const PARTIAL_FRACTIONS = [0.25, 0.5];
@@ -16,10 +21,12 @@ const DEFAULT_DECIMALS = 2;
 const marketIdOf = (p: Position) => `${p.venue}:${p.symbol}`;
 const sizeText = (size: number) => formatNumber(size, size < 1 ? 4 : 2);
 
-/** 25 / 50% close, the Close button (children), and a menu with Limit @ best and Reverse. */
-export function PerpActions({ position, children }: { position: Position; children: ReactNode }) {
+/** Add (opens the ticket), 25 / 50% close, the Close button (children), and a menu with Limit @ best and Reverse. */
+export function PerpActions({ position, link, children }: { position: Position; link: LinkColor; children: ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [reversing, setReversing] = useState(false);
+  const [exiting, setExiting] = useState(false);
+  const [isMargin, setMargin] = useState(false);
   const name = marketById(marketIdOf(position))?.name ?? position.symbol;
   const opposite = position.side === "long" ? "short" : "long";
   const size = sizeText(position.size);
@@ -35,6 +42,9 @@ export function PerpActions({ position, children }: { position: Position; childr
 
   return (
     <span className="inline-flex items-center gap-1">
+      <Button size="xs" variant="ghost" aria-label={`Add to ${name} ${position.side}`} onClick={() => addToPosition(position, link)}>
+        Add
+      </Button>
       {PARTIAL_FRACTIONS.map((fraction) => (
         <Button
           key={fraction}
@@ -56,14 +66,19 @@ export function PerpActions({ position, children }: { position: Position; childr
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="end"
+          className="w-auto whitespace-nowrap"
           onCloseAutoFocus={(e) => {
-            if (reversing) e.preventDefault();
+            if (reversing || exiting || isMargin) e.preventDefault();
           }}
         >
           <LimitAtBestItem position={position} onPick={(price) => void run(() => placeLimitAtBest(position, price))} />
-          <DropdownMenuItem onSelect={() => setReversing(true)}>Reverse</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => setExiting(true)}>Targets and trailing stop</DropdownMenuItem>
+          {position.marginMode === "isolated" && <DropdownMenuItem onSelect={() => setMargin(true)}>{canTakeOut(position.venue) ? "Add or remove margin" : "Add margin"}</DropdownMenuItem>}
+          <DropdownMenuItem onSelect={() => (asksFirst(position) ? setReversing(true) : void run(() => reversePosition(position)))}>Reverse</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {isMargin && <MarginDialog position={position} onClose={() => setMargin(false)} />}
+      <ExitsDialog position={position} open={exiting} onOpenChange={setExiting} />
       <ConfirmDialog
         open={reversing}
         onOpenChange={setReversing}
@@ -88,7 +103,7 @@ function LimitAtBestItem({ position, onPick }: { position: Position; onPick: (pr
   return (
     <DropdownMenuItem disabled={best === undefined} onSelect={() => best !== undefined && onPick(best)}>
       Limit @ best {isLong ? "ask" : "bid"}
-      {best === undefined ? null : <span className="ml-auto font-mono tabular-nums text-muted-foreground">{formatNumber(best, decimals)}</span>}
+      {best === undefined ? null : <span className="ml-auto tabular-nums text-muted-foreground">{formatNumber(best, decimals)}</span>}
     </DropdownMenuItem>
   );
 }

@@ -3,7 +3,8 @@ import { motion } from "motion/react";
 import { IconFingerprint } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { createBlankBoard, createDefaultBoard } from "@/board/defaultBoard";
+import { createBlankBoard } from "@/board/defaultBoard";
+import { seedFirstBoard } from "@/board/presets";
 import { isDesktopSource, source } from "@/data/source";
 import { useAccount } from "@/store/account";
 import { useBoards } from "@/store/boards";
@@ -33,8 +34,8 @@ export function Onboarding() {
   };
 
   const pickBoard = (kind: "default" | "blank") => {
-    const { boards, addBoard } = useBoards.getState();
-    if (kind === "blank" || boards.length === 0) addBoard(kind === "blank" ? createBlankBoard("My board") : createDefaultBoard());
+    if (kind === "blank") useBoards.getState().addBoard(createBlankBoard("My board"));
+    else seedFirstBoard();
     finish();
   };
 
@@ -43,12 +44,21 @@ export function Onboarding() {
 
   return (
     <Dialog open={!onboarded} onOpenChange={(o) => !o && leave()}>
-      <DialogContent className="sm:max-w-md" onInteractOutside={(e) => e.preventDefault()}>
+      {/* fixed top: a centred dialog would move the Create / Import / Watch-only buttons with each form's height */}
+      <DialogContent
+        className="top-[max(1.5rem,calc(50vh-19rem))] max-h-[calc(100vh-3rem)] translate-y-0 overflow-y-auto sm:max-w-md"
+        onInteractOutside={(e) => e.preventDefault()}
+        onOpenAutoFocus={(e) => {
+          // the dialog itself, not its first button
+          e.preventDefault();
+          (e.currentTarget as HTMLElement).focus();
+        }}
+      >
         <DialogHeader>
-          <p className="font-mono text-[11px] text-muted-foreground">
+          <p className="tabular-nums text-[11px] text-muted-foreground">
             Step {step + 1} of {STEPS.length} · {STEPS[step]}
           </p>
-          <DialogTitle className="font-serif text-[28px] font-normal">
+          <DialogTitle className="text-[28px] font-medium tracking-[-0.025em]">
             {step === 0 && "Welcome to Desk"}
             {step === 1 && "Enable Touch ID"}
             {step === 2 && "Pick your board"}
@@ -71,7 +81,7 @@ export function Onboarding() {
         {step === 1 && (
           <div className="flex flex-col items-center gap-4 py-2">
             <IconFingerprint className="h-14 w-14 text-up" aria-hidden />
-            <Button className="w-full" onClick={rust ? () => setStep(2) : enableTouchId}>{rust ? "Continue" : "Enable Touch ID"}</Button>
+            <Button size="cta" onClick={rust ? () => setStep(2) : enableTouchId}>{rust ? "Continue" : "Enable Touch ID"}</Button>
           </div>
         )}
         {step === 2 && (

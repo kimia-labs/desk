@@ -1,46 +1,22 @@
-import { useCallback, useEffect, useState } from "react";
-import { VenueLogo } from "@/components/market";
+import { ExportCsvButton } from "@/components/ExportCsvButton";
+import { MarketName } from "@/components/MarketName";
+import { FILL_LIMIT_NOTE, FILL_VENUES, useFills } from "@/lib/fills";
 import { formatNumber, formatSignedUsd, formatTimeAgo, formatUsd } from "@/lib/format";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Fill, type Venue } from "@/model";
+import { VENUE_LABEL } from "@/model";
 import { WalletGate, WidgetEmpty, WidgetError, WidgetLoading } from "@/board/WidgetStates";
-import { source, toErrorDto } from "@/data/source";
+import { journalRows } from "@/store/journal";
 import { VENUES, marketById } from "@/store/market";
 import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
 
-// shortcut: only Pacifica has a fills source, add venues as crates grow history endpoints
-export const FILL_VENUES: Venue[] = ["pacifica"];
-const POLL_MS = 30_000;
 const UNSUPPORTED = VENUES.filter((v) => !FILL_VENUES.includes(v)).map((v) => VENUE_LABEL[v]);
 
 const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
 const td = "px-2 whitespace-nowrap";
 const row = "h-[var(--row-h)]";
-const num = "font-mono tabular-nums";
-
-/** Own fills across FILL_VENUES, newest first, polled. */
-export function useFills() {
-  const [fills, setFills] = useState<Fill[]>();
-  const [error, setError] = useState<string>();
-
-  const load = useCallback(() => {
-    Promise.all(FILL_VENUES.map((v) => source.fills(v)))
-      .then((all) => {
-        setFills(all.flat().sort((a, b) => b.at - a.at));
-        setError(undefined);
-      })
-      .catch((e) => setError(toErrorDto(e).message));
-  }, []);
-
-  useEffect(() => {
-    load();
-    const t = setInterval(load, POLL_MS);
-    return () => clearInterval(t);
-  }, [load]);
-  return { fills, error, load };
-}
+const num = "tabular-nums";
 
 function openJournal() {
   useUi.getState().set({ view: "portfolio" });
@@ -49,17 +25,23 @@ function openJournal() {
 
 function Fills() {
   const now = useNow();
-  const { fills, error, load } = useFills();
+  const { fills, loaded, error, load } = useFills();
 
-  if (error && !fills) return <WidgetError message={`Fills unavailable: ${error}`} onRetry={load} />;
+  if (error && !fills) return <WidgetError message={error} onRetry={load} />;
   if (!fills) return <WidgetLoading />;
   const note = (
-    <p className="flex px-2 pt-2 text-[11px] text-muted-foreground">
-      {UNSUPPORTED.join(", ")}: fills not supported yet.
-      <button type="button" onClick={openJournal} className="ml-auto text-foreground hover:underline">
-        Journal
-      </button>
-    </p>
+    <div className="flex items-start gap-2 px-2 pt-2 text-[11px] text-muted-foreground">
+      <p>
+        {error && <span role="status" className="text-neg">{error}. </span>}
+        {FILL_LIMIT_NOTE} {UNSUPPORTED.join(", ")}: fills not supported yet.
+      </p>
+      <div className="ml-auto flex shrink-0 items-center gap-2">
+        <ExportCsvButton name="fills" rows={journalRows(fills, [], loaded)} />
+        <button type="button" onClick={openJournal} className="text-foreground hover:underline">
+          Journal
+        </button>
+      </div>
+    </div>
   );
   if (fills.length === 0)
     return (
@@ -93,9 +75,7 @@ function Fills() {
                   {formatTimeAgo(f.at, now)}
                 </td>
                 <td className={cn(td, "font-medium")}>
-                  <span className="inline-flex items-center gap-1.5">
-                    <VenueLogo venue={f.venue} /> {market?.name ?? f.symbol}
-                  </span>
+                  <MarketName venue={f.venue} symbol={f.symbol} />
                 </td>
                 <td className={cn(td, "capitalize", f.side === "buy" ? "text-pos" : "text-neg")}>{f.side}</td>
                 <td className={cn(td, num)}>{formatNumber(f.price, market?.decimals ?? 2)}</td>
@@ -109,7 +89,7 @@ function Fills() {
         <tfoot className="border-t border-line">
           <tr className={row}>
             <th scope="row" colSpan={6} className={cn(th, "font-medium")}>
-              Realized PnL
+              Realized PnL after fees
             </th>
             <td className={cn(td, num, realized >= 0 ? "text-pos" : "text-neg")}>{formatSignedUsd(realized)}</td>
           </tr>
@@ -128,7 +108,7 @@ const fills: WidgetModule<Record<string, never>> = {
   defaultConfig: {},
   defaultSize: { w: 8, h: 6 },
   minSize: { w: 4, h: 4 },
-  Settings: () => <p className="text-[12px] text-muted-foreground">Your last 100 fills per venue with realized PnL.</p>,
+  Settings: () => <p className="text-[12px] text-muted-foreground">Your fills with realized PnL. {FILL_LIMIT_NOTE}</p>,
   View: () => (
     <WalletGate action="see your fills">
       <Fills />

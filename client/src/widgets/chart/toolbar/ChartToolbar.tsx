@@ -9,7 +9,6 @@ import {
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
@@ -18,7 +17,8 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { cn } from "@/lib/utils";
-import { INDICATORS, QUICK_TIMEFRAMES, type ChartConfig, type ChartType, type ConfigPatch } from "../chartConfig";
+import { QUICK_TIMEFRAMES, type ChartConfig, type ChartType, type ConfigPatch } from "../chartConfig";
+import { IndicatorsMenu } from "./IndicatorsMenu";
 import type { Fullscreen } from "./useFullscreen";
 
 export type ChartTab = "chart" | "funding";
@@ -104,6 +104,18 @@ function ChartControls({ config, update, isPerp, timeframes }: ControlProps) {
           </ToggleGroupItem>
         </ToggleGroup>
       )}
+      {isPerp && (
+        <Button
+          variant="ghost"
+          size="xs"
+          aria-pressed={config.zones ?? false}
+          title="Profit and loss zones for open positions, and a trend ribbon"
+          className={cn("rounded-chip text-[11px]", config.zones ? "bg-panel-2" : "text-muted-foreground")}
+          onClick={() => update({ zones: !config.zones })}
+        >
+          Zones
+        </Button>
+      )}
       <IndicatorsMenu selected={config.indicators} onChange={(indicators) => update({ indicators })} />
     </>
   );
@@ -139,30 +151,5 @@ function IntervalPicker({ value, options, onChange }: { value: string; options: 
         </DropdownMenuContent>
       </DropdownMenu>
     </>
-  );
-}
-
-function IndicatorsMenu({ selected, onChange }: { selected: string[]; onChange: (ids: string[]) => void }) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="xs" className="rounded-chip text-[11px]">
-          Indicators{selected.length > 0 && ` · ${selected.length}`}
-          <IconChevronDown aria-hidden />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start">
-        {INDICATORS.map((i) => (
-          <DropdownMenuCheckboxItem
-            key={i.id}
-            checked={selected.includes(i.id)}
-            onSelect={(e) => e.preventDefault()}
-            onCheckedChange={(on) => onChange(on ? [...selected, i.id] : selected.filter((x) => x !== i.id))}
-          >
-            {i.label}
-          </DropdownMenuCheckboxItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
   );
 }

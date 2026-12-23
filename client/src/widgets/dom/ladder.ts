@@ -33,11 +33,16 @@ function midBucket(bestBid: number | undefined, bestAsk: number | undefined) {
   return Math.round((bestBid + bestAsk) / 2);
 }
 
+/** Top and bottom price buckets kept in place while the pointer is over the ladder. */
+export type HeldRange = { top: number; bottom: number; step: number };
+export const rangeOf = (rows: DomRow[], step: number): HeldRange => ({ top: bucketOf(rows[0].price, step), bottom: bucketOf(rows[rows.length - 1].price, step), step });
+
 /**
  * Every `step` price from the deepest ask down to the deepest bid, capped around mid.
  * Levels must already be grouped to `step` (orderbook `groupLevels`), best first.
+ * `held` keeps the rows where they are, so a click lands on the price it was aimed at; sizes stay live.
  */
-export function buildLadder(bids: BookLevel[], asks: BookLevel[], step: number): Ladder {
+export function buildLadder(bids: BookLevel[], asks: BookLevel[], step: number, held?: HeldRange | null): Ladder {
   const bestBid = bids[0] && bucketOf(bids[0].price, step);
   const bestAsk = asks[0] && bucketOf(asks[0].price, step);
   const mid = midBucket(bestBid, bestAsk);
@@ -45,8 +50,9 @@ export function buildLadder(bids: BookLevel[], asks: BookLevel[], step: number):
 
   const deepestAsk = asks.length ? bucketOf(asks[asks.length - 1].price, step) : mid;
   const deepestBid = bids.length ? bucketOf(bids[bids.length - 1].price, step) : mid;
-  const top = Math.max(mid, Math.min(deepestAsk, mid + MAX_ROWS_EACH_SIDE));
-  const bottom = Math.min(mid, Math.max(deepestBid, mid - MAX_ROWS_EACH_SIDE));
+  const range = held?.step === step ? held : undefined;
+  const top = range?.top ?? Math.max(mid, Math.min(deepestAsk, mid + MAX_ROWS_EACH_SIDE));
+  const bottom = range?.bottom ?? Math.min(mid, Math.max(deepestBid, mid - MAX_ROWS_EACH_SIDE));
   const bidSizes = sizesByBucket(bids, step);
   const askSizes = sizesByBucket(asks, step);
 

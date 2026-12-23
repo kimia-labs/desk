@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { Market, OpenOrder, Position } from "@/model";
-import { describeOrder, lotSize, ownOrders, perpPosition, signedSize, toRequest } from "./actions";
+import { DEFAULT_DOM_CONFIG, lotsFor, withDefaults } from "./config";
+import { describeOrder, lotSize, minOrder, ownOrders, perpPosition, signedSize, toRequest } from "./actions";
 
 const market: Market = { id: "phoenix:SOL", venue: "phoenix", kind: "perp", symbol: "SOL", name: "SOL-PERP", decimals: 2, tick: 0.01, lot: 0.1, isolatedOnly: false };
 
@@ -12,7 +13,7 @@ const order = (p: Partial<OpenOrder>): OpenOrder => ({
   size: 1,
   status: "open",
   orderType: "limit",
-  venueOrderId: "x",
+  venueOrderId: "x", reduceOnly: false,
   ...p,
 });
 
@@ -38,6 +39,7 @@ test("ownOrders keeps priced, cancellable orders on this market", () => {
     order({ venueOrderId: "b", venue: "pacifica" }),
     order({ venueOrderId: "c", status: "pending" }),
     order({ venueOrderId: "d", orderType: "stop_market", triggerPrice: 90, price: undefined }),
+    order({ venueOrderId: "e", orderType: "stop_limit", triggerPrice: 151, price: 152 }),
   ];
   expect(ownOrders(orders, market).map((o) => o.venueOrderId)).toEqual(["a"]);
 });
@@ -46,4 +48,20 @@ test("perp position signed size", () => {
   const short: Position = { venue: "phoenix", kind: "perp", symbol: "SOL", side: "short", size: 8, entry: 1, mark: 1, uPnl: 0, margin: 1, equityUsd: 0 };
   expect(signedSize(perpPosition([short], market))).toBe(-8);
   expect(signedSize(undefined)).toBe(0);
+});
+
+test("lots belong to one market, and start at the smallest size it takes", () => {
+  const btc: Market = { ...market, id: "pacifica:BTC", venue: "pacifica", symbol: "BTC", lot: 0.00001 };
+  expect(lotsFor(DEFAULT_DOM_CONFIG, market)).toEqual({ lots: 1, multiplier: 0.1 });
+  const typed = withDefaults({ sizes: { [market.id]: { lots: 10, multiplier: 1 } } });
+  expect(lotsFor(typed, market)).toEqual({ lots: 10, multiplier: 1 });
+  expect(lotsFor(typed, btc)).toEqual({ lots: 1, multiplier: 0.00001 });
+  // boards saved with one size for every market
+  expect(lotsFor(withDefaults({ lots: 5, multiplier: 1 } as object), btc)).toEqual({ lots: 1, multiplier: 0.00001 });
+});
+
+test("the approval text has the size that is sent; the dollar minimum counts", () => {
+  const btc = { ...market, symbol: "BTC", lot: 0.00001, minNotionalUsd: 10 };
+  expect(describeOrder({ side: "buy", size: 0.00012, post: false, reduce: false }, btc)).toStartWith("Market buy 0.00012 BTC");
+  expect(minOrder(btc, 97_000)).toBe(0.00011);
 });

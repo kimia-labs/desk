@@ -1,7 +1,9 @@
 //! Fake venue + paused tokio clock. No network.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -173,7 +175,10 @@ fn rules_from_market_are_exact() {
 
 // ---------- fakes ----------
 
-struct FakeSigner;
+#[derive(Default)]
+struct FakeSigner {
+    locked: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait]
 impl Signer for FakeSigner {
@@ -182,6 +187,9 @@ impl Signer for FakeSigner {
     }
     async fn sign(&self, _: &[u8], _: SignPurpose) -> Result<Signature> {
         Ok(Signature([0; 64]))
+    }
+    fn is_locked(&self) -> bool {
+        self.locked.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -201,11 +209,38 @@ struct FakeVenue {
     market_answers: Mutex<VecDeque<OrderStatus>>,
     /// Scripted `order_status` answers; default: `Ok(None)`.
     statuses: Mutex<VecDeque<OrderResult>>,
+    /// `order_status` can't tell this many times first.
+    status_errors: Mutex<usize>,
+    /// Refusals of market orders, answered first.
+    market_refusals: Mutex<VecDeque<Error>>,
+    fills: Mutex<Option<Vec<Fill>>>,
     /// Scripted cancel refusals; default: cancelled.
     cancel_refusals: Mutex<VecDeque<Error>>,
     /// Open orders `account()` reports; None: the read fails.
     book_orders: Mutex<Option<Vec<(String, f64)>>>,
     batches: Mutex<usize>,
+    /// Open position `account()` reports, with its stop-loss.
+    held: Mutex<Option<Position>>,
+    /// Stops set, in order; `stop_refusals` are answered first.
+    stops: Mutex<Vec<Decimal>>,
+    stop_refusals: Mutex<VecDeque<Error>>,
+    /// What `book()` answers; default 100.
+    px: Mutex<Option<f64>>,
+    /// A stop still listed after the position closed; a cancel removes it.
+    leftover: Mutex<Option<OpenOrder>>,
+}
+
+fn book(bid: f64, ask: f64) -> Book {
+    let lv = |price| Level {
+        price,
+        size: 1.0,
+        venue: VenueId::Pacifica,
+    };
+    Book {
+        bids: vec![lv(bid)],
+        asks: vec![lv(ask)],
+        updated_at: 0,
+    }
 }
 
 fn open_order(id: &str, size: f64) -> OpenOrder {
@@ -219,6 +254,8 @@ fn open_order(id: &str, size: f64) -> OpenOrder {
         status: OrderStatus::Open,
         order_type: OpenOrderType::Limit,
         trigger_price: None,
+        reduce_only: false,
+        terms: None,
         venue_order_id: id.into(),
         client_id: None,
         created_at: None,
@@ -236,6 +273,37 @@ fn account_with(orders: &[(String, f64)]) -> VenueAccount {
         collateral_usd: None,
         available_usd: None,
         margin_used_usd: None,
+        balances: vec![],
+        pools: vec![],
+        twaps: vec![],
+    }
+}
+
+fn position(side: Side, stop_loss: Option<f64>) -> Position {
+    Position {
+        venue: VenueId::Pacifica,
+        kind: MarketKind::Perp,
+        symbol: "SOL".into(),
+        side,
+        size: 1.0,
+        entry: 100.0,
+        mark: 100.0,
+        u_pnl: 0.0,
+        margin: 10.0,
+        liq_px: None,
+        equity_usd: 10.0,
+        claimable: None,
+        position_pubkey: None,
+        take_profit: None,
+        stop_loss,
+        margin_mode: None,
+    }
+}
+
+fn account_holding(p: Option<Position>) -> VenueAccount {
+    VenueAccount {
+        positions: p.into_iter().collect(),
+        ..account_with(&[])
     }
 }
 
@@ -252,6 +320,13 @@ fn result(client_id: &str, status: OrderStatus, filled: f64) -> OrderResult {
 }
 
 impl FakeVenue {
+    /// What `order_status` says next.
+    fn says(&self, status: OrderStatus, filled: f64) {
+        self.statuses
+            .lock()
+            .unwrap()
+            .push_back(result("c", status, filled));
+    }
     fn sent(&self) -> Vec<Sent> {
         self.sent.lock().unwrap().clone()
     }
@@ -284,14 +359,22 @@ impl Venue for FakeVenue {
         Ok(vec![])
     }
     async fn book(&self, _: &str) -> Result<Book> {
-        Err(Error::Other("no".into()))
+        let px = self.px.lock().unwrap().unwrap_or(100.0);
+        Ok(book(px, px))
     }
     async fn candles(&self, _: &str, _: &str, _: i64, _: i64) -> Result<Vec<Candle>> {
         Ok(vec![])
     }
     async fn account(&self, _: &Pubkey) -> Result<VenueAccount> {
+        if let Some(p) = &*self.held.lock().unwrap() {
+            return Ok(account_holding(Some(p.clone())));
+        }
         match &*self.book_orders.lock().unwrap() {
-            Some(orders) => Ok(account_with(orders)),
+            Some(orders) => {
+                let mut a = account_with(orders);
+                a.open_orders.extend(self.leftover.lock().unwrap().clone());
+                Ok(a)
+            }
             None => Err(Error::Other("no".into())),
         }
     }
@@ -313,6 +396,11 @@ impl Venue for FakeVenue {
             s.len()
         };
         let qty = base(&req.size);
+        if matches!(req.kind, OrderKind::Market { .. })
+            && let Some(e) = self.market_refusals.lock().unwrap().pop_front()
+        {
+            return Err(e);
+        }
         if matches!(req.kind, OrderKind::Market { .. })
             && let Some(st) = self.market_answers.lock().unwrap().pop_front()
         {
@@ -365,11 +453,43 @@ impl Venue for FakeVenue {
         self.cancels.lock().unwrap().push(id.into());
         match self.cancel_refusals.lock().unwrap().pop_front() {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => {
+                self.leftover
+                    .lock()
+                    .unwrap()
+                    .take_if(|o| o.venue_order_id == id);
+                Ok(())
+            }
         }
     }
+    async fn set_position_tpsl(
+        &self,
+        _: &str,
+        _: Side,
+        _: Option<&TpSl>,
+        stop: Option<&TpSl>,
+        _: &dyn Signer,
+    ) -> Result<()> {
+        if let Some(e) = self.stop_refusals.lock().unwrap().pop_front() {
+            return Err(e);
+        }
+        let px = stop.unwrap().trigger_price;
+        self.stops.lock().unwrap().push(px);
+        if let Some(p) = &mut *self.held.lock().unwrap() {
+            p.stop_loss = px.to_string().parse().ok();
+        }
+        Ok(())
+    }
     async fn order_status(&self, _: &Pubkey, _: &str) -> Result<Option<OrderResult>> {
+        let mut errors = self.status_errors.lock().unwrap();
+        if *errors > 0 {
+            *errors -= 1;
+            return Err(Error::Unknown("can't tell".into()));
+        }
         Ok(self.statuses.lock().unwrap().pop_front())
+    }
+    async fn fills(&self, _: &Pubkey) -> Result<Vec<Fill>> {
+        (self.fills.lock().unwrap().clone()).ok_or_else(|| Error::Other("no history".into()))
     }
 }
 
@@ -377,6 +497,7 @@ struct Rig {
     runner: Runner,
     changes: mpsc::UnboundedReceiver<AlgoState>,
     venue: Arc<FakeVenue>,
+    signer: Arc<FakeSigner>,
 }
 
 fn rules() -> MarketRules {
@@ -393,6 +514,7 @@ fn rig() -> Rig {
         runner,
         changes,
         venue: Arc::default(),
+        signer: Arc::default(),
     }
 }
 
@@ -400,7 +522,7 @@ impl Rig {
     fn exec(&self) -> Exec {
         Exec {
             venue: self.venue.clone(),
-            signer: Arc::new(FakeSigner),
+            signer: self.signer.clone(),
             owner: Pubkey([1; 32]),
             rules: rules(),
         }
@@ -415,21 +537,19 @@ impl Rig {
             reduce_only: false,
             kind,
         };
-        self.runner.start(spec, self.exec()).unwrap()
+        // Only a trail waits for the venue here.
+        let start = std::pin::pin!(self.runner.start(spec, self.exec()));
+        match start.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(s) => s.unwrap(),
+            Poll::Pending => panic!("start must not wait"),
+        }
     }
 
     fn quote(&self, bid: f64, ask: f64) {
-        let lv = |price| Level {
-            price,
-            size: 1.0,
-            venue: VenueId::Pacifica,
-        };
-        let book = Book {
-            bids: vec![lv(bid)],
-            asks: vec![lv(ask)],
-            updated_at: 0,
-        };
-        self.runner.feeds().book(VenueId::Pacifica, "SOL", &book);
+        *self.venue.px.lock().unwrap() = Some(bid);
+        self.runner
+            .feeds()
+            .book(VenueId::Pacifica, "SOL", &book(bid, ask));
     }
 
     fn open_orders(&self, orders: &[(&str, f64)]) {
@@ -564,6 +684,7 @@ async fn chase_requotes_on_a_tick_move_and_ends_on_fill() {
     r.open_orders(&[(&vid, 0.4)]);
     let s = r.until(|s| s.filled == d("0.6")).await;
     assert_eq!(s.avg_price, Some(100.2));
+    r.venue.says(OrderStatus::Filled, 1.0);
     r.open_orders(&[]);
     let end = r.ended().await;
     assert_eq!(end.status, AlgoStatus::Done, "{end:?}");
@@ -617,11 +738,11 @@ async fn chase_times_out() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn chase_fails_without_a_book() {
+async fn chase_pauses_without_a_book() {
     let mut r = rig();
     r.start(OrderSide::Buy, "1", chase());
     let end = r.ended().await;
-    assert_eq!(end.status, AlgoStatus::Failed);
+    assert_eq!(end.status, AlgoStatus::Paused);
     assert!(end.message.unwrap().contains("no live order book"));
     assert!(r.venue.sent().is_empty());
 }
@@ -669,12 +790,15 @@ async fn pause_cancels_and_resume_continues() {
     tokio::time::sleep(Duration::from_secs(3600)).await;
     assert_eq!(r.venue.sent().len(), 1, "nothing trades while paused");
 
-    r.runner.resume(&id, r.exec()).unwrap();
+    r.runner.resume(&id, r.exec()).await.unwrap();
     let end = r.ended().await;
     assert_eq!(end.status, AlgoStatus::Done);
     assert_eq!(end.filled, d("1"));
     assert_eq!(r.venue.sent().len(), 4);
-    assert!(r.runner.resume(&id, r.exec()).is_err(), "done is final");
+    assert!(
+        r.runner.resume(&id, r.exec()).await.is_err(),
+        "done is final"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -700,8 +824,9 @@ async fn restored_algos_come_back_paused_and_resume_by_hand() {
     // Resume adopts the order that was resting; it is reported gone from the book: filled.
     fresh.quote(100.0, 100.5);
     fresh.open_orders(&[("v1", 1.0)]);
-    fresh.runner.resume(&saved.id, fresh.exec()).unwrap();
+    fresh.runner.resume(&saved.id, fresh.exec()).await.unwrap();
     settle().await;
+    fresh.venue.says(OrderStatus::Filled, 1.0);
     fresh.open_orders(&[]);
     let end = fresh.ended().await;
     assert_eq!(end.status, AlgoStatus::Done);
@@ -730,6 +855,7 @@ async fn cancelling_a_restored_algo_flags_its_resting_order() {
         size: d("1"),
         filled: Decimal::ZERO,
         seen: true,
+        placed_at: 0,
     });
     r.runner.restore(vec![s]);
     r.runner.cancel("a1").unwrap();
@@ -773,6 +899,9 @@ async fn scale_side_places_a_fixed_post_only_ladder_below_the_bid() {
     let all: Vec<(&str, f64)> = ["v1", "v2", "v3", "v4"].map(|v| (v, 0.25)).to_vec();
     r.open_orders(&all);
     settle().await;
+    for _ in 0..4 {
+        r.venue.says(OrderStatus::Filled, 0.25);
+    }
     r.open_orders(&[]);
     let end = r.ended().await;
     assert_eq!(end.status, AlgoStatus::Done);
@@ -945,7 +1074,7 @@ async fn disconnect_clears_cached_quotes() {
     r.runner.feeds().clear_venue(VenueId::Pacifica);
     r.start(OrderSide::Buy, "1", chase());
     let end = r.ended().await;
-    assert_eq!(end.status, AlgoStatus::Failed);
+    assert_eq!(end.status, AlgoStatus::Paused);
     assert!(r.venue.sent().is_empty());
 }
 
@@ -989,7 +1118,7 @@ async fn refused_cancel_of_a_gone_order_counts_it_filled() {
             code: "not_found".into(),
             message: "gone".into(),
         });
-    *r.venue.book_orders.lock().unwrap() = Some(vec![]);
+    r.venue.says(OrderStatus::Filled, 1.0);
     r.runner.cancel(&id).unwrap();
     let end = r.ended().await;
     assert_eq!(end.status, AlgoStatus::Cancelled);
@@ -1003,7 +1132,7 @@ async fn cancelling_scale_side_pulls_the_whole_ladder() {
     r.quote(100.0, 100.5);
     let id = r.start(OrderSide::Buy, "1", scale_side()).id;
     r.until(|s| s.ladder.len() == 4).await;
-    r.open_orders(&[("v1", 0.1)]);
+    r.open_orders(&[("v1", 0.1), ("v2", 0.25), ("v3", 0.25), ("v4", 0.25)]);
     r.until(|s| s.filled == d("0.15")).await;
     r.runner.cancel(&id).unwrap();
     let end = r.ended().await;
@@ -1033,9 +1162,8 @@ async fn concurrent_resumes_start_one_task() {
         let gate = std::sync::Barrier::new(2);
         let ok = std::thread::scope(|s| {
             let go = || {
-                let _rt = h.enter();
                 gate.wait();
-                r.runner.resume(&id, r.exec()).is_ok()
+                h.block_on(r.runner.resume(&id, r.exec())).is_ok()
             };
             let (a, b) = (s.spawn(go), s.spawn(go));
             [a.join().unwrap(), b.join().unwrap()]
@@ -1132,4 +1260,614 @@ fn spec_json_shape() {
             ..
         }
     ));
+}
+
+// ---------- trailing stop ----------
+
+impl Rig {
+    async fn try_trail(&self, side: OrderSide) -> Result<AlgoState> {
+        let spec = AlgoSpec {
+            venue: VenueId::Pacifica,
+            symbol: "SOL".into(),
+            side,
+            size: d("1"),
+            reduce_only: true,
+            kind: AlgoKind::Trail { distance_bps: 100 },
+        };
+        self.runner.start(spec, self.exec()).await
+    }
+
+    fn hold(&self, p: Option<Position>) {
+        if p.is_none() {
+            *self.venue.book_orders.lock().unwrap() = Some(vec![]);
+        }
+        *self.venue.held.lock().unwrap() = p.clone();
+        self.runner.feeds().account(&account_holding(p));
+    }
+
+    fn stops(&self) -> Vec<Decimal> {
+        self.venue.stops.lock().unwrap().clone()
+    }
+
+    /// Long enough for the next stop move to be allowed.
+    async fn price(&self, px: f64) {
+        tokio::time::sleep(exec::TRAIL_EVERY).await;
+        self.quote(px, px);
+        settle().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_only_tightens_and_ends_with_the_position() {
+    let mut r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    r.try_trail(OrderSide::Sell).await.unwrap();
+    settle().await;
+    r.price(100.0).await;
+    r.price(110.0).await;
+    r.price(105.0).await; // a pullback must not loosen it
+    r.price(110.05).await; // below the minimum step
+    assert_eq!(r.stops(), vec![d("99"), d("108.9")]);
+    r.hold(None);
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Done, "{end:?}");
+    assert!(r.venue.sent().is_empty(), "never places an order");
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_follows_a_short_down_and_keeps_a_tighter_stop() {
+    let r = rig();
+    r.hold(Some(position(Side::Short, Some(100.5))));
+    r.try_trail(OrderSide::Buy).await.unwrap();
+    settle().await;
+    r.price(100.0).await; // would be 101, looser than 100.5
+    assert!(r.stops().is_empty());
+    r.price(90.0).await;
+    assert_eq!(r.stops(), vec![d("90.9")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_waits_while_locked_and_catches_up_on_unlock() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    let id = r.try_trail(OrderSide::Sell).await.unwrap().id;
+    settle().await;
+    r.price(100.0).await;
+    r.signer.locked.store(true, Relaxed);
+    for px in [110.0, 111.0, 112.0, 113.0, 114.0, 120.0, 118.0] {
+        r.price(px).await;
+    }
+    assert_eq!(r.stops(), vec![d("99")]);
+    let s = r.runner.get(&id).unwrap();
+    assert_eq!(s.status, AlgoStatus::Running);
+    assert!(s.message.unwrap().contains("locked, stop stays at 99"));
+    r.signer.locked.store(false, Relaxed);
+    r.price(118.0).await;
+    // 118.8 (1% under the 120 high) is above the market: it would close the position at once
+    assert_eq!(r.stops(), vec![d("99"), d("116.8")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_puts_back_a_cancelled_stop_but_trusts_the_venue_over_a_late_stream() {
+    let r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    r.try_trail(OrderSide::Sell).await.unwrap();
+    settle().await;
+    r.price(100.0).await;
+    // the stream still says "no stop", the venue has it
+    r.runner
+        .feeds()
+        .account(&account_holding(Some(position(Side::Long, None))));
+    for _ in 0..5 {
+        r.price(100.0).await;
+    }
+    assert_eq!(r.stops(), vec![d("99")]);
+    r.hold(Some(position(Side::Long, None))); // cancelled by hand
+    for _ in 0..5 {
+        r.price(100.0).await;
+    }
+    assert_eq!(r.stops(), vec![d("99"), d("99")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_needs_a_position_and_is_alone_on_it() {
+    let r = rig();
+    r.hold(None);
+    assert!(r.try_trail(OrderSide::Sell).await.is_err());
+    r.hold(Some(position(Side::Long, None)));
+    r.try_trail(OrderSide::Sell).await.unwrap();
+    assert!(r.try_trail(OrderSide::Sell).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_survives_a_dropped_feed_but_reports_a_refusing_venue() {
+    let mut r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    r.try_trail(OrderSide::Sell).await.unwrap();
+    settle().await;
+    r.runner.feeds().clear_venue(VenueId::Pacifica);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    r.price(100.0).await;
+    assert_eq!(r.stops(), vec![d("99")]);
+    r.venue
+        .stop_refusals
+        .lock()
+        .unwrap()
+        .extend((0..9).map(|_| Error::Other("down".into())));
+    for px in [110.0, 111.0, 112.0, 113.0, 114.0] {
+        r.price(px).await;
+    }
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Failed);
+    assert!(end.message.unwrap().contains("stop stays at 99"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_has_its_stop_on_the_venue_before_it_runs_or_does_not_start() {
+    let r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    let refuse = |e| r.venue.stop_refusals.lock().unwrap().push_back(e);
+    for e in [
+        Error::Other("down".into()),
+        Error::Unknown("timeout".into()),
+        Error::RateLimited { retry_after_ms: 1 },
+    ] {
+        refuse(e);
+        let e = r.try_trail(OrderSide::Sell).await.unwrap_err();
+        assert!(e.to_string().contains("not trailing"), "{e}");
+    }
+    assert!(r.runner.list().is_empty(), "nothing runs unprotected");
+    // no stream, no quote: the stop is there when start returns
+    let s = r.try_trail(OrderSide::Sell).await.unwrap();
+    assert_eq!((s.status, s.stop), (AlgoStatus::Running, Some(d("99"))));
+    assert_eq!(r.stops(), vec![d("99")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_goes_on_when_only_the_stream_lost_the_position() {
+    let r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    let id = r.try_trail(OrderSide::Sell).await.unwrap().id;
+    settle().await;
+    r.runner.feeds().account(&account_holding(None));
+    r.price(110.0).await;
+    assert_eq!(r.runner.get(&id).unwrap().status, AlgoStatus::Running);
+    assert_eq!(r.stops(), vec![d("99"), d("108.9")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_keeps_a_users_tighter_stop_even_when_the_stream_lags() {
+    let r = rig();
+    r.hold(Some(position(Side::Long, Some(99.5))));
+    let s = r.try_trail(OrderSide::Sell).await.unwrap();
+    assert_eq!(s.stop, None, "the user's stop is not the trail's");
+    settle().await;
+    r.price(100.2).await;
+    assert!(r.stops().is_empty());
+    // tightened at the venue, not streamed yet
+    r.venue.held.lock().unwrap().as_mut().unwrap().stop_loss = Some(108.0);
+    r.price(109.0).await; // wants 107.9
+    assert!(r.stops().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_resumes_after_a_restart_with_a_stop_first() {
+    let r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    let id = r.try_trail(OrderSide::Sell).await.unwrap().id;
+    settle().await;
+    r.price(110.0).await;
+    let saved = serde_json::to_string(&r.runner.list()).unwrap();
+
+    let mut fresh = rig();
+    fresh.venue = r.venue.clone();
+    fresh.runner.restore(serde_json::from_str(&saved).unwrap());
+    let s = fresh.runner.get(&id).unwrap();
+    assert_eq!((s.status, s.stop), (AlgoStatus::Paused, Some(d("108.9"))));
+    // the stop was removed by hand and the price fell while Desk was closed
+    fresh.hold(Some(position(Side::Long, None)));
+    fresh.quote(104.0, 104.0);
+    fresh
+        .venue
+        .stop_refusals
+        .lock()
+        .unwrap()
+        .push_back(Error::Other("down".into()));
+    assert!(fresh.runner.resume(&id, fresh.exec()).await.is_err());
+    assert_eq!(fresh.runner.get(&id).unwrap().status, AlgoStatus::Paused);
+    let s = fresh.runner.resume(&id, fresh.exec()).await.unwrap();
+    assert_eq!(s.stop, Some(d("103")), "never above the market");
+    assert_eq!(fresh.stops().last(), Some(&d("103")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn trail_removes_its_own_stop_after_the_position_closed_and_no_other() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let stop_at = |px| OpenOrder {
+        side: OrderSide::Sell,
+        order_type: OpenOrderType::StopMarket,
+        trigger_price: Some(px),
+        reduce_only: true,
+        ..open_order("s1", 0.0)
+    };
+    for (level, cancels) in [(99.0, vec!["s1".to_string()]), (95.0, vec![])] {
+        let mut r = rig();
+        r.hold(Some(position(Side::Long, None)));
+        r.try_trail(OrderSide::Sell).await.unwrap();
+        settle().await;
+        *r.venue.leftover.lock().unwrap() = Some(stop_at(level));
+        r.hold(None);
+        assert_eq!(r.ended().await.status, AlgoStatus::Done);
+        assert_eq!(*r.venue.cancels.lock().unwrap(), cancels);
+    }
+    // locked: no prompt, removed on unlock
+    let mut r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    let id = r.try_trail(OrderSide::Sell).await.unwrap().id;
+    settle().await;
+    *r.venue.leftover.lock().unwrap() = Some(stop_at(99.0));
+    r.signer.locked.store(true, Relaxed);
+    r.hold(None);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(r.venue.cancels.lock().unwrap().is_empty());
+    let s = r.runner.get(&id).unwrap();
+    assert!(s.message.unwrap().contains("removed when you unlock"));
+    r.signer.locked.store(false, Relaxed);
+    assert_eq!(r.ended().await.status, AlgoStatus::Done);
+    assert!(r.venue.leftover.lock().unwrap().is_none());
+    // a venue that won't let go is reported
+    let mut r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    r.try_trail(OrderSide::Sell).await.unwrap();
+    settle().await;
+    *r.venue.leftover.lock().unwrap() = Some(stop_at(99.0));
+    (r.venue.cancel_refusals.lock().unwrap()).extend((0..9).map(|_| Error::Other("down".into())));
+    r.hold(None);
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Failed);
+    assert!(end.message.unwrap().contains("stop at 99 may still be"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn algos_wait_while_locked_and_go_on_after_unlock() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut r = rig();
+    r.quote(100.0, 100.5);
+    let id = r.start(OrderSide::Buy, "4", market_twap(2)).id;
+    settle().await;
+    assert_eq!(r.venue.sent().len(), 1);
+    r.signer.locked.store(true, Relaxed);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(r.venue.sent().len(), 1, "nothing is signed while locked");
+    let s = r.runner.get(&id).unwrap();
+    assert_eq!(s.status, AlgoStatus::Running);
+    assert!(s.message.unwrap().contains("Desk is locked"));
+    r.signer.locked.store(false, Relaxed);
+    let end = r.ended().await;
+    assert_eq!((end.status, end.message), (AlgoStatus::Done, None));
+    assert_eq!(r.venue.sent().len(), 2);
+}
+
+// ---------- orders that vanish, refusals, locking ----------
+
+fn fill(px: f64, size: f64, order_id: Option<&str>) -> Fill {
+    Fill {
+        id: "f".into(),
+        venue: VenueId::Pacifica,
+        symbol: "SOL".into(),
+        side: OrderSide::Buy,
+        price: px,
+        size,
+        fee_usd: 0.0,
+        pnl_usd: None,
+        at: i64::MAX,
+        order_id: order_id.map(Into::into),
+        tx_sig: None,
+    }
+}
+
+/// A chase with its order seen on the book.
+async fn resting_chase(r: &mut Rig) -> String {
+    r.quote(100.0, 100.5);
+    let id = r.start(OrderSide::Buy, "1", chase()).id;
+    r.until(|s| s.resting.is_some()).await;
+    r.open_orders(&[("v1", 1.0)]);
+    settle().await;
+    id
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_cancelled_elsewhere_is_not_a_fill() {
+    let mut r = rig();
+    resting_chase(&mut r).await;
+    r.venue.says(OrderStatus::Cancelled, 0.25);
+    r.open_orders(&[]);
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Paused, "{end:?}");
+    assert_eq!(end.filled, d("0.25"), "only what the venue says filled");
+    assert!(end.message.unwrap().contains("cancelled outside"));
+    assert_eq!(r.venue.sent().len(), 1, "not placed again by itself");
+
+    // one rung of a ladder: the others go on
+    let mut r = rig();
+    r.quote(100.0, 100.5);
+    r.start(OrderSide::Buy, "1", scale_side());
+    r.until(|s| s.ladder.len() == 4).await;
+    let all = [("v1", 0.25), ("v2", 0.25), ("v3", 0.25), ("v4", 0.25)];
+    r.open_orders(&all);
+    settle().await;
+    r.venue.says(OrderStatus::Cancelled, 0.0);
+    r.open_orders(&all[1..]);
+    let s = r.until(|s| s.ladder.len() == 3).await;
+    assert_eq!((s.status, s.filled), (AlgoStatus::Running, d("0")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_fate_stays_unknown_and_nothing_new_is_sent() {
+    let mut r = rig();
+    resting_chase(&mut r).await;
+    *r.venue.status_errors.lock().unwrap() = usize::MAX;
+    *r.venue.book_orders.lock().unwrap() = Some(vec![]);
+    let gone = Error::Rejected {
+        code: "404".into(),
+        message: "order not found".into(),
+    };
+    r.venue.cancel_refusals.lock().unwrap().push_back(gone);
+    r.open_orders(&[]);
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Paused, "{end:?}");
+    assert_eq!(end.filled, d("0"));
+    assert!(end.message.unwrap().contains("can't say whether it filled"));
+    assert!(end.resting.is_some());
+    assert_eq!(r.venue.sent().len(), 1);
+
+    // the stream was only late: the order still counts as resting
+    let mut r = rig();
+    let id = resting_chase(&mut r).await;
+    *r.venue.status_errors.lock().unwrap() = usize::MAX;
+    *r.venue.book_orders.lock().unwrap() = Some(vec![("v1".into(), 1.0)]);
+    r.open_orders(&[]);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let s = r.runner.get(&id).unwrap();
+    assert_eq!((s.status, s.filled), (AlgoStatus::Running, d("0")));
+}
+
+/// Phoenix: `order_status` only knows the moment of placing, and fills name no order.
+#[tokio::test(start_paused = true)]
+async fn fills_settle_an_order_whose_status_is_stale() {
+    for (fills, want) in [
+        (vec![fill(100.0, 1.0, None)], AlgoStatus::Done),
+        (vec![fill(100.0, 0.4, None)], AlgoStatus::Paused),
+        (vec![fill(99.0, 1.0, None)], AlgoStatus::Paused),
+        (vec![fill(100.0, 1.0, Some("other"))], AlgoStatus::Paused),
+        (vec![fill(100.0, 1.0, Some("v1"))], AlgoStatus::Done),
+    ] {
+        let mut r = rig();
+        resting_chase(&mut r).await;
+        for _ in 0..50 {
+            r.venue.says(OrderStatus::Open, 0.0);
+        }
+        *r.venue.book_orders.lock().unwrap() = Some(vec![]);
+        *r.venue.fills.lock().unwrap() = Some(fills.clone());
+        r.open_orders(&[]);
+        assert_eq!(r.ended().await.status, want, "{fills:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_slice_is_retried_then_pauses_the_twap() {
+    let busy = || Error::RateLimited {
+        retry_after_ms: 3_000,
+    };
+    // a blip: the slice goes through on a later try and the TWAP ends as planned
+    let mut r = rig();
+    let refusals = [busy(), Error::Network("down".into()), Error::Timeout];
+    r.venue.market_refusals.lock().unwrap().extend(refusals);
+    let began = Instant::now();
+    r.start(OrderSide::Buy, "1", market_twap(2));
+    let end = r.ended().await;
+    assert_eq!((end.status, end.filled), (AlgoStatus::Done, d("1")));
+    assert_eq!(r.venue.sent().len(), 5);
+    assert!(began.elapsed() >= Duration::from_secs(3 + 2 + 4));
+
+    // it lasts: paused after a few tries, and a resume finishes the job
+    let mut r = rig();
+    r.venue
+        .market_refusals
+        .lock()
+        .unwrap()
+        .extend((0..5).map(|_| busy()));
+    let id = r.start(OrderSide::Buy, "1", market_twap(2)).id;
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Paused, "{end:?}");
+    assert_eq!(r.venue.sent().len(), 5, "bounded");
+    r.runner.resume(&id, r.exec()).await.unwrap();
+    assert_eq!(r.ended().await.filled, d("1"));
+
+    // refused for a reason: asking again won't help
+    let mut r = rig();
+    let poor = Error::Rejected {
+        code: "margin".into(),
+        message: "insufficient margin".into(),
+    };
+    r.venue.market_refusals.lock().unwrap().push_back(poor);
+    r.start(OrderSide::Buy, "1", market_twap(2));
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Paused);
+    assert!(end.message.unwrap().contains("insufficient margin"));
+    assert_eq!(r.venue.sent().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_answer_is_never_sent_again() {
+    let mut r = rig();
+    r.venue
+        .market_refusals
+        .lock()
+        .unwrap()
+        .push_back(Error::Unknown("timeout".into()));
+    *r.venue.status_errors.lock().unwrap() = usize::MAX;
+    r.start(OrderSide::Buy, "1", market_twap(2));
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Failed, "{end:?}");
+    assert!(end.message.unwrap().contains("outcome unknown"));
+    assert_eq!(r.venue.sent().len(), 1);
+
+    // the venue needs a while to be sure it landed: it counts once
+    let mut r = rig();
+    r.venue
+        .market_refusals
+        .lock()
+        .unwrap()
+        .push_back(Error::Unknown("timeout".into()));
+    *r.venue.status_errors.lock().unwrap() = 6;
+    r.venue.says(OrderStatus::Filled, 0.5);
+    r.start(OrderSide::Buy, "1", market_twap(2));
+    let end = r.ended().await;
+    assert_eq!((end.status, end.filled), (AlgoStatus::Done, d("1")));
+    assert_eq!(r.venue.sent().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_market_order_that_ran_out_of_book_counts_what_it_filled() {
+    let mut r = rig();
+    r.venue
+        .market_answers
+        .lock()
+        .unwrap()
+        .push_back(OrderStatus::PartiallyFilled);
+    for _ in 0..5 {
+        r.venue.says(OrderStatus::PartiallyFilled, 0.3);
+    }
+    r.start(OrderSide::Buy, "1", market_twap(2));
+    let end = r.ended().await;
+    assert_eq!((end.status, end.filled), (AlgoStatus::Done, d("1")));
+    let sizes: Vec<Decimal> = r.venue.sent().iter().map(|s| base(&s.req.size)).collect();
+    assert_eq!(sizes, vec![d("0.5"), d("0.7")]);
+}
+
+const SOON: Duration = Duration::from_secs(5);
+
+impl Rig {
+    async fn lock(&self) -> Vec<AlgoState> {
+        let left = self.runner.before_lock(SOON).await;
+        self.signer
+            .locked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.runner.lock_done();
+        left
+    }
+
+    fn unlock(&self) {
+        self.signer
+            .locked
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn locking_pulls_opening_orders_and_unlocking_puts_them_back() {
+    let mut r = rig();
+    let id = resting_chase(&mut r).await;
+    let ladder = r.start(OrderSide::Buy, "1", scale_side()).id;
+    r.until(|s| s.ladder.len() == 4).await;
+    assert!(r.lock().await.is_empty(), "nothing left on the venue");
+    assert_eq!(r.venue.cancels.lock().unwrap().len(), 5);
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert_eq!(r.venue.sent().len(), 5, "nothing is sent while locked");
+    for id in [&id, &ladder] {
+        assert_eq!(r.runner.get(id).unwrap().status, AlgoStatus::Running);
+    }
+
+    let prices = r.venue.limits()[1..].to_vec();
+    r.unlock();
+    r.quote(100.0, 100.5);
+    tokio::time::sleep(SOON).await;
+    let now = r.runner.get(&ladder).unwrap();
+    assert_eq!((now.ladder.len(), now.filled), (4, d("0")));
+    assert!(r.runner.get(&id).unwrap().resting.is_some());
+    let again: Vec<_> = r.venue.limits()[5..].to_vec();
+    assert!(prices.iter().all(|p| again.contains(p)), "{again:?}");
+    assert_eq!(again.len(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn locking_names_the_orders_that_stay() {
+    // the venue won't cancel
+    let mut r = rig();
+    let id = resting_chase(&mut r).await;
+    r.venue
+        .cancel_refusals
+        .lock()
+        .unwrap()
+        .extend((0..9).map(|_| Error::Network("down".into())));
+    let left = r.lock().await;
+    assert_eq!(left[0].order_lines(), ["buy 1 SOL at 100"]);
+    // a pause while locked can't cancel either: it stays paused and keeps the order on record
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    r.runner.pause(&id).unwrap();
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Paused, "{end:?}");
+    assert!(end.message.as_ref().unwrap().contains("buy 1 SOL at 100"));
+    assert!(end.message.unwrap().contains("Desk is locked"));
+
+    // closing orders are left alone
+    let mut r = rig();
+    r.quote(100.0, 100.5);
+    let spec = AlgoSpec {
+        venue: VenueId::Pacifica,
+        symbol: "SOL".into(),
+        side: OrderSide::Sell,
+        size: d("1"),
+        reduce_only: true,
+        kind: chase(),
+    };
+    r.runner.start(spec, r.exec()).await.unwrap();
+    r.until(|s| s.resting.is_some()).await;
+    assert_eq!(r.lock().await[0].order_lines(), ["sell 1 SOL at 100.5"]);
+    assert!(r.venue.cancels.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_all_ends_algos_before_it_returns_but_not_a_trailing_stop() {
+    let mut r = rig();
+    r.hold(Some(position(Side::Long, None)));
+    let trail = r.try_trail(OrderSide::Sell).await.unwrap().id;
+    let chase = resting_chase(&mut r).await;
+    let twap = r.start(OrderSide::Buy, "1", market_twap(2)).id;
+    r.until(|s| s.slices_done == 1).await;
+    assert!(r.runner.stop_all(SOON).await.is_empty());
+    for id in [&chase, &twap] {
+        assert_eq!(r.runner.get(id).unwrap().status, AlgoStatus::Cancelled);
+    }
+    assert_eq!(*r.venue.cancels.lock().unwrap(), vec!["v1".to_string()]);
+    let sent = r.venue.sent().len();
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(r.venue.sent().len(), sent, "no slice after it");
+    assert_eq!(r.runner.get(&trail).unwrap().status, AlgoStatus::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn orders_left_behind_survive_a_restart_until_the_venue_drops_them() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut r = rig();
+    let id = resting_chase(&mut r).await;
+    r.signer.locked.store(true, Relaxed);
+    r.runner.cancel(&id).unwrap();
+    let end = r.ended().await;
+    assert_eq!(end.status, AlgoStatus::Failed, "{end:?}");
+    assert!(end.is_saved());
+
+    let fresh = rig();
+    let mut old = end.clone();
+    old.updated_at -= 2 * FORGET_AFTER_MS;
+    fresh.runner.restore(vec![old]);
+    let listed = |orders: &[(&str, f64)]| {
+        let orders: Vec<_> = orders.iter().map(|(i, s)| ((*i).to_string(), *s)).collect();
+        fresh.runner.forget_gone(&account_with(&orders));
+        fresh.runner.get(&id).unwrap().is_saved()
+    };
+    assert!(listed(&[("v1", 1.0)]));
+    assert!(!listed(&[]));
 }

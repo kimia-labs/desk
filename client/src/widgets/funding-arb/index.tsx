@@ -18,7 +18,7 @@ type Config = { holdHours: number };
 
 const VENUES = ["pacifica", "phoenix"] as const;
 const th = "sticky top-0 bg-panel px-2 py-1.5 font-normal text-muted-foreground";
-const num = "px-2 text-right font-mono tabular-nums whitespace-nowrap";
+const num = "px-2 text-right tabular-nums whitespace-nowrap";
 
 const rate = (r: number | undefined) => (r === undefined ? "—" : formatPct(r, 4));
 const apr = (r: number | undefined) => (r === undefined ? "—" : formatPct(r));

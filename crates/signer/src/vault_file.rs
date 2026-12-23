@@ -71,6 +71,8 @@ pub struct FileVault {
     os: Box<dyn Vault>,
     cost: Kdf,
     file: Mutex<File>,
+    /// Held across every read-change-write, so two changes can't drop each other's key.
+    writing: Mutex<()>,
 }
 
 pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
@@ -163,7 +165,36 @@ impl FileVault {
             os,
             cost,
             file,
+            writing: Mutex::default(),
         }))
+    }
+
+    /// The part of this file that holds one wallet's keys. `id` is `MAIN` for the wallet from
+    /// before a file could hold several (its items keep their names), else `w<number>`.
+    pub fn slot(self: &Arc<Self>, id: &str) -> Slot {
+        Slot {
+            file: self.clone(),
+            prefix: if id == crate::MAIN {
+                String::new()
+            } else {
+                format!("{id}_")
+            },
+        }
+    }
+
+    /// Ids of the wallets stored here beside `MAIN`, lowest number first.
+    pub fn slots(&self) -> Vec<String> {
+        let file = guard(&self.file);
+        let mut numbers: Vec<u32> = file
+            .items
+            .keys()
+            .filter_map(|k| {
+                let (id, name) = k.strip_prefix("pub:w")?.split_once('_')?;
+                (name == crate::MAIN).then(|| id.parse().ok())?
+            })
+            .collect();
+        numbers.sort_unstable();
+        numbers.into_iter().map(|n| format!("w{n}")).collect()
     }
 
     pub fn path(&self) -> &Path {
@@ -173,6 +204,11 @@ impl FileVault {
     /// A password has been set.
     pub fn is_set_up(&self) -> bool {
         guard(&self.file).header.is_some()
+    }
+
+    /// Holds no wallet.
+    pub fn is_empty(&self) -> bool {
+        guard(&self.file).items.is_empty()
     }
 
     pub fn touch_id(&self) -> bool {
@@ -194,9 +230,11 @@ impl FileVault {
             touch_id: false,
             ..self.wrap(&secret, password)?
         };
+        let writing = guard(&self.writing);
         let mut f = guard(&self.file).clone();
         f.header = Some(header);
         self.save(f)?;
+        drop(writing);
         if touch_id {
             self.store_touch_id(&secret)?;
         }
@@ -212,6 +250,7 @@ impl FileVault {
     pub fn change_password(&self, old: &str, new: &str) -> Result<()> {
         check_password(new)?;
         let secret = self.secret(Some(old), "")?;
+        let _writing = guard(&self.writing);
         let mut f = guard(&self.file).clone();
         let h = f.header.as_mut().ok_or_else(not_set_up)?;
         let w = self.wrap(&secret, new)?;
@@ -227,6 +266,7 @@ impl FileVault {
             return self.store_touch_id(&secret);
         }
         self.os.delete(DEK)?;
+        let _writing = guard(&self.writing);
         let mut f = guard(&self.file).clone();
         f.header.as_mut().ok_or_else(not_set_up)?.touch_id = false;
         self.save(f)
@@ -235,6 +275,7 @@ impl FileVault {
     /// Deletes the file and the Touch ID copy (forgot password: re-import from the phrase).
     pub fn destroy(&self) -> Result<()> {
         self.os.delete(DEK)?;
+        let _writing = guard(&self.writing);
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -247,6 +288,7 @@ impl FileVault {
     fn store_touch_id(&self, secret: &StaticSecret) -> Result<()> {
         let blob = self.os.seal(secret.as_bytes())?;
         self.os.set(DEK, blob.expose())?;
+        let _writing = guard(&self.writing);
         let mut f = guard(&self.file).clone();
         f.header.as_mut().ok_or_else(not_set_up)?.touch_id = true;
         self.save(f)
@@ -323,6 +365,7 @@ impl FileVault {
     }
 
     fn update(&self, f: impl FnOnce(&mut BTreeMap<String, String>)) -> Result<()> {
+        let _writing = guard(&self.writing);
         let mut file = guard(&self.file).clone();
         f(&mut file.items);
         self.save(file)
@@ -445,5 +488,57 @@ impl Vault for Arc<FileVault> {
 
     fn kind(&self) -> &'static str {
         "encrypted file"
+    }
+}
+
+/// One wallet's keys inside a `FileVault` that holds several. A `Keystore` over it can't name,
+/// and so can't open or sign with, another wallet's keys.
+pub struct Slot {
+    file: Arc<FileVault>,
+    prefix: String,
+}
+
+impl Slot {
+    /// `key:main` -> `key:w2_main`. OS-vault items (`api:*`) are shared.
+    fn at(&self, account: &str) -> String {
+        match account.split_once(':') {
+            Some((kind, name)) if !in_os(account) => format!("{kind}:{}{name}", self.prefix),
+            _ => account.to_owned(),
+        }
+    }
+}
+
+impl Vault for Slot {
+    fn get(&self, account: &str) -> Result<Option<Secret<Vec<u8>>>> {
+        self.file.get(&self.at(account))
+    }
+    fn exists(&self, account: &str) -> Result<bool> {
+        self.file.exists(&self.at(account))
+    }
+    fn set(&self, account: &str, data: &[u8]) -> Result<()> {
+        self.file.set(&self.at(account), data)
+    }
+    fn delete(&self, account: &str) -> Result<()> {
+        self.file.delete(&self.at(account))
+    }
+    fn seal(&self, plain: &[u8]) -> Result<Secret<Vec<u8>>> {
+        self.file.seal(plain)
+    }
+    fn open(&self, blob: &[u8], reason: &str) -> Result<Secret<Vec<u8>>> {
+        self.file.open(blob, reason)
+    }
+    fn open_many(&self, blobs: &[&[u8]], reason: &str) -> Result<Vec<Secret<Vec<u8>>>> {
+        self.file.open_many(blobs, reason)
+    }
+    fn open_many_with(
+        &self,
+        blobs: &[&[u8]],
+        reason: &str,
+        password: Option<&str>,
+    ) -> Result<Vec<Secret<Vec<u8>>>> {
+        self.file.open_many_with(blobs, reason, password)
+    }
+    fn kind(&self) -> &'static str {
+        self.file.kind()
     }
 }

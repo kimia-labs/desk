@@ -133,6 +133,24 @@ pub struct OrderRequest {
     pub stop_loss: Option<TpSl>,
 }
 
+/// A TWAP the venue runs itself (Hyperliquid), as opposed to Desk's own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields = nullable))]
+pub struct TwapRequest {
+    pub symbol: String,
+    pub side: OrderSide,
+    /// Base units.
+    #[cfg_attr(feature = "ts", ts(type = "string"))]
+    pub size: Decimal,
+    pub minutes: u32,
+    pub reduce_only: bool,
+    /// Uneven time between slices.
+    pub randomize: bool,
+    /// Perps only; unchanged when None.
+    pub leverage: Option<u32>,
+}
+
 /// One take-profit or stop-loss leg. Always closes the whole position (reduce-only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

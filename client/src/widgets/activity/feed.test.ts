@@ -3,7 +3,7 @@ import type { Desk, Fill, OpenOrder, VenueAccount } from "@/model";
 import { MAX_ROWS, buildFeed, closedOrderEvents, fillEvents, placedEvents } from "./feed";
 
 const order = (id: string, extra: Partial<OpenOrder> = {}): OpenOrder => ({
-  venue: "pacifica", symbol: "SOL", side: "buy", size: 1, price: 100, status: "open", orderType: "limit", venueOrderId: id, ...extra,
+  venue: "pacifica", symbol: "SOL", side: "buy", size: 1, price: 100, status: "open", orderType: "limit", venueOrderId: id, reduceOnly: false, ...extra,
 });
 const fill = (id: string, at: number): Fill => ({ id, venue: "pacifica", symbol: "SOL", side: "sell", price: 101, size: 1, feeUsd: 0.05, at });
 const account = (orders: OpenOrder[], status: VenueAccount["status"] = "ok"): VenueAccount => ({

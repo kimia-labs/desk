@@ -7,6 +7,7 @@ import { source } from "@/data/source";
 import { formatPct } from "@/lib/format";
 import { usePoll } from "@/lib/usePoll";
 import { cn } from "@/lib/utils";
+import { ExchangeLogo } from "@/components/market";
 import { VENUE_LABEL, type DerivSnapshot, type DerivTicker, type MarketRef, type Venue } from "@/model";
 import type { WidgetModule } from "@/widgets/types";
 import { DEFAULT_SPLIT_APR, fundingRows, intervalLabel, splitApr } from "./funding";
@@ -18,7 +19,7 @@ const DERIV_MS = 60_000;
 const HISTORY_MS = 300_000;
 const HISTORY_SECS = 7 * 86_400;
 const th = "px-2 py-1.5 font-normal text-muted-foreground";
-const num = "px-2 text-right font-mono tabular-nums";
+const num = "px-2 text-right tabular-nums";
 
 const keyOf = (t: DerivTicker) => `${t.exchange}:${t.symbol}`;
 
@@ -66,6 +67,7 @@ function View({ config, market }: { config: Config; market: MarketRef }) {
               className={cn("h-[var(--row-h)] cursor-pointer border-b border-line/50", r === selected && "bg-panel-2")}
             >
               <td className="truncate px-2">
+                <ExchangeLogo exchange={r.exchange} className="mr-1.5 inline-flex align-[-2px]" />
                 {VENUE_LABEL[r.exchange as Venue] ?? r.exchange} · <span className="text-muted-foreground">{r.symbol}</span>
               </td>
               <td className={num}>{r.fundingRate === undefined ? "–" : formatPct(r.fundingRate, 4)}</td>
@@ -78,7 +80,7 @@ function View({ config, market }: { config: Config; market: MarketRef }) {
         </tbody>
       </table>
       <p className="px-2 py-1.5 text-[11px] text-muted-foreground">
-        Split <span className={cn("font-mono", split !== undefined && split >= threshold ? "text-warn" : "text-foreground")}>{split === undefined ? "–" : formatPct(split)}</span>{" "}
+        Split <span className={cn("tabular-nums", split !== undefined && split >= threshold ? "text-warn" : "text-foreground")}>{split === undefined ? "–" : formatPct(split)}</span>{" "}
         APR (alert ≥ {formatPct(threshold, 0)}; assumed intervals excluded) · positive = longs pay
       </p>
       {selected && <History row={selected} />}

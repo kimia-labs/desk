@@ -369,7 +369,9 @@ async fn live_priority_fee() {
         .await
         .unwrap();
     assert!(desk_phoenix::tx::parse_helius_fee(&r).is_some(), "{r}");
-    let fee = rpc.priority_fee(&accts, 200_000).await;
+    let fee = rpc
+        .priority_fee(&accts, desk_phoenix::Priority::Normal)
+        .await;
     assert!((1_000..=200_000).contains(&fee));
 }
 

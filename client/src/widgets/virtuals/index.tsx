@@ -1,3 +1,4 @@
+import { TokenIcon } from "@/components/TokenIcon";
 import { useReducer } from "react";
 import { WidgetEmpty, WidgetError, WidgetLoading, cgErrorCopy } from "@/board/WidgetStates";
 import { ChangeText } from "@/components/market";
@@ -10,7 +11,7 @@ import type { WidgetModule } from "@/widgets/types";
 const POLL_MS = 60_000;
 // Each row's badge polls safety (4 credits / 5 min), so keep the list short.
 const ROWS = 10;
-const num = "px-2 text-right font-mono tabular-nums";
+const num = "px-2 text-right tabular-nums";
 
 function View() {
   const [attempt, retry] = useReducer((n: number) => n + 1, 0);
@@ -39,6 +40,7 @@ function View() {
           {data.slice(0, ROWS).map((p) => (
             <tr key={p.address} className="border-b border-line/50">
               <td className="truncate px-2 py-1" title={p.baseMint}>
+                <TokenIcon mint={p.baseMint} symbol={p.baseSymbol} />
                 {p.baseSymbol}
               </td>
               <td className={num}>${p.priceUsd.toPrecision(4)}</td>

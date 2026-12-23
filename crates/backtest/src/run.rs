@@ -3,17 +3,52 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+use crate::lsp::{quote, real};
 use crate::{BacktestEvent, BacktestResult, BtError, Job, OnEvent};
 
 /// Strategy code gets no network: its data is already in the run folder.
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 const SANDBOX_PROFILE: &str = "(version 1)(allow default)(deny network*)";
+
+/// A run's own temp folder, removed on drop. Second markets (`request.security`) run in helper
+/// processes that meet over a unix socket in it. It sits in the system temp dir because a socket
+/// path is at most 104 bytes, which a folder under Application Support already exceeds.
+pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kd{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Unix sockets in this folder only: still no network.
+    pub(crate) fn sockets(&self) -> String {
+        let dir = quote(&real(&self.0));
+        format!(
+            "(allow network* (local unix-socket (subpath {dir})))(allow network* (remote unix-socket (subpath {dir})))"
+        )
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 /// Last bytes of stderr kept for the error shown when Python dies without `error.json`.
 const STDERR_KEEP: usize = 16 * 1024;
 const MAX_LOG_LINES: usize = 1_000;
@@ -34,7 +69,11 @@ pub enum Exit {
 }
 
 pub async fn run(rt: &Runtime, dir: &Path, job: &Job<'_>) -> Exit {
-    let mut child = match command(rt, dir).spawn() {
+    let scratch = match Scratch::new() {
+        Ok(s) => s,
+        Err(e) => return Exit::Failed(BtError::msg(format!("temp folder: {e}"))),
+    };
+    let mut child = match command(rt, dir, &scratch).spawn() {
         Ok(c) => c,
         Err(e) => return Exit::Failed(BtError::msg(format!("python failed to start: {e}"))),
     };
@@ -51,10 +90,11 @@ pub async fn run(rt: &Runtime, dir: &Path, job: &Job<'_>) -> Exit {
     }
 }
 
-fn command(rt: &Runtime, dir: &Path) -> Command {
+fn command(rt: &Runtime, dir: &Path, scratch: &Scratch) -> Command {
     let mut cmd = if rt.sandbox {
         let mut c = Command::new(SANDBOX_EXEC);
-        c.args(["-p", SANDBOX_PROFILE]).arg(&rt.python);
+        let profile = format!("{SANDBOX_PROFILE}{}", scratch.sockets());
+        c.args(["-p", &profile]).arg(&rt.python);
         c
     } else {
         Command::new(&rt.python)
@@ -65,6 +105,7 @@ fn command(rt: &Runtime, dir: &Path) -> Command {
         .arg(dir)
         .current_dir(dir)
         .env_clear()
+        .env("TMPDIR", scratch.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -90,13 +131,13 @@ async fn supervise(
         () = tokio::time::sleep(timeout) => Exit::TimedOut,
         () = cancelled => Exit::Cancelled,
     };
-    kill_group(child);
+    kill_group(child.id());
     let _ = child.wait().await;
     Err(stop)
 }
 
-fn kill_group(child: &Child) {
-    if let Some(pid) = child.id() {
+pub(crate) fn kill_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
         // SAFETY: plain syscall; the group id is the child's pid (process_group(0)).
         unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
     }
@@ -123,7 +164,7 @@ async fn forward_stdout(stdout: Option<impl AsyncRead + Unpin>, on: OnEvent<'_>)
     }
 }
 
-async fn read_tail(stderr: Option<impl AsyncRead + Unpin>) -> String {
+pub(crate) async fn read_tail(stderr: Option<impl AsyncRead + Unpin>) -> String {
     let Some(mut stderr) = stderr else {
         return String::new();
     };

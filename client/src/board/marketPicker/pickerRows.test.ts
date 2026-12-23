@@ -30,6 +30,14 @@ test("onlyKind leaves other kinds out entirely", () => {
   expect(keys({ onlyKind: "perp" })).not.toContain("jupiter_predict:SOLX");
 });
 
+test("a venue's own spot market is listed, but not for widgets that show Solana tokens", () => {
+  const markets = [...MARKETS, market("hyperliquid", "@107", "spot"), market("solana", "Mint", "spot")];
+  expect(keys({ markets, category: "spot" })).toEqual(["hyperliquid:@107", "solana:Mint"]);
+  expect(keys({ markets, onlyKind: "spot" })).toEqual(["solana:Mint"]);
+  // never offered as one coin's merged perp book
+  expect(keys({ markets, category: "spot", allowsMerged: true })).not.toContain("merged:@107");
+});
+
 test("prediction rows carry only what Jupiter reports: Yes price, event volume and end", () => {
   const solx = { ...market("jupiter_predict", "SOLX", "prediction"), eventId: "ev1" };
   const event = { id: "ev1", title: "SOL above $300?", category: "crypto", endsAt: 1_800_000_000_000, volumeUsd: 42_000, source: "x", outcomes: [] };

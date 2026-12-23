@@ -7,9 +7,9 @@ import { secretShapeError } from "@/overlays/walletSetup/recoveryPhrase";
 import { SecretTextarea } from "@/overlays/walletSetup/SecretTextarea";
 import { WalletPasswordFields, isWrongPassword, useWalletPassword } from "@/overlays/walletSetup/WalletPasswordFields";
 
-type Props = { onDone?: () => void; onError: (message: string | null) => void };
+type Props = { name?: string; onDone?: () => void; onError: (message: string | null) => void };
 
-export function ImportWallet({ onDone, onError }: Props) {
+export function ImportWallet({ name, onDone, onError }: Props) {
   const [secret, setSecret] = useState("");
   const [isBusy, setIsBusy] = useState(false);
   const form = useWalletPassword();
@@ -24,7 +24,7 @@ export function ImportWallet({ onDone, onError }: Props) {
     const value = secret.trim();
     setSecret("");
     try {
-      setWallet(await source.walletImport(value, form.password, form.touchId));
+      setWallet(await source.walletImport(value, form.password, form.touchId, name));
       form.clear();
       toast.success("Wallet imported");
       onDone?.();

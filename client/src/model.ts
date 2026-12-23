@@ -1,6 +1,6 @@
 // Data shapes. Rust-owned types come from `gen/` (generated from crates/model + src-tauri dto.rs,
 // never edit there); only UI-side types live in this file.
-import type { VenueId } from "@/gen";
+import type { OrderResult, SentOrder, VenueId } from "@/gen";
 
 export type {
   Book,
@@ -38,6 +38,9 @@ export type {
   MarketKind,
   NewsItem,
   OpenOrder,
+  LossLimit,
+  OptionIv,
+  TelegramStatus,
   OrderKind,
   OrderRequest,
   OrderResult,
@@ -56,12 +59,14 @@ export type {
   RwaQuote,
   SectorMove,
   SecurityMode,
+  SentOrder,
   Side,
   Size,
   SpotHit,
   SpotQuote,
   SpotQuoteRequest,
   StatusUpdate,
+  TokenBalance,
   Top10Basis,
   TokenHolders,
   TokenOverview,
@@ -82,6 +87,7 @@ export type {
   WalletHoldings,
   WalletKind,
   WalletPnl,
+  WalletInfo,
   WalletStatus,
   WalletStorage,
   WalletTokenPnl,
@@ -90,10 +96,12 @@ export type {
 } from "@/gen";
 
 export type Venue = VenueId;
-export type PerpVenue = Extract<Venue, "pacifica" | "phoenix">;
+/** A venue's answer to an order; `latencyMs` only when it came from the send itself, `feeUsd` only for spot swaps. */
+export type OrderAnswer = OrderResult & Partial<Pick<SentOrder, "latencyMs" | "feeUsd">>;
+export type PerpVenue = Extract<Venue, "pacifica" | "phoenix" | "hyperliquid">;
 
 export function isPerpVenue(venue: Venue): venue is PerpVenue {
-  return venue === "pacifica" || venue === "phoenix";
+  return venue === "pacifica" || venue === "phoenix" || venue === "hyperliquid";
 }
 
 // ---- UI-side ----
@@ -104,6 +112,7 @@ export type MarketRef = { symbol: string; venue: Venue | "merged" };
 export const VENUE_LABEL: Record<Venue, string> = {
   pacifica: "Pacifica",
   phoenix: "Phoenix",
+  hyperliquid: "Hyperliquid",
   jupiter_predict: "Jupiter Predict",
   solana: "Solana",
 };

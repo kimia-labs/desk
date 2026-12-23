@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { source } from "@/data/source";
 import { formatNumber, formatSignedUsd, formatUsd } from "@/lib/format";
 import { exposures, portfolioVar } from "@/lib/risk";
-import { DEFAULT_SLIPPAGE_BPS } from "@/lib/trading";
+import { availableFor } from "@/lib/trading";
 import { useAccount } from "@/store/account";
+import { useSettings } from "@/store/settings";
 import type { Market, OrderSide, SpotQuote } from "@/model";
 import { preTradeCheck, type CheckResult } from "./check";
 
@@ -26,7 +27,8 @@ export function checkRows(market: Market, result: CheckResult | "loading"): [str
 /** Advisory only, never blocks submit. `size` in base units; spot passes its live Jupiter `quote`. Leverage defaults to 1x (conservative max size). */
 export function PreTradeCheck({ market, side, size, price, quote, leverage }: { market: Market; side: OrderSide; size: number; price: number; quote?: SpotQuote; leverage?: number }) {
   const desk = useAccount((s) => s.desk);
-  const availableUsd = desk?.venues.find((v) => v.venue === market.venue)?.availableUsd;
+  const availableUsd = availableFor(desk?.venues.find((v) => v.venue === market.venue), market.symbol);
+  const maxSlippageBps = useSettings((s) => s.maxSlippageBps);
   const [result, setResult] = useState<CheckResult | "loading">();
   const isActive = size > 0 && price > 0;
 
@@ -38,7 +40,7 @@ export function PreTradeCheck({ market, side, size, price, quote, leverage }: { 
     const base = desk ? exposures({ desk }) : [];
     const run = setTimeout(() => {
       void preTradeCheck(
-        { market, side, size, price, quote, availableUsd, leverage, maxSlippageBps: DEFAULT_SLIPPAGE_BPS },
+        { market, side, size, price, quote, availableUsd, leverage, maxSlippageBps },
         { source, portfolioVar, base },
       ).then((r) => isCurrent && setResult(r));
     }, DEBOUNCE_MS);
@@ -47,7 +49,7 @@ export function PreTradeCheck({ market, side, size, price, quote, leverage }: { 
       clearTimeout(run);
     };
     // desk streams often; re-check on trade inputs only
-  }, [market.id, side, coarse(size), coarse(price), quote?.quoteId, coarse(availableUsd), leverage, isActive]);
+  }, [market.id, side, coarse(size), coarse(price), quote?.quoteId, coarse(availableUsd), leverage, isActive, maxSlippageBps]);
 
   if (!result) return null;
   const rows = checkRows(market, result);
@@ -56,7 +58,7 @@ export function PreTradeCheck({ market, side, size, price, quote, leverage }: { 
       {rows.map(([k, v]) => (
         <div key={k} className="flex items-baseline justify-between">
           <dt className="text-muted-foreground">{k}</dt>
-          <dd className={v === UNAVAILABLE ? "text-faint" : "font-mono tabular-nums"}>{v}</dd>
+          <dd className={v === UNAVAILABLE ? "text-faint" : "tabular-nums"}>{v}</dd>
         </div>
       ))}
     </dl>

@@ -3,6 +3,7 @@ import { useSubs } from "@/data/connect";
 import type { MarketRef, PoolStats } from "@/model";
 import { findMarket, useMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
+import { FlowChart } from "./FlowChart";
 import { pressure } from "./pressure";
 
 type Config = { market?: MarketRef };
@@ -26,10 +27,11 @@ function Live({ pool }: { pool: string }) {
 export function PressureTable({ stats }: { stats: PoolStats }) {
   return (
     <div className="flex h-full flex-col gap-2 overflow-auto p-3 text-[12px]">
+      <FlowChart windows={stats.windows} />
       {stats.windows.map(pressure).map((p) => (
         <div key={p.window} className="flex flex-col gap-0.5">
           <div className="flex items-center gap-2">
-            <span className="w-8 font-mono uppercase text-muted-foreground">{p.window}</span>
+            <span className="w-8 tabular-nums uppercase text-muted-foreground">{p.window}</span>
             <Bar share={p.usd} label="Buy USD" />
           </div>
           <div className="flex items-center gap-2 pl-10 text-[11px] text-muted-foreground">
@@ -52,7 +54,7 @@ function Bar({ share, label, thin }: { share?: number; label: string; thin?: boo
           </>
         )}
       </div>
-      <span className="w-24 text-right font-mono tabular-nums">
+      <span className="w-24 text-right tabular-nums">
         {label} {share === undefined ? "–" : pct(share)}
       </span>
     </>

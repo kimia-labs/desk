@@ -20,19 +20,24 @@ export type Snapshot = { since: number; tickers: Record<string, Ticker>; arb: Ar
 
 export const DEDUPE_MS = 60_000;
 
-/** Conditions true now, by key; keys name the condition, not the rule, so twin rules dedupe. */
-export function active(rule: AlertRule, s: Snapshot): Map<string, string> {
-  const on = new Map<string, string>();
+/** Alert text by key; null = its data hasn't loaded, so true or false isn't known yet. */
+export type Conditions = Map<string, string | null>;
+
+/** Conditions true (or unknown) now; keys name the condition, not the rule, so twin rules dedupe. */
+export function active(rule: AlertRule, s: Snapshot): Conditions {
+  const on: Conditions = new Map();
   switch (rule.kind) {
     case "price": {
       const px = s.tickers[rule.marketId]?.last;
-      if (px !== undefined && (rule.above ? px >= rule.px : px <= rule.px))
-        on.set(`price:${rule.marketId}:${rule.above ? "above" : "below"}:${rule.px}`, `${rule.label} ${rule.above ? "above" : "below"} ${formatNumber(rule.px, 4)}`);
+      const key = `price:${rule.marketId}:${rule.above ? "above" : "below"}:${rule.px}`;
+      if (px === undefined) on.set(key, null);
+      else if (rule.above ? px >= rule.px : px <= rule.px) on.set(key, `${rule.label} ${rule.above ? "above" : "below"} ${rule.px.toLocaleString("en-US", { maximumFractionDigits: 8 })}`);
       break;
     }
     case "funding":
       for (const r of s.arb)
-        if (r.quote && Math.abs(r.quote.spreadApr) >= rule.minApr) on.set(`funding:${r.coin}:${rule.minApr}`, `${r.coin} funding spread ${formatPct(r.quote.spreadApr)} APR`);
+        if (!r.quote) on.set(`funding:${r.coin}:${rule.minApr}`, null);
+        else if (Math.abs(r.quote.spreadApr) >= rule.minApr) on.set(`funding:${r.coin}:${rule.minApr}`, `${r.coin} funding spread ${formatPct(r.quote.spreadApr)} APR`);
       break;
     case "whale":
       for (const t of s.trades[rule.marketId] ?? []) {
@@ -55,9 +60,9 @@ export function active(rule: AlertRule, s: Snapshot): Map<string, string> {
   return on;
 }
 
-/** Conditions that turned true between two snapshots: crosses and new events. */
-export function fired(before: Map<string, string>, now: Map<string, string>): Map<string, string> {
-  return new Map([...now].filter(([key]) => !before.has(key)));
+/** Conditions that turned true between two snapshots: crosses and new events, not data loading in. */
+export function fired(before: Conditions, now: Conditions): Map<string, string> {
+  return new Map([...now].filter((e): e is [string, string] => e[1] !== null && !before.has(e[0])));
 }
 
 export function suppressed(history: readonly { key: string; at: number }[], key: string, at: number): boolean {
