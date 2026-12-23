@@ -2,6 +2,7 @@ import { beforeAll, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { initSource, source } from "@/data/source";
+import { stopMockSpotPro } from "@/data/mockSpotPro";
 import { LogRow, RISK } from ".";
 import { copyLimits, EMPTY_DRAFT, toConfig, toDraft, type CopyDraft } from "./copyForm";
 
@@ -35,7 +36,7 @@ test("a follow starts off, shows copied and skipped trades with the reason, and 
   const html = renderToStaticMarkup(createElement(LogRow, { entry: log[1], name: "whale", now: Date.now() }));
   expect(html).toContain("Skipped");
   expect(html).toContain("from theirs");
-  await source.autoStopAll();
+  stopMockSpotPro();
   expect((await source.copyList()).follows[0].on).toBe(false);
   expect((await source.copyRemove(f.id)).follows).toHaveLength(0);
 });

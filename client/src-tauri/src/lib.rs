@@ -272,6 +272,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 c.start();
                 runs.start(&c);
+                tauri::async_runtime::spawn(exits::run(c.clone(), runs.clone()));
                 telegram_commands::run(c, runs, telegram).await;
             });
             #[cfg(target_os = "macos")]
@@ -304,6 +305,17 @@ pub fn run() {
                 commands::alert(&handle, text.to_owned());
                 if let Err(e) = handle.emit("notice", ()) {
                     tracing::warn!(error = %e, "notice event not sent");
+                }
+            });
+            let handle = app.handle().clone();
+            core.on_panic_ask(move |window, ask| {
+                // a widget's window that was closed meanwhile can't answer
+                let to = match handle.get_webview_window(window) {
+                    Some(_) => window,
+                    None => "main",
+                };
+                if let Err(e) = handle.emit_to(to, "panic-ask", ask) {
+                    tracing::warn!(error = %e, "panic-ask event not sent");
                 }
             });
             app.manage(core);
@@ -353,7 +365,9 @@ pub fn run() {
             commands::algo_pause,
             commands::algo_resume,
             commands::algo_cancel,
-            commands::algo_stop_all,
+            exits::panic_run,
+            exits::panic_answer,
+            exits::panic_slippage_set,
             commands::algo_list,
             commands::notices_take,
             commands::pair_open,
@@ -417,7 +431,6 @@ pub fn run() {
             spot_commands::spot_orders,
             spot_commands::spot_order_place,
             spot_commands::spot_order_cancel,
-            spot_commands::auto_stop_all,
             spot_commands::copy_list,
             spot_commands::copy_add,
             spot_commands::copy_update,
@@ -462,7 +475,6 @@ pub fn run() {
             commands::strategy_go_live,
             commands::strategy_resume,
             commands::strategy_stop,
-            commands::strategy_stop_live,
             commands::lsp_start,
             commands::lsp_send,
         ])

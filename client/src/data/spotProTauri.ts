@@ -13,7 +13,6 @@ export const spotProTauri = (call: Call): SpotProSource => ({
   copyUpdate: (id, config) => call("copy_update", { id, config }),
   copySetOn: (id, on) => call("copy_set_on", { id, on }),
   copyRemove: (id) => call("copy_remove", { id }),
-  autoStopAll: () => call("auto_stop_all"),
   telegramCommandsSet: (on) => call("telegram_commands_set", { on }),
   rpcGet: () => call("rpc_get"),
   rpcSet: (url) => call("rpc_set", { url }),

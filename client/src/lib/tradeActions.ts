@@ -4,7 +4,7 @@ import type { OrderFrom } from "@/gen";
 import { formatCents, formatNumber } from "@/lib/format";
 import { playFill } from "@/lib/sound";
 import { asksPasswordPerSend, authorize } from "@/lib/touchId";
-import { decimal, orderOutcome, panicSlippage, stepDecimals } from "@/lib/trading";
+import { decimal, orderOutcome, stepDecimals } from "@/lib/trading";
 import {
   VENUE_LABEL,
   type ErrorDto,
@@ -22,7 +22,7 @@ import { record, sendOrder } from "@/store/journal";
 import { marketById } from "@/store/market";
 import { marketSlippageBps, useSettings } from "@/store/settings";
 
-// Position and order actions shared by Positions, the navbar panic menu, hotkeys and the chart.
+// Position and order actions shared by Positions, hotkeys and the chart. Panic is Rust's (src-tauri/src/exits.rs).
 // Builders are pure; runners authorize once, send, and report through toasts. An unconfirmed
 // ("unknown") order is never retried: the user checks it via orderStatus.
 
@@ -185,9 +185,6 @@ function reportFailure(position: Position, reason: string, order: OrderRequest, 
   else toast.error(`${reason} failed: ${err.message}`, { duration: Infinity });
 }
 
-/** Panic's close of what is left: a wider cap than a normal close, so a fast market still fills it. */
-const panicClose = (position: Position, amount: number) => reduceOrder(position, amount, marketOf(position), panicSlippage(marketSlippageBps()));
-
 // ---- runners ----
 
 export async function approved(reason: string, orders?: [Venue, OrderRequest][]) {
@@ -265,92 +262,8 @@ export async function flattenNet(coin: string, orders: { position: Position; ord
   return true;
 }
 
-const CLOSE_TRIES = 3;
-const STATUS_CHECKS = 5;
-const RETRY_MS = 500;
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-/** Nothing landed and another try may work. "unknown" is never here: it may have landed. */
-const RETRYABLE: ErrorDto["kind"][] = ["rejected", "rate_limited", "network", "timeout"];
-
-/** Sends and, while the venue only accepted it, asks what became of it. Throws "unknown" when that stays open; null = never landed. */
-async function sendSettled(venue: Venue, order: OrderRequest, from: OrderFrom): Promise<OrderAnswer | null> {
-  let result: OrderAnswer | null = await sendOrder(venue, order, from);
-  for (let i = 0; i < STATUS_CHECKS && (result?.status === "pending" || result?.status === "open"); i++) {
-    await wait(RETRY_MS);
-    result = await source.orderStatus(venue, order.clientId);
-    if (result) record(result);
-  }
-  if (result?.status === "pending" || result?.status === "open") throw { kind: "unknown", message: "not confirmed" } satisfies ErrorDto;
-  return result;
-}
-
-/**
- * Closes one position whole. A part fill or a refusal is tried again for what is left, at most
- * CLOSE_TRIES times: never more than the venue still shows, nor than our own fills leave (its
- * account may lag). An order without a known result ends it. Failures are reported here.
- */
-async function closeFully(position: Position, first: OrderRequest | null, from: OrderFrom): Promise<boolean> {
-  const reason = `${closeVerb(position)} ${marketName(position)} ${position.side}`;
-  if (!first) {
-    toast.error(`${reason}: size is below one lot`);
-    return false;
-  }
-  let [order, left, why] = [first, position.size, "it only filled in part"];
-  const giveUp = (because: string) => {
-    toast.error(`${reason}: ${decimal(left, SIZE_DECIMALS_WITHOUT_LOT)} still open. ${because}`, { duration: Infinity });
-    return false;
-  };
-  for (let i = 1; ; i++) {
-    try {
-      const result = await sendSettled(position.venue, order, from);
-      if (result?.status === "filled") return true;
-      left -= result?.filledSize ?? 0;
-      why = result?.message ?? "it only filled in part";
-    } catch (e) {
-      const err = toErrorDto(e);
-      if (!RETRYABLE.includes(err.kind)) {
-        reportFailure(position, reason, order, err);
-        return false;
-      }
-      why = err.message;
-    }
-    try {
-      const { positions } = await source.account(position.venue);
-      const now = positions.find((p) => p.symbol === position.symbol && p.side === position.side);
-      left = Math.min(left, now?.size ?? 0);
-    } catch {
-      return giveUp("The venue can't be read right now, check it before you close again");
-    }
-    const next = left > 0 ? panicClose(position, left) : null;
-    if (!next) return true;
-    if (i >= CLOSE_TRIES) return giveUp(why);
-    // a password covers exactly the order it was typed for
-    if (asksPasswordPerSend() && !(await approved(reason, [[position.venue, next]]))) return giveUp(why);
-    await wait(RETRY_MS * i);
-    order = next;
-  }
-}
-
-/** Market close of each position, one approval for all. Resolves to the count closed whole. */
-export async function closeEach(positions: Position[], from: OrderFrom = "positions"): Promise<number> {
-  const orders = positions.map((p) => panicClose(p, p.size));
-  const listed = positions.flatMap((p, i): [Venue, OrderRequest][] => (orders[i] ? [[p.venue, orders[i]]] : []));
-  if (positions.length === 0 || !(await approved(`Close ${plural(positions.length, "position")}`, listed))) return 0;
-  const closed = (await Promise.all(positions.map((p, i) => closeFully(p, orders[i], from)))).filter(Boolean).length;
-  if (closed > 0) playFill();
-  return closed;
-}
-
-/** Reduce-only market close of every perp position (predictions need a sell per outcome). Resolves to the count closed. */
-export async function closeAllPositions(positions: Position[], from: OrderFrom = "positions"): Promise<number> {
-  const perps = positions.filter((p) => p.kind === "perp");
-  const closed = await closeEach(perps, from);
-  if (perps.length > 0) toast[closed === perps.length ? "success" : "info"](`Closed ${closed} of ${plural(perps.length, "position")}`);
-  return closed;
-}
-
 /** null = it failed and was reported here. Venues without cancel-all count as zero; unconfirmed ones are flagged, never retried. */
-export async function cancelOn(venue: Venue, reason: string, symbol: string | undefined, from: OrderFrom): Promise<number | null> {
+async function cancelOn(venue: Venue, reason: string, symbol: string | undefined, from: OrderFrom): Promise<number | null> {
   try {
     return await source.cancelAll(venue, symbol, from);
   } catch (e) {

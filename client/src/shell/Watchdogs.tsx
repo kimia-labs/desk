@@ -12,13 +12,12 @@ import { startPoll } from "@/lib/usePoll";
 import { settleSwaps } from "@/lib/spotTrade";
 import { quitText } from "@/shell/quitText";
 import { twapsOf } from "@/lib/venueTwaps";
-import { runPanic } from "@/shell/PanicMenu";
 import { SOL_PRICE_SUBS, hasWallet, useAccount, usePositions } from "@/store/account";
 import { pushAlert, useAlerts } from "@/store/alerts";
 import { refreshLossLimit } from "@/store/lossLimit";
 import { marketById, useMarket } from "@/store/market";
 import { useSession } from "@/store/session";
-import { useSettings } from "@/store/settings";
+import { marketSlippageBps, useSettings } from "@/store/settings";
 import { announceUpdate } from "@/store/updates";
 import { useSampledTickers } from "@/store/useSampledTickers";
 import { algoName, endedText, unlockLines } from "@/widgets/algos/algoView";
@@ -39,6 +38,8 @@ export function Watchdogs() {
   useEffect(() => void announceUpdate(), []);
   const phoenixFee = useSettings((s) => s.phoenixFee);
   useEffect(() => void source.phoenixFeeSet(phoenixFee).catch((e) => console.error("phoenix fee not set", e)), [phoenixFee]);
+  const slippage = useSettings(marketSlippageBps);
+  useEffect(() => void source.panicSlippageSet(slippage).catch((e) => console.error("panic slippage not set", e)), [slippage]);
   return <QuitDialog />;
 }
 
@@ -162,18 +163,11 @@ function useAlgoLockReport() {
   }, [isUnlocked]);
 }
 
+/** For the chip and Settings. Rust closes everything and tells the user, with or without this window. */
 function useLossLimitWatch() {
   useEffect(() => {
-    let wasLocked: boolean | undefined;
-    const check = async () => {
-      const s = await refreshLossLimit().catch(() => null);
-      if (!s) return;
-      // Rust tells the user; with Desk locked, runPanic asks for the unlock first
-      if (s.locked && wasLocked === false && s.flatten) void runPanic("flatten", "loss_limit");
-      wasLocked = s.locked;
-    };
-    void check();
-    const timer = setInterval(check, CHECK_MS);
+    const timer = setInterval(() => void refreshLossLimit().catch(() => {}), CHECK_MS);
+    void refreshLossLimit().catch(() => {});
     return () => clearInterval(timer);
   }, []);
 }
@@ -183,7 +177,7 @@ function useNotices() {
   useEffect(() => {
     const show = async () =>
       (await source.noticesTake().catch(() => [])).forEach((text) => {
-      toast.warning(text, { duration: Infinity });
+      toast.warning(text, { duration: Infinity, className: "whitespace-pre-line" });
       // it may be about a swap Desk made by itself: journal it now
       void settleSwaps().catch(() => {});
     });

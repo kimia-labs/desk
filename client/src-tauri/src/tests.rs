@@ -28,7 +28,7 @@ pub(crate) struct FakeVault(Arc<Mutex<HashMap<String, Vec<u8>>>>);
 
 const PW: &str = "test password 123";
 
-fn pw() -> Zeroizing<String> {
+pub(crate) fn pw() -> Zeroizing<String> {
     Zeroizing::new(PW.into())
 }
 
@@ -519,16 +519,16 @@ fn rig_venues(venues: Vec<Arc<FakeVenue>>, keys: KeyStores, dir: std::path::Path
     }
 }
 
+/// An app started on that data dir. A wallet already there is locked: open it with `pw`.
+pub(crate) fn app_at(venues: Vec<Arc<dyn Venue>>, dir: &std::path::Path) -> Arc<App> {
+    let setup = Box::new(Arc::new(FakeSetup::default()));
+    App::new(venues, setup, stores(&keys(), dir), dir.to_owned())
+}
+
 /// An app over the given venues with an unlocked wallet, and its data dir.
 pub(crate) async fn trading_app(venues: Vec<Arc<dyn Venue>>) -> (Arc<App>, std::path::PathBuf) {
     let dir = temp_dir();
-    let keys = stores(&keys(), &dir);
-    let app = App::new(
-        venues,
-        Box::new(Arc::new(FakeSetup::default())),
-        keys,
-        dir.clone(),
-    );
+    let app = app_at(venues, &dir);
     app.wallet_create(pw(), true, None).await.unwrap();
     app.session_unlock(None).await.unwrap();
     (app, dir)

@@ -87,6 +87,9 @@ import type {
   OwnMove,
   SendPreview,
   OrderFrom,
+  PanicAsk,
+  PanicKind,
+  PanicReport,
   OrderLogEntry,
   WalletToken,
 } from "@/gen";
@@ -212,9 +215,17 @@ export interface DataSource extends SpotProSource {
   algoResume(id: string): Promise<AlgoState>;
   algoCancel(id: string): Promise<void>;
   algoList(): Promise<AlgoState[]>;
-  /** Panic: ends every algo but trailing stops and waits for orders on their way (up to 8 s). Resolves to what is still out. */
-  algoStopAll(): Promise<string[]>;
   // safety
+  /**
+   * Stops what trades by itself but trailing stops and spot stop-losses, then cancels or closes. Rust does it all, also
+   * without this window: it asks through `onPanicAsk`, and sends what is left as a notice.
+   */
+  panic(kind: PanicKind): Promise<PanicReport>;
+  /** The unlock or an approval is needed to go on. Comes again every second, same id, until answered. Returns unsubscribe. */
+  onPanicAsk(cb: (ask: PanicAsk) => void): () => void;
+  panicAnswer(id: string, ok: boolean): Promise<void>;
+  /** The market-order cap; Rust's own closes never use less than 3%. The window sends it at every start and change. */
+  panicSlippageSet(bps: number): Promise<void>;
   /** Today's perp PnL against the daily loss limit. Rust enforces it on every opening trade (code "loss_limit"). */
   lossLimitGet(): Promise<LossLimit>;
   /** null removes it. `flatten`: close everything when it is hit. Rejects while today's limit is reached. */
@@ -374,8 +385,6 @@ export interface DataSource extends SpotProSource {
   strategyResume(id: string): Promise<StrategyRun>;
   /** For good. A live position stays open. */
   strategyStop(id: string): Promise<StrategyRun>;
-  /** Panic: every live run. Resolves to how many. */
-  strategyStopLive(): Promise<number>;
   /** Shows the Backtest window (`?window=backtest`), creating it on first use. */
   backtestWindowOpen(): Promise<void>;
   /**

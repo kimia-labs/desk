@@ -6,7 +6,7 @@ import type { DataSource } from "./source";
 // for 4 bars, then is flat for 4. Everything shown follows from the start time, so the main and
 // the Backtest window (two pages) agree through localStorage. Same gate and limits text as Rust.
 
-type StrategyApi = Pick<DataSource, "strategyRuns" | "strategyPaper" | "strategyGoLive" | "strategyResume" | "strategyStop" | "strategyStopLive">;
+type StrategyApi = Pick<DataSource, "strategyRuns" | "strategyPaper" | "strategyGoLive" | "strategyResume" | "strategyStop">;
 
 type Saved = Pick<StrategyRun, "id" | "mode" | "status" | "message" | "backtestId" | "limits" | "startedAt"> & {
   spec: RunSpec;
@@ -137,9 +137,11 @@ export const mockStrategies: StrategyApi = {
     const isOpen = run.mode === "live" && viewOf(run, Date.now()).position !== 0;
     return end(id, "stopped", isOpen ? "Stopped. Its position is still open." : "Stopped.");
   },
-  async strategyStopLive() {
-    const live = read().filter((r) => r.mode === "live" && r.status !== "stopped");
-    for (const r of live) await mockStrategies.strategyStop(r.id);
-    return live.length;
-  },
 };
+
+/** Panic: ends every live run, paused ones too. */
+export async function stopMockLive() {
+  const live = read().filter((r) => r.mode === "live" && r.status !== "stopped");
+  for (const r of live) await mockStrategies.strategyStop(r.id);
+  return live.length;
+}

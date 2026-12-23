@@ -29,10 +29,11 @@ import { TAKER_FEE, estLiq, findReducible, groupOf, maintMarginOf, marginFor, si
 import type { OrderKind, TpSl } from "@/model";
 import type { AlgoKind, AlgoState, EquityPoint, FundingRate, LossLimit, OrderOutcome, PairLeg, PairState, SwapCheck, Transfer, VenueFlows } from "@/gen";
 import { mockBacktests } from "./mockBacktest";
-import { mockStrategies, pauseMockLive } from "./mockStrategies";
+import { mockStrategies, pauseMockLive, stopMockLive } from "./mockStrategies";
 import { SOL_RESERVE } from "@/lib/spotTrade";
 import { swapSide } from "@/store/journal";
-import { mockSpotPro } from "./mockSpotPro";
+import { mockSpotPro, stopMockSpotPro } from "./mockSpotPro";
+import { mockPanic } from "./mockPanic";
 import { mockCg, setCgState } from "./mockCg";
 import { orderLog } from "./mockOrderLog";
 import { sends } from "./mockSend";
@@ -726,6 +727,20 @@ let flattenAtLimit = false;
 let telegramChat: string | null = null;
 let telegramCommands = false;
 
+const notices: string[] = [];
+const noticeListeners = new Set<() => void>();
+function tellMock(text: string) {
+  notices.push(text);
+  noticeListeners.forEach((cb) => cb());
+}
+
+/** Panic: trailing stops go on, they only protect. */
+function stopAlgos() {
+  for (const a of algos.values()) {
+    if (a.state.spec.kind.type !== "trail" && ["running", "paused"].includes(a.state.status)) updateAlgo(a, { status: "cancelled" });
+  }
+}
+
 const mockLossLimit = (): LossLimit => ({
   limitUsd: lossLimitUsd,
   pnlUsd: lossLimitUsd === null ? 0 : MOCK_DAY_PNL,
@@ -878,6 +893,7 @@ export const mockSource: DataSource = {
   ...mockCg,
   ...mockSpotPro,
   ...extras.api,
+  ...mockPanic(() => mockSource, { byItself: () => (stopMockSpotPro(), stopMockLive()), algos: stopAlgos }, tellMock),
 
   async markets(venue) {
     await live(venue);
@@ -1207,12 +1223,6 @@ export const mockSource: DataSource = {
     if (a.state.status !== "running" && a.state.status !== "paused") fail("rejected", "algo already ended");
     updateAlgo(a, { status: "cancelled" });
   },
-  async algoStopAll() {
-    for (const a of algos.values()) {
-      if (a.state.spec.kind.type !== "trail" && ["running", "paused"].includes(a.state.status)) updateAlgo(a, { status: "cancelled" });
-    }
-    return [];
-  },
   async algoList() {
     return [...algos.values()].map((a) => a.state);
   },
@@ -1224,12 +1234,19 @@ export const mockSource: DataSource = {
     if (mockLossLimit().locked) fail("rejected", "today's limit was reached; change it after 00:00 UTC");
     lossLimitUsd = limitUsd;
     flattenAtLimit = flatten;
+    if (mockLossLimit().locked && flatten) {
+      tellMock("Daily loss limit reached: only closing trades go through until 00:00 UTC. Desk closes everything now");
+      void mockSource.panic("flatten").then(({ left }) => left.length === 0 && tellMock("Daily loss limit: everything is closed. Spot tokens were not sold"));
+    }
     return mockLossLimit();
   },
   async noticesTake() {
-    return [];
+    return notices.splice(0);
   },
-  onNotice: () => () => {},
+  onNotice(cb) {
+    noticeListeners.add(cb);
+    return () => void noticeListeners.delete(cb);
+  },
   async alertSend() {},
   async telegramGet() {
     return { chat: telegramChat, commands: telegramCommands };

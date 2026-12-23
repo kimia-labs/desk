@@ -36,6 +36,10 @@ struct Saved {
     /// PnL as last read, per wallet and venue: a switch or a restart must not start over.
     #[serde(default)]
     pnl: HashMap<String, f64>,
+    /// The wallet to close everything of since `locked_day`; gone once that ran to its end. Saved
+    /// with the lock, so a crash in between can't lose it.
+    #[serde(default)]
+    closing: Option<String>,
 }
 
 impl Saved {
@@ -209,6 +213,7 @@ impl LossGuard {
         let hit = is_over && s.saved.locked_day != Some(day);
         if hit {
             s.saved.locked_day = Some(day);
+            s.saved.closing = s.saved.flatten.then(|| owner.to_string());
         }
         if s.saved != before
             && let Err(e) = self.save(&s.saved)
@@ -216,6 +221,36 @@ impl LossGuard {
             tracing::warn!(error = %e, "daily loss count not saved");
         }
         hit
+    }
+
+    pub fn has_closing(&self) -> bool {
+        self.state().saved.closing.is_some()
+    }
+
+    /// Is everything `wallet` holds still to be closed?
+    pub fn is_closing(&self, wallet: &str) -> bool {
+        self.state().saved.closing.as_deref() == Some(wallet)
+    }
+
+    pub fn closing_ended(&self) {
+        let mut s = self.state();
+        s.saved.closing = None;
+        if let Err(e) = self.save(&s.saved) {
+            tracing::warn!(error = %e, "end of closing not saved");
+        }
+    }
+
+    /// Past its day new positions may be open that the limit has nothing to do with: true when
+    /// it gave up on one.
+    pub fn drop_old_closing(&self, now_ms: i64) -> bool {
+        let is_old = {
+            let s = self.state();
+            s.saved.closing.is_some() && s.saved.locked_day != Some(day_start(now_ms))
+        };
+        if is_old {
+            self.closing_ended();
+        }
+        is_old
     }
 
     /// Venues whose oldest fills of today couldn't be had: counted as far as they go, and named.
@@ -311,6 +346,31 @@ mod tests {
         assert!(restarted.check_open(NOON).is_err());
         assert!(restarted.check_open(NOON + DAY_MS).is_ok());
         assert_eq!(restarted.status(NOON + DAY_MS).limit_usd, Some(100.0));
+    }
+
+    #[test]
+    fn closing_is_due_once_a_day_and_survives_a_restart() {
+        let g = guard("closing");
+        let me = ME.to_string();
+        g.set(Some(100.0), true, NOON).unwrap();
+        assert!(!g.is_closing(&me));
+        let over = || vec![(VenueId::Phoenix, Some(-150.0))];
+        assert!(g.record(&ME, over(), NOON));
+        let g = LossGuard::new(g.path.parent().unwrap()).0;
+        assert!(g.is_closing(&me) && !g.is_closing(&OTHER.to_string()));
+        assert!(!g.drop_old_closing(NOON));
+        g.closing_ended();
+        let g = LossGuard::new(g.path.parent().unwrap()).0;
+        assert!(!g.record(&ME, over(), NOON + 1), "hit once a day");
+        assert!(!g.has_closing());
+        // the next day's is its own; one left from the day before is given up
+        assert!(g.record(&ME, over(), NOON + DAY_MS));
+        assert!(g.is_closing(&me) && g.drop_old_closing(NOON + 2 * DAY_MS));
+        assert!(!g.has_closing());
+        // not asked for
+        let g = guard("closing-off");
+        g.set(Some(100.0), false, NOON).unwrap();
+        assert!(g.record(&ME, over(), NOON) && !g.has_closing());
     }
 
     #[test]

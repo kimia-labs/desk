@@ -19,6 +19,7 @@ use ts_rs::{Config, TS};
 
 use crate::copy::{CopyConfig, CopyEntry, CopyFollow, CopySize, CopySource, CopyState, CopyStatus};
 use crate::dto::*;
+use crate::exits::{PanicAsk, PanicKind, Report};
 use crate::order_log::{OrderAction, OrderFrom, OrderLogEntry, OrderOutcomeKind};
 use crate::send::SendPreview;
 use crate::spot_limits::{SpotOrder, SpotOrderKind, SpotOrderRequest, SpotOrderStatus};
@@ -204,6 +205,9 @@ fn generate() -> String {
         OptionIv,
         LossLimit,
         DeadManStatus,
+        PanicKind,
+        Report,
+        PanicAsk,
         TelegramStatus,
         OwnRpc,
         SpotOrderKind,

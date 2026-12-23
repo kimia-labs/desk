@@ -70,4 +70,3 @@ export async function resumeStrategy(run: StrategyRun): Promise<boolean> {
 }
 
 export const stopStrategy = (id: string) => act("Stop", () => source.strategyStop(id));
-export const stopLiveStrategies = () => act("Stop strategies", () => source.strategyStopLive());

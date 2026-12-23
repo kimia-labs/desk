@@ -16,7 +16,8 @@ use crate::app::{App, unix_ms};
 use crate::auto::{blocked, reason};
 use crate::commands::R;
 use crate::dto::TelegramStatus;
-use crate::exits::{Report, amount, is_sellable};
+use crate::exits::{By, PanicKind, Report, amount, is_sellable};
+use crate::order_log::OrderFrom;
 use crate::strategies::Strategies;
 use crate::telegram::Telegram;
 
@@ -56,26 +57,11 @@ struct Desk {
     strategies: Arc<Strategies>,
 }
 
-impl Desk {
-    /// Ends what trades by itself; without that it could trade again after the exit.
-    async fn stop(&self) -> Report {
-        let mut done = vec![];
-        let left = self.app.auto_stop_all();
-        match self.strategies.stop_live().await {
-            0 => {}
-            n => done.push(format!("{n} live strategies stopped")),
-        }
-        let mut report = Report { done, left };
-        report.left.extend(self.app.algo_stop_all().await);
-        report
-    }
-}
-
-fn joined(mut a: Report, b: Report) -> Report {
-    a.done.extend(b.done);
-    a.left.extend(b.left);
-    a
-}
+/// Never asks for anything at the Mac.
+const BY: By = By {
+    from: OrderFrom::Telegram,
+    window: None,
+};
 
 #[async_trait]
 impl Exits for Desk {
@@ -98,13 +84,13 @@ impl Exits for Desk {
             .then(|| "An algo still runs there and may trade it again. /panic stops it".into())
     }
     async fn close(&self, targets: Vec<Position>) -> Report {
-        self.app.exit_close_each(targets).await
+        self.app.exit_close_each(targets, &BY).await
     }
     async fn cancel(&self) -> Report {
-        joined(self.stop().await, self.app.exit_cancel_all().await)
+        (self.app.panic(&self.strategies, PanicKind::Cancel, &BY)).await
     }
     async fn panic(&self) -> Report {
-        joined(self.stop().await, self.app.exit_everything().await)
+        (self.app.panic(&self.strategies, PanicKind::Flatten, &BY)).await
     }
 }
 
@@ -177,23 +163,8 @@ fn say(text: impl Into<String>) -> Reply {
 }
 
 fn told(what: &str, r: Report) -> Reply {
-    let list = |title: &str, lines: &[String]| match lines.is_empty() {
-        true => String::new(),
-        false => format!("\n{title}\n- {}", lines.join("\n- ")),
-    };
-    let empty = r.done.is_empty() && r.left.is_empty();
-    let text = format!(
-        "{what} from Telegram:{}{}{}",
-        list("Done:", &r.done),
-        list("NOT done, check in Desk:", &r.left),
-        if empty {
-            " there was nothing to do"
-        } else {
-            ""
-        }
-    );
     Reply {
-        text,
+        text: r.text(&format!("{what} from Telegram")),
         button: None,
         is_done: true,
     }
@@ -329,8 +300,9 @@ impl Remote {
                         None => left.push(format!("{}: can't be read now", amount(&t))),
                     }
                 }
-                let done = desk.close(close).await;
-                told("Close", joined(Report { done: vec![], left }, done))
+                let mut report = desk.close(close).await;
+                report.left.extend(left);
+                told("Close", report)
             }
             Action::Cancel => told("Cancel all", desk.cancel().await),
             Action::Panic => told("Panic", desk.panic().await),
@@ -465,7 +437,10 @@ mod tests {
         async fn close(&self, targets: Vec<Position>) -> Report {
             let done: Vec<String> = targets.iter().map(amount).collect();
             self.did.lock().unwrap().push(format!("close {done:?}"));
-            Report { done, left: vec![] }
+            Report {
+                done,
+                ..Report::default()
+            }
         }
         async fn cancel(&self) -> Report {
             self.did.lock().unwrap().push("cancel".into());
@@ -476,6 +451,7 @@ mod tests {
             Report {
                 done: vec!["1 SOL long on Pacifica".into()],
                 left: vec!["Phoenix can't be read, check it".into()],
+                refused: false,
             }
         }
     }
