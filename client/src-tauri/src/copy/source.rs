@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use desk_jup_predict::USDC_MINT;
-use desk_model::{Error, OrderRequest, OrderResult, Result, VenueId};
+use desk_model::{Decimal, Error, OrderRequest, OrderResult, Result, Side, TpSl, VenueId};
 use desk_phoenix::tx::Rpc;
 use serde_json::{Value, json};
 
@@ -271,6 +271,18 @@ impl CopyWorld for Arc<App> {
             }
         }
         Ok(result)
+    }
+    async fn perp_stop(&self, coin: &str, long: bool, at: Decimal) -> Result<()> {
+        if let Some(why) = crate::auto::blocked(self, false) {
+            return Err(Error::Other(why));
+        }
+        let side = if long { Side::Long } else { Side::Short };
+        let stop = TpSl {
+            trigger_price: at,
+            limit_price: None,
+        };
+        self.set_position_tpsl(HL, coin, side, None, Some(&stop))
+            .await
     }
     async fn perp_status(&self, client_id: &str) -> Result<Option<OrderResult>> {
         self.order_status(HL, client_id).await

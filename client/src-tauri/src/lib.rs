@@ -15,6 +15,7 @@ mod guard;
 mod history;
 #[cfg(target_os = "macos")]
 mod lifecycle;
+mod lost_stops;
 mod lp;
 mod moves;
 mod options;

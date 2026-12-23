@@ -19,7 +19,7 @@ use desk_engine::algo::plan::{dec, float, floor_to};
 use desk_engine::pair::new_id;
 use desk_model::{
     Decimal, Error, OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Pubkey, Result,
-    Side, Size, SpotMoney, SpotQuote, SpotQuoteRequest,
+    Side, Size, SpotMoney, SpotQuote, SpotQuoteRequest, TpSl,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -47,6 +47,7 @@ const MIN_USD: f64 = 1.0;
 const MAX_SLIPPAGE_BPS: u32 = 500;
 /// Of a buy, lost if it were sold right away: more means the token can hardly be sold.
 const MAX_ROUND_TRIP: f64 = 0.1;
+const MAX_STOP_PCT: f64 = 50.0;
 /// Closing at least this share is closing all.
 const ALL: f64 = 0.999;
 
@@ -86,6 +87,11 @@ pub struct CopyConfig {
     pub slippage_bps: u32,
     /// Also copy their sells and closes.
     pub copy_exits: bool,
+    /// Perps: how far the price may go against the position before a stop-loss closes it,
+    /// percent of what it cost on average. None, also in follows saved before this was here: no
+    /// stop-loss.
+    #[serde(default)]
+    pub stop_loss_pct: Option<f64>,
     /// Mints, tickers or coins never bought.
     pub blocklist: Vec<String>,
     /// Priority fee of the swaps.
@@ -254,6 +260,8 @@ pub(crate) trait CopyWorld: World {
     async fn token(&self, mint: &str) -> Result<(String, bool)>;
     async fn perp(&self, coin: &str) -> Result<PerpNow>;
     async fn perp_order(&self, req: &OrderRequest) -> Result<OrderResult>;
+    /// One stop-loss for the whole position, in place of those it has.
+    async fn perp_stop(&self, coin: &str, long: bool, at: Decimal) -> Result<()>;
     async fn perp_status(&self, client_id: &str) -> Result<Option<OrderResult>>;
     /// Keeps the wallet of `dir` in use while the answer lives. None: it changed.
     fn stay(&self, dir: &Path) -> Option<Box<dyn Send>>;
@@ -301,6 +309,14 @@ impl CopyConfig {
         if !(1..=MAX_SLIPPAGE_BPS).contains(&self.slippage_bps) {
             return Err(reject("slippage must be 0.01% to 5%"));
         }
+        if let Some(pct) = self.stop_loss_pct {
+            if self.source == CopySource::Solana {
+                return Err(reject("only copied perps can have a stop-loss"));
+            }
+            if !(above_0(pct) && pct <= MAX_STOP_PCT) {
+                return Err(reject("the stop-loss must be above 0 and at most 50%"));
+            }
+        }
         crate::spot::check_fee(self.fee)
     }
 
@@ -320,6 +336,25 @@ impl CopyConfig {
         };
         want.min(self.max_trade_usd)
     }
+}
+
+/// `pct` of the price against a position that opened at `entry`. The venue rounds it to its steps.
+fn stop_at(entry: f64, pct: f64, long: bool) -> Decimal {
+    let part = if long { -pct } else { pct };
+    dec(entry * (1.0 + part / 100.0))
+}
+
+/// The stop-loss closes the whole position, so all of it has to be this follow's.
+fn check_own(c: &CopyConfig, h: Option<&Held>, m: &PerpNow, long: bool) -> Check<()> {
+    let own = h.filter(|h| h.long == long).map_or(0.0, |h| h.amount);
+    if c.stop_loss_pct.is_some() && m.held.abs() > own + m.lot / 2.0 {
+        return Err(
+            "you hold some of it that wasn't copied from this wallet, and the stop-loss would \
+             close that too"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Off by how much from their price; None when it is within the limit.
@@ -715,7 +750,21 @@ impl Copier {
                 },
                 _ => None,
             };
-            told.into_iter().for_each(|t| world.tell(t));
+            let Some(told) = told else { continue };
+            world.tell(told);
+            // the venue drops the stop-loss of an entry that ended part-filled
+            let doubt = "The position may have NO stop-loss: check it now";
+            let is_perp = sources.get(&e.follow_id) == Some(&CopySource::Hyperliquid);
+            let is_copied =
+                |s: &Saved| (s.log.iter()).any(|x| x.id == e.id && x.status == CopyStatus::Copied);
+            // while this lives the wallet can't change under the stop
+            if is_perp
+                && is_copied(&self.of(dir).saved)
+                && let Some(_held) = world.stay(dir)
+                && let Some(problem) = self.join_stops(dir, world, &e, Some(doubt.into())).await
+            {
+                world.tell(format!("{}: {problem}", e.what));
+            }
         }
     }
 
@@ -1021,6 +1070,7 @@ impl Copier {
         if m.held != 0.0 && (m.held > 0.0) != *long {
             return Err("you hold the other side of it".into());
         }
+        check_own(c, f.held.get(coin), &m, *long)?;
         let at = if *long { m.ask } else { m.bid };
         if let Some(why) = drift(at, *px, c.max_drift_pct) {
             return Err(why.into());
@@ -1034,13 +1084,19 @@ impl Copier {
             return Err(format!("${want:.2} is under the venue's smallest order").into());
         }
         self.fits(dir, world, f, usd, now).await?;
+        let mut order = perp_order(coin, *long, lots, false, c.slippage_bps);
+        // goes out with the entry, so the position is never without one
+        order.stop_loss = c.stop_loss_pct.map(|pct| TpSl {
+            trigger_price: stop_at(at, pct, *long),
+            limit_price: None,
+        });
         Ok(Plan {
             what: what(did),
             symbol: coin.clone(),
             opens: true,
             long: *long,
             usd,
-            order: Order::Perp(perp_order(coin, *long, lots, false, c.slippage_bps)),
+            order: Order::Perp(order),
         })
     }
 
@@ -1163,7 +1219,11 @@ impl Copier {
                 let note = flips.then(|| "They turned around; the other side is not copied".into());
                 self.book(dir, &e.id, Some((r.filled_size, px)), note);
                 let usd = r.filled_size * px;
-                format!("Copied {name}: {} for ${usd:.2}", e.what)
+                let told = format!("Copied {name}: {} for ${usd:.2}", e.what);
+                match self.join_stops(dir, world, &e, r.message).await {
+                    Some(problem) => format!("{told}. {problem}"),
+                    None => told,
+                }
             }
             Ok(r) if is_final(&r) => {
                 let why = r.message.unwrap_or_else(|| "nothing filled".into());
@@ -1172,15 +1232,7 @@ impl Copier {
             }
             Ok(_) | Err(Error::Unknown(_)) => {
                 let note = "Sent, not confirmed yet. Desk keeps checking and doesn't send it again";
-                let marked = self.change(dir, |s| {
-                    if let Some(x) = s.log.iter_mut().find(|x| x.id == e.id) {
-                        (x.status, x.note) = (CopyStatus::Unknown, Some(note.into()));
-                    }
-                    Ok(())
-                });
-                if let Err(err) = marked {
-                    tracing::warn!(error = %err, "unknown copy trade not saved");
-                }
+                self.mark(dir, &e.id, CopyStatus::Unknown, note.into());
                 format!("{} of {name} was sent but isn't confirmed", e.what)
             }
             // every other error: nothing traded
@@ -1192,6 +1244,55 @@ impl Copier {
             }
         };
         world.tell(told);
+    }
+
+    /// Each copied entry brings a stop-loss of its own. This makes them one for the whole position:
+    /// adding doesn't pile them up, and the venue shrinks and drops it with the position.
+    /// `refused`: what the venue said about the entry's own. Returns what is wrong now, also noted.
+    async fn join_stops(
+        &self,
+        dir: &Path,
+        world: &dyn CopyWorld,
+        e: &CopyEntry,
+        refused: Option<String>,
+    ) -> Option<String> {
+        let (config, h) = {
+            let mut s = self.of(dir);
+            let f = s.saved.follow(&e.follow_id)?;
+            (f.config.clone(), f.held.get(&e.symbol)?.clone())
+        };
+        let pct = config.stop_loss_pct.filter(|_| e.opens)?;
+        let set = async {
+            // time passes while an order isn't confirmed
+            let m = world.perp(&e.symbol).await.map_err(|e| reason(&e))?;
+            check_own(&config, Some(&h), &m, h.long)?;
+            let at = stop_at(h.cost_usd / h.amount, pct, h.long);
+            let set = world.perp_stop(&e.symbol, h.long, at).await;
+            set.map_err(|e| reason(&e))
+        };
+        let why: String = set.await.err()?;
+        let problem = match refused {
+            Some(refused) => format!("{refused}. Desk tried again: {why}"),
+            None => format!(
+                "Check the {} stop-loss: Desk could not set one for the whole position, only the \
+                 one sent with this trade ({why})",
+                e.symbol
+            ),
+        };
+        self.mark(dir, &e.id, CopyStatus::Copied, problem.clone());
+        Some(problem)
+    }
+
+    fn mark(&self, dir: &Path, entry: &str, status: CopyStatus, note: String) {
+        let marked = self.change(dir, |s| {
+            if let Some(e) = s.log.iter_mut().find(|e| e.id == entry) {
+                (e.status, e.note) = (status, Some(note));
+            }
+            Ok(())
+        });
+        if let Err(e) = marked {
+            tracing::warn!(error = %e, "note on a copied trade not saved");
+        }
     }
 
     fn book(&self, dir: &Path, entry: &str, fill: Option<(f64, f64)>, note: Option<String>) {

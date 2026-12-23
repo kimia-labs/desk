@@ -26,6 +26,9 @@ struct Fake {
     perp: Mutex<PerpNow>,
     perp_orders: Mutex<Vec<OrderRequest>>,
     perp_answers: Mutex<VecDeque<Result<OrderResult>>>,
+    /// Coin, long side, level.
+    stops: Mutex<Vec<(String, bool, String)>>,
+    stop_answers: Mutex<VecDeque<Error>>,
     status: Mutex<Option<OrderResult>>,
     wallet_changed: Mutex<bool>,
 }
@@ -81,6 +84,12 @@ impl CopyWorld for Fake {
         };
         Ok(filled(float(size), 100.0))
     }
+    async fn perp_stop(&self, coin: &str, long: bool, at: Decimal) -> Result<()> {
+        let at = at.round_dp(4).normalize().to_string();
+        (self.stops.lock().unwrap()).push((coin.into(), long, at));
+        let refused = self.stop_answers.lock().unwrap().pop_front();
+        refused.map_or(Ok(()), Err)
+    }
     async fn perp_status(&self, _: &str) -> Result<Option<OrderResult>> {
         Ok(self.status.lock().unwrap().clone())
     }
@@ -116,6 +125,7 @@ fn config(source: CopySource) -> CopyConfig {
         max_drift_pct: 2.0,
         slippage_bps: 50,
         copy_exits: true,
+        stop_loss_pct: None,
         blocklist: vec![],
         fee: fee(),
     }
@@ -154,6 +164,8 @@ impl Rig {
                 }),
                 perp_orders: Mutex::default(),
                 perp_answers: Mutex::default(),
+                stops: Mutex::default(),
+                stop_answers: Mutex::default(),
                 status: Mutex::default(),
                 wallet_changed: Mutex::default(),
             },
@@ -555,6 +567,105 @@ async fn perps_against_your_own_position_too_small_or_moved_are_skipped() {
     assert_eq!(r.perps(), 0);
 }
 
+fn with_stop() -> CopyConfig {
+    CopyConfig {
+        stop_loss_pct: Some(5.0),
+        ..config(CopySource::Hyperliquid)
+    }
+}
+
+#[tokio::test]
+async fn copied_perps_bring_a_stop_and_keep_one_for_the_whole_position() {
+    let mut c = with_stop();
+    c.max_day_usd = 500.0;
+    let mut r = Rig::new("stop", c).await;
+    r.they(perp(true, true, 0.0)).await;
+    r.world.perp.lock().unwrap().held = 0.49;
+    // bought higher: the one stop moves to 5% under the average
+    (r.world.perp_answers.lock().unwrap()).push_back(Ok(filled(0.49, 102.0)));
+    let e = r.they(perp(true, true, 0.0)).await;
+    assert_eq!((e.status, e.note), (CopyStatus::Copied, None));
+    // closes send no stop: the venue shrinks and drops the position's own
+    r.world.perp.lock().unwrap().held = 0.98;
+    r.they(perp(false, true, 0.5)).await;
+    r.world.perp.lock().unwrap().held = 0.49;
+    r.they(perp(false, true, 1.0)).await;
+    let sent: Vec<_> = (r.world.perp_orders.lock().unwrap().iter())
+        .map(|o| (o.stop_loss.clone()).map(|s| s.trigger_price.normalize().to_string()))
+        .collect();
+    let own = Some("95.095".to_owned());
+    assert_eq!(sent, [own.clone(), own, None, None]);
+    let stop = |at: &str| ("SOL".to_owned(), true, at.to_owned());
+    assert_eq!(*r.world.stops.lock().unwrap(), [stop("95"), stop("95.95")]);
+
+    r.world.perp.lock().unwrap().held = 0.0;
+    r.they(perp(true, false, 0.0)).await;
+    let last = r.world.perp_orders.lock().unwrap().last().cloned().unwrap();
+    let at = last.stop_loss.unwrap().trigger_price;
+    assert_eq!(at.normalize().to_string(), "104.895", "above a short");
+    assert!(!r.world.stops.lock().unwrap().last().unwrap().1);
+}
+
+#[tokio::test]
+async fn a_refused_stop_is_told_and_noted() {
+    let mut r = Rig::new("stop-refused", with_stop()).await;
+    (r.world.stop_answers.lock().unwrap()).push_back(reject("Bad trigger"));
+    let e = r.they(perp(true, true, 0.0)).await;
+    assert!(e.note.unwrap().contains("only the one sent with"));
+    // neither went in
+    r.world.perp.lock().unwrap().held = 0.49;
+    (r.world.stop_answers.lock().unwrap()).push_back(reject("Bad trigger"));
+    (r.world.perp_answers.lock().unwrap()).push_back(Ok(OrderResult {
+        message: Some("The position has NO stop-loss".into()),
+        ..filled(0.4, 100.0)
+    }));
+    let e = r.they(perp(true, true, 0.0)).await;
+    assert_eq!(e.status, CopyStatus::Copied);
+    assert!(e.note.unwrap().contains("NO stop-loss"));
+    let told = r.world.market.told.lock().unwrap().join("|");
+    assert!(told.contains("Bad trigger") && told.contains("NO stop-loss"));
+}
+
+#[tokio::test]
+async fn a_position_that_is_partly_yours_gets_no_stop_from_a_copy() {
+    let mut r = Rig::new("stop-mixed", with_stop()).await;
+    r.world.perp.lock().unwrap().held = 1.0;
+    let e = r.they(perp(true, true, 0.0)).await;
+    assert!(e.note.unwrap().contains("wasn't copied"));
+    assert_eq!((r.perps(), r.world.stops.lock().unwrap().len()), (0, 0));
+}
+
+#[tokio::test]
+async fn a_copy_confirmed_after_a_restart_gets_its_stop_once() {
+    let mut r = Rig::new("stop-late", with_stop()).await;
+    (r.world.perp_answers.lock().unwrap()).push_back(Err(Error::Unknown("lost".into())));
+    r.they(perp(true, true, 0.0)).await;
+    assert!(r.world.stops.lock().unwrap().is_empty());
+    r.copier = Copier::default();
+    r.world.perp.lock().unwrap().held = 0.3;
+    *r.world.status.lock().unwrap() = Some(filled(0.3, 100.0));
+    r.tick().await;
+    r.tick().await;
+    assert_eq!((r.perps(), r.world.stops.lock().unwrap().len()), (1, 1));
+}
+
+/// A follow saved before the setting existed goes on without a stop-loss.
+#[tokio::test]
+async fn an_old_follow_loads_and_trades_as_before() {
+    let mut r = Rig::new("stop-old", config(CopySource::Hyperliquid)).await;
+    let file = r.dir.join(FILE);
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let config = v["follows"][0]["config"].as_object_mut().unwrap();
+    config.remove("stopLossPct").unwrap();
+    std::fs::write(&file, v.to_string()).unwrap();
+    r.copier = Copier::default();
+    r.tick().await;
+    assert!(r.follow().on);
+    r.they(perp(true, true, 0.0)).await;
+    assert_eq!(r.world.perp_orders.lock().unwrap()[0].stop_loss, None);
+    assert!(r.world.stops.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn an_unknown_perp_order_is_looked_up_not_sent_again() {
     let mut r = Rig::new("perp-unknown", config(CopySource::Hyperliquid)).await;
@@ -578,7 +689,7 @@ async fn an_unknown_perp_order_is_looked_up_not_sent_again() {
 fn bad_limits_are_refused() {
     let ok = config(CopySource::Solana);
     ok.check().unwrap();
-    let bad: [fn(&mut CopyConfig); 9] = [
+    let bad: [fn(&mut CopyConfig); 10] = [
         |c| c.address = "0x12".into(),
         |c| c.size = CopySize::Fixed(f64::NAN),
         |c| c.size = CopySize::Percent(101.0),
@@ -588,11 +699,18 @@ fn bad_limits_are_refused() {
         |c| c.max_drift_pct = 21.0,
         |c| c.slippage_bps = 501,
         |c| c.source = CopySource::Hyperliquid,
+        |c| c.stop_loss_pct = Some(5.0),
     ];
     for (i, f) in bad.iter().enumerate() {
         let mut c = ok.clone();
         f(&mut c);
         assert!(c.check().is_err(), "{i}");
+    }
+    let mut c = with_stop();
+    c.check().unwrap();
+    for pct in [0.0, 50.1, f64::NAN] {
+        c.stop_loss_pct = Some(pct);
+        assert!(c.check().is_err(), "{pct}");
     }
 }
 

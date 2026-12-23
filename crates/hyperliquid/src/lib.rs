@@ -8,6 +8,7 @@ mod guard;
 mod markets;
 mod order;
 mod parse;
+mod restore;
 mod twap;
 mod ws;
 
@@ -22,8 +23,8 @@ use desk_model::intents::{Intents, verdict};
 use desk_model::{
     Book, Candle, Decimal, Error, Event, Fill, FillHistory, FundingPayment, FundingRate,
     MarginMode, Market, OnBook, OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus,
-    Pubkey, Result, Side, Signer, Subscription, Ticker, TimeInForce, TpSl, Transfer, TwapRequest,
-    Venue, VenueAccount, VenueId, VenueTwap,
+    Pubkey, Result, SentStop, Side, Signer, StopCheck, Subscription, Ticker, TimeInForce, TpSl,
+    Transfer, TwapRequest, Venue, VenueAccount, VenueId, VenueTwap,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -1066,6 +1067,14 @@ impl Venue for Hyperliquid {
 
     async fn guard_fills(&self, signer: Option<&dyn Signer>) -> Vec<String> {
         self.run_guards(signer).await
+    }
+
+    async fn restore_stops(
+        &self,
+        entries: &[SentStop],
+        signer: Option<&dyn Signer>,
+    ) -> Vec<(String, StopCheck)> {
+        self.restore(entries, signer).await
     }
 
     async fn order_status(&self, _owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {

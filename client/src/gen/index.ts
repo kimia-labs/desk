@@ -1301,6 +1301,12 @@ maxDriftPct: number, slippageBps: number,
  */
 copyExits: boolean, 
 /**
+ * Perps: how far the price may go against the position before a stop-loss closes it,
+ * percent of what it cost on average. None, also in follows saved before this was here: no
+ * stop-loss.
+ */
+stopLossPct: number | null, 
+/**
  * Mints, tickers or coins never bought.
  */
 blocklist: Array<string>, 

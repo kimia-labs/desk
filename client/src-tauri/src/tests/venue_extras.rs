@@ -6,7 +6,7 @@ use crate::app::unix_ms;
 const MIN: i64 = 60_000;
 
 /// An unlocked wallet with Hyperliquid linked.
-async fn linked(dir: &std::path::Path) -> (Rig, Arc<FakeVenue>) {
+pub(super) async fn linked(dir: &std::path::Path) -> (Rig, Arc<FakeVenue>) {
     let venues = vec![venue(VenueId::Hyperliquid, 0)];
     let r = rig_venues(venues, stores(&keys(), dir), dir.into());
     r.create().await;

@@ -15,7 +15,7 @@ import { useAccount } from "@/store/account";
 import { useSession } from "@/store/session";
 import type { WidgetModule } from "@/widgets/types";
 import { CopyFormDialog } from "./CopyFormDialog";
-import { copyLimits, nameOf } from "./copyForm";
+import { copyLimits, nameOf, stopText } from "./copyForm";
 
 const POLL_MS = 3_000;
 
@@ -23,7 +23,7 @@ export const STATUS_TEXT: Record<CopyStatus, string> = { skipped: "Skipped", sen
 const STATUS_TONE: Record<CopyStatus, string> = { skipped: "text-muted-foreground", sending: "", copied: "text-pos", failed: "text-neg", unknown: "text-warn" };
 
 export const RISK =
-  "Desk will trade with your money without asking each time. The wallet can lose, trade against its followers or buy tokens to sell them to you, and you always get a later price. You can lose all you allow here. Copied trades have no stop-loss. Desk stops at your limits, and Panic switches it off.";
+  "Desk will trade with your money without asking each time. The wallet can lose, trade against its followers or buy tokens to sell them to you, and you always get a later price. You can lose all you allow here. Desk stops at your limits, and Panic switches it off.";
 
 function FollowRow({ follow, onSwitch, onEdit, onRemove }: { follow: CopyFollow; onSwitch: (on: boolean) => void; onEdit: () => void; onRemove: () => void }) {
   const { config: c, on } = follow;
@@ -44,6 +44,7 @@ function FollowRow({ follow, onSwitch, onEdit, onRemove }: { follow: CopyFollow;
         <span>
           Open {formatUsd(follow.openUsd)} of {formatUsd(c.maxOpenUsd)}
         </span>
+        {c.source === "hyperliquid" && <span className={cn(c.stopLossPct === null && "text-warn")}>{c.stopLossPct === null ? "No stop-loss" : `Stop-loss ${c.stopLossPct}%`}</span>}
         <span>{c.copyExits ? "Copies exits" : "Entries only"}</span>
         <span className="ml-auto flex gap-1">
           <Button size="xs" variant="ghost" onClick={onEdit}>
@@ -161,7 +162,7 @@ function CopyTrading() {
         open={enabling !== null}
         onOpenChange={(open) => !open && setEnabling(null)}
         title={`Copy ${enabling?.config.name ?? "this wallet"} automatically?`}
-        description={`${RISK} At most ${formatUsd(enabling?.config.maxTradeUsd ?? 0)} a trade, ${formatUsd(enabling?.config.maxDayUsd ?? 0)} a day and ${formatUsd(enabling?.config.maxOpenUsd ?? 0)} open.`}
+        description={`${RISK} ${enabling ? stopText(enabling.config) : ""} At most ${formatUsd(enabling?.config.maxTradeUsd ?? 0)} a trade, ${formatUsd(enabling?.config.maxDayUsd ?? 0)} a day and ${formatUsd(enabling?.config.maxOpenUsd ?? 0)} open.`}
         confirmLabel="Start copying"
         onConfirm={() => enabling && void enable(enabling)}
       />

@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use desk_model::{
     Book, Candle, Decimal, Error, Event, Fill, FillHistory, FundingPayment, FundingRate,
     MarginMode, Market, OnBook, OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus,
-    PredictionEvent, Pubkey, Result, Side, Signer, Size, Subscription, Ticker, TimeInForce, TpSl,
-    Transfer, TwapRequest, Venue, VenueAccount, VenueId,
+    PredictionEvent, Pubkey, Result, SentStop, Side, Signer, Size, StopCheck, Subscription, Ticker,
+    TimeInForce, TpSl, Transfer, TwapRequest, Venue, VenueAccount, VenueId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -101,6 +101,11 @@ pub struct OrderLogEntry {
     /// "buy 2 at 140, post only".
     pub what: String,
     pub client_id: Option<String>,
+    /// The stop-loss an order was sent with, to find it missing after a restart. Lines of older
+    /// versions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub stop_loss: Option<TpSl>,
     pub outcome: OrderOutcomeKind,
     /// What the venue said, or why it was refused.
     pub answer: Option<String>,
@@ -323,6 +328,7 @@ impl OrderLog {
             symbol: symbol.map(str::to_owned),
             what,
             client_id: None,
+            stop_loss: None,
             outcome: OrderOutcomeKind::Sent,
             answer: None,
             venue_order_id: None,
@@ -345,6 +351,7 @@ impl OrderLog {
         let what = describe(req);
         let mut s = self.draft(wallet, venue, OrderAction::Place, Some(&req.symbol), what);
         s.entry.client_id = Some(req.client_id.clone());
+        s.entry.stop_loss = req.stop_loss.clone();
         self.write(&s.entry);
         s
     }
@@ -744,6 +751,13 @@ impl Venue for Logged {
     }
     async fn guard_fills(&self, signer: Option<&dyn Signer>) -> Vec<String> {
         self.venue.guard_fills(signer).await
+    }
+    async fn restore_stops(
+        &self,
+        entries: &[SentStop],
+        signer: Option<&dyn Signer>,
+    ) -> Vec<(String, StopCheck)> {
+        self.venue.restore_stops(entries, signer).await
     }
     async fn order_status(&self, owner: &Pubkey, client_id: &str) -> Result<Option<OrderResult>> {
         self.venue.order_status(owner, client_id).await

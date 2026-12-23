@@ -18,6 +18,7 @@ use crate::dto::*;
 use crate::transfers::{MoveKind, MoveStatus};
 use desk_wire::{BATCH_EVERY, ErrorKind, Merged};
 
+mod lost_stops;
 mod moves;
 mod venue_extras;
 mod wallets;
@@ -92,6 +93,9 @@ struct FakeVenue {
     /// A fill waits for its stop; what each try could sign with.
     unguarded: AtomicBool,
     guarded_by: Mutex<Vec<Option<Pubkey>>>,
+    /// What `restore_stops` was asked, whether it could sign, and its next answers.
+    restores: Mutex<Vec<(Vec<desk_model::SentStop>, bool)>>,
+    restored: Mutex<std::collections::VecDeque<desk_model::StopCheck>>,
     /// The venue's own running TWAPs.
     twaps: Mutex<Vec<VenueTwap>>,
     /// Scheduled cancels asked for, and whether the venue refuses them.
@@ -126,6 +130,8 @@ fn venue(id: VenueId, fail_runs: usize) -> Arc<FakeVenue> {
         funding: Mutex::default(),
         unguarded: AtomicBool::new(false),
         guarded_by: Mutex::default(),
+        restores: Mutex::default(),
+        restored: Mutex::default(),
         twaps: Mutex::default(),
         schedules: Mutex::default(),
         refuses: AtomicBool::new(false),
@@ -357,6 +363,17 @@ impl Venue for FakeVenue {
         let by = signer.map(|s| s.pubkey());
         self.guarded_by.lock().unwrap().push(by);
         by.map_or(vec!["NO stop-loss".into()], |_| vec![])
+    }
+    async fn restore_stops(
+        &self,
+        entries: &[desk_model::SentStop],
+        signer: Option<&dyn Signer>,
+    ) -> Vec<(String, desk_model::StopCheck)> {
+        (self.restores.lock().unwrap()).push((entries.to_vec(), signer.is_some()));
+        let next = self.restored.lock().unwrap().pop_front();
+        next.map(|c| (entries[0].client_id.clone(), c))
+            .into_iter()
+            .collect()
     }
     async fn order_status(&self, _: &Pubkey, _: &str) -> Result<Option<OrderResult>> {
         Ok(None)
