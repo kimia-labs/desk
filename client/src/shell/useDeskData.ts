@@ -3,6 +3,7 @@ import { startData } from "@/data/connect";
 import { toErrorDto } from "@/data/source";
 import { startChosen } from "@/lib/boot";
 import { startWindowSync } from "@/lib/windowSync";
+import { answerPanicAsks } from "@/shell/PanicMenu";
 import { attachSession } from "@/store/session";
 import { useSettings } from "@/store/settings";
 
@@ -25,8 +26,10 @@ export function useDeskData() {
       startChosen(dataSource, (kind) =>
         startData(kind, serverUrl).then((stopData) => {
           const detachSession = attachSession();
+          const stopAnswering = answerPanicAsks();
           const stopAll = () => {
             detachSession();
+            stopAnswering();
             stopData();
           };
           if (!alive) return stopAll();

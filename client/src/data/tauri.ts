@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { BacktestEvent } from "@/gen";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { BacktestEvent, PanicAsk } from "@/gen";
 import type { StreamEvent } from "@/model";
 import { useAccount } from "@/store/account";
 import { toErrorDto, type DataSource } from "./source";
@@ -79,7 +80,14 @@ export const tauriSource: DataSource = {
   algoResume: (id) => call("algo_resume", { id }),
   algoCancel: (id) => call("algo_cancel", { id }),
   algoList: () => call("algo_list"),
-  algoStopAll: () => call("algo_stop_all"),
+  panic: (kind) => call("panic_run", { kind }),
+  onPanicAsk(cb) {
+    // only this window's: a widget in its own window asks there
+    const off = listen<PanicAsk>("panic-ask", (e) => cb(e.payload), { target: getCurrentWindow().label });
+    return () => void off.then((f) => f());
+  },
+  panicAnswer: (id, ok) => call("panic_answer", { id, ok }),
+  panicSlippageSet: (bps) => call("panic_slippage_set", { bps }),
   lossLimitGet: () => call("loss_limit_get"),
   lossLimitSet: (limitUsd, flatten) => call("loss_limit_set", { limitUsd, flatten }),
   noticesTake: () => call("notices_take"),
@@ -216,7 +224,6 @@ export const tauriSource: DataSource = {
   strategyGoLive: (paperId, limits) => call("strategy_go_live", { paperId, limits }),
   strategyResume: (id) => call("strategy_resume", { id }),
   strategyStop: (id) => call("strategy_stop", { id }),
-  strategyStopLive: () => call("strategy_stop_live"),
   backtestWindowOpen: () => call("backtest_window_open"),
   lspStart(onMessage) {
     const channel = new Channel<string>();

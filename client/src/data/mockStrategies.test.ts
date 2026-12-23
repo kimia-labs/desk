@@ -2,7 +2,7 @@ import { afterEach, expect, setSystemTime, test } from "bun:test";
 import type { RunSummary, StrategyLimits } from "@/gen";
 import { limitsOf } from "@/backtest/results/limits";
 import { mockBacktests } from "./mockBacktest";
-import { mockStrategies as api, pauseMockLive } from "./mockStrategies";
+import { mockStrategies as api, pauseMockLive, stopMockLive } from "./mockStrategies";
 
 const limits: StrategyLimits = { maxPositionUsd: 1000, maxDailyLossUsd: 50, maxOrdersPerHour: 10, leverage: 2, stopLossPct: null };
 const later = (ms: number) => setSystemTime(new Date(Date.now() + ms));
@@ -41,7 +41,7 @@ test("backtest to paper to live, then panic", async () => {
   expect((await api.strategyResume(live.id)).message).toBeUndefined();
 
   later(5_000);
-  expect(await api.strategyStopLive()).toBe(1);
+  expect(await stopMockLive()).toBe(1);
   const runs = await api.strategyRuns();
   expect(runs.find((r) => r.id === live.id)).toMatchObject({ status: "stopped", message: "Stopped. Its position is still open." });
   expect(runs.find((r) => r.id === paper.id)?.status).toBe("running");

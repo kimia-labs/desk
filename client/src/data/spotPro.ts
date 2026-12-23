@@ -19,8 +19,6 @@ export interface SpotProSource {
   /** On: Desk trades by itself. Rejects while Desk is locked or asks on every trade. */
   copySetOn(id: string, on: boolean): Promise<CopyState>;
   copyRemove(id: string): Promise<CopyState>;
-  /** Panic: switches copy trading off and cancels waiting spot orders but stop-losses. Resolves to what is already sent. */
-  autoStopAll(): Promise<string[]>;
   /** Lets the connected Telegram chat send /positions, /close, /cancel and /panic. */
   telegramCommandsSet(on: boolean): Promise<TelegramStatus>;
   /** The trader's own Solana RPC, masked: the address may hold a key. */

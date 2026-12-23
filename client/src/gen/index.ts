@@ -1219,6 +1219,16 @@ cancelsAt?: number | null,
  */
 problem?: string | null, };
 
+export type PanicKind = "cancel" | "close" | "flatten";
+
+export type PanicReport = { done: Array<string>, left: Array<string>, 
+/**
+ * Desk is locked or may not sign: nothing was sent.
+ */
+refused: boolean, };
+
+export type PanicAsk = { id: string, reason: string, orders: Array<[VenueId, OrderRequest]> | null, };
+
 export type TelegramStatus = { 
 /**
  * Who alerts go to; None = not connected.

@@ -30,7 +30,7 @@ const LOSS_LIMIT_POLL_MS = 5_000;
 
 /**
  * One widget in its own window (`?widget=<id>`). Trades like the main window, with its own dialogs. What
- * watches in the background (alerts, algo reports, the loss limit's flatten, notices) runs in the main window only.
+ * watches in the background (alerts, algo reports, notices) runs in the main window only.
  */
 export default function PopoutApp({ id }: { id: string }) {
   const { error, retry } = useDeskData();

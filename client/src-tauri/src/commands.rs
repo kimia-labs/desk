@@ -274,13 +274,6 @@ pub fn algo_cancel(app: S<'_>, id: String) -> R<()> {
     Ok(app.algo_cancel(&id)?)
 }
 
-/// Panic: ends every algo but trailing stops and waits for orders on their way. Returns what is
-/// still out.
-#[tauri::command]
-pub async fn algo_stop_all(app: S<'_>) -> R<Vec<String>> {
-    Ok(app.algo_stop_all().await)
-}
-
 /// Things the user must know that no command returned; each once. A "notice" event says when.
 #[tauri::command]
 pub fn notices_take(app: S<'_>) -> Vec<String> {
@@ -1001,12 +994,6 @@ pub async fn strategy_resume(app: S<'_>, runs: Strats<'_>, id: String) -> R<Stra
 #[tauri::command]
 pub async fn strategy_stop(runs: Strats<'_>, id: String) -> R<StrategyRun> {
     Ok(runs.stop(&id).await?)
-}
-
-/// Panic: stops every live strategy; returns how many.
-#[tauri::command]
-pub async fn strategy_stop_live(runs: Strats<'_>) -> R<usize> {
-    Ok(runs.stop_live().await)
 }
 
 #[tauri::command]

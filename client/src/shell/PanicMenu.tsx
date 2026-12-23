@@ -11,38 +11,27 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { source, toErrorDto } from "@/data/source";
-import { flattenEverything, isSellable } from "@/lib/flatten";
-import { cancelAllOrders, closeAllPositions, plural } from "@/lib/tradeActions";
-import { cancelTargets, stopVenueTwaps, twapsOf } from "@/lib/venueTwaps";
-import type { OrderFrom } from "@/gen";
-import type { Desk } from "@/model";
+import { playFill } from "@/lib/sound";
+import { authorize } from "@/lib/touchId";
+import { plural } from "@/lib/tradeActions";
+import { cancelTargets, twapsOf } from "@/lib/venueTwaps";
+import { WIDGET_ID } from "@/lib/windows";
+import type { PanicKind } from "@/gen";
+import type { Desk, Position } from "@/model";
 import { canTrade, useAccount } from "@/store/account";
-import { useSession } from "@/store/session";
 import { isStoppable, refreshSpotOrders } from "@/store/spotOrders";
-import { activeLive, stopLiveStrategies, useStrategyRuns } from "@/store/strategyRuns";
+import { activeLive, syncAuth, useStrategyRuns } from "@/store/strategyRuns";
 
-// Cancel all / close all / flatten, shared by the navbar menu, Positions header, ⌘⇧X / ⌘⇧F and
-// the daily loss limit. Each stops live strategies and algos first: one still running would
-// trade again. Trailing stops and spot stop-losses go on, they only protect.
+// Cancel all / close all / flatten, shared by the navbar menu, Positions header and ⌘⇧X / ⌘⇧F. Each
+// stops live strategies and algos first: one still running would trade again. Trailing stops and spot
+// stop-losses go on, they only protect.
 
-export type PanicKind = "cancel" | "close" | "flatten";
+const DONE_MS = 6_000;
 
 const perpPositions = (desk: Desk | null) => desk?.venues.flatMap((v) => v.positions).filter((p) => p.kind === "perp") ?? [];
 
-async function reportFlatten(_: Desk | null, from: OrderFrom) {
-  const left = await flattenEverything(from);
-  if (left.length === 0) return void toast.success("Everything is closed. Spot tokens were not sold");
-  toast.error("Not everything is closed", {
-    duration: Infinity,
-    description: (
-      <ul className="flex flex-col gap-1">
-        {left.map((line, i) => (
-          <li key={i}>{line}</li>
-        ))}
-      </ul>
-    ),
-  });
-}
+/** A resolved win is claimed, not sold. */
+const isSellable = (p: Position) => p.kind === "perp" || (p.kind === "prediction" && !p.claimable);
 
 const PANIC = {
   cancel: {
@@ -53,7 +42,6 @@ const PANIC = {
     empty: "Nothing to cancel",
     description: "Every open order on every venue, TWAPs a venue runs, and waiting spot orders. TP/SL orders and stop-losses stay.",
     count: (desk: Desk | null) => cancelTargets(desk).count,
-    run: (desk: Desk | null, from: OrderFrom) => cancelAllOrders(cancelTargets(desk).venues, undefined, from),
   },
   close: {
     label: "Close all positions",
@@ -63,7 +51,6 @@ const PANIC = {
     empty: "Nothing to close",
     description: "Reduce-only market close of every perp position. Prediction positions stay.",
     count: (desk: Desk | null) => perpPositions(desk).length,
-    run: (desk: Desk | null, from: OrderFrom) => closeAllPositions(perpPositions(desk), from),
   },
   flatten: {
     label: "Flatten everything",
@@ -73,7 +60,6 @@ const PANIC = {
     empty: "",
     description: "Cancels every open order, then closes all perps and pairs and sells open predictions at market. Spot tokens are not sold, except the ones a pair bought.",
     count: (desk: Desk | null) => (desk?.venues.flatMap((v) => v.positions).filter(isSellable) ?? []).length,
-    run: reportFlatten,
   },
 } satisfies Record<PanicKind, unknown>;
 
@@ -110,27 +96,43 @@ export async function requestPanic(kind: PanicKind) {
   usePanic.setState({ kind, open: true, algos, spot, copies });
 }
 
-const unlocked = () => useSession.getState().mode.mode !== "session" || useSession.getState().ensureUnlocked();
+let lastAsk = "";
 
-/** Stops what trades by itself, waits for its orders on their way, then acts. */
-export async function runPanic(kind: PanicKind, from: OrderFrom = "panic") {
-  // needs no key, so it comes before the unlock
-  const sent = await source.autoStopAll().catch((e) => [`copy trading and spot orders not stopped: ${toErrorDto(e).message}`]);
+/** Rust needs the unlock or an approval for a Panic or the loss limit. It repeats the question in case this window reloaded. */
+export const answerPanicAsks = () =>
+  source.onPanicAsk(async ({ id, reason, orders }) => {
+    if (id === lastAsk) return;
+    lastAsk = id;
+    await syncAuth().catch(() => {});
+    const isOk = await authorize(reason, { orders: orders ?? undefined }).catch(() => false);
+    await source.panicAnswer(id, isOk).catch((e) => console.error("panic answer not sent", e));
+  });
+
+const lines = (all: string[]) => (
+  <ul className="flex flex-col gap-1">
+    {all.map((line, i) => (
+      <li key={i}>{line}</li>
+    ))}
+  </ul>
+);
+
+/** Rust does it (src-tauri/src/exits.rs), also when this window goes away; this shows how it went. */
+export async function runPanic(kind: PanicKind) {
+  const { label, empty } = PANIC[kind];
+  const id = `panic-${kind}`;
+  toast.loading(`${label}…`, { id, duration: Infinity, description: undefined });
+  try {
+    const { done, left, refused } = await source.panic(kind);
+    const what = done.length > 0 ? `${label}: done` : `Stopped. ${empty}`;
+    if (left.length === 0) toast.success(kind === "flatten" ? "Everything is closed. Spot tokens were not sold" : what, { id, duration: DONE_MS, description: done.length > 0 ? lines(done) : undefined });
+    // the main window shows Rust's notice about it
+    else if (refused || WIDGET_ID) toast.error(refused ? `${label}: nothing was sent` : `${label}: not everything is done`, { id, duration: Infinity, description: lines(left) });
+    else toast.dismiss(id);
+    if (done.length > 0 && kind !== "cancel") playFill();
+  } catch (e) {
+    toast.error(`${label}: ${toErrorDto(e).message}`, { id, duration: Infinity });
+  }
   void refreshSpotOrders().catch(() => {});
-  // even if stopping fails: the orders and positions still have to go
-  await stopLiveStrategies();
-  // algos sign the cancels of their own orders
-  const isUnlocked = await unlocked();
-  const left = [...sent, ...(await source.algoStopAll().catch((e) => [`algos not stopped: ${toErrorDto(e).message}`]))];
-  if (left.length > 0) toast.warning(`Check these: ${left.join(", ")}`, { duration: Infinity });
-  if (!isUnlocked) return void toast.error(`${PANIC[kind].label}: Desk is still locked, nothing was sent`, { duration: Infinity });
-  // the desk after the stop: an order on its way may have filled
-  const { desk } = useAccount.getState();
-  // cancel and flatten take them with the orders
-  const twaps = kind === "close" ? await stopVenueTwaps(desk) : [];
-  if (twaps.length > 0) toast.error(`Can trade again after the close: ${twaps.join(", ")}`, { duration: Infinity });
-  if (kind === "flatten" || PANIC[kind].count(desk) > 0) await PANIC[kind].run(desk, from);
-  else if (left.length === 0) toast.success(`Stopped. ${PANIC[kind].empty}`);
 }
 
 const closePanic = (open: boolean) => !open && usePanic.setState({ open: false });

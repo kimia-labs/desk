@@ -214,7 +214,8 @@ pub struct App {
     pub(crate) history: History,
     pub(crate) order_log: Arc<OrderLog>,
     pub(crate) moves: Moves,
-    guard: LossGuard,
+    pub(crate) guard: LossGuard,
+    pub(crate) exits: crate::exits::Exits,
     /// By window label.
     pub(crate) sinks: RwLock<HashMap<String, Sink>>,
     pub(crate) window_subs: Mutex<HashMap<String, Vec<Sub>>>,
@@ -555,6 +556,7 @@ impl App {
         let app = Arc::new_cyclic(|me| Self {
             me: me.clone(),
             guard,
+            exits: Default::default(),
             equity,
             history,
             order_log,
@@ -820,9 +822,14 @@ impl App {
                 let _ = self.algos.pause(&a.id);
             }
         }
-        let resting = sent_from(Some(OrderFrom::LossLimit), self.pull_orders(&owner)).await;
         let mut said =
             "Daily loss limit reached: only closing trades go through until 00:00 UTC".to_owned();
+        if self.guard.has_closing() {
+            // `exits::run` cancels and closes, whatever the window does
+            said += ". Desk closes everything now";
+            return self.notice(said);
+        }
+        let resting = sent_from(Some(OrderFrom::LossLimit), self.pull_orders(&owner)).await;
         if !resting.is_empty() {
             said += &format!(". Still on the venue: {}", resting.join(", "));
         }

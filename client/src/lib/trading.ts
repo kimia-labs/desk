@@ -8,11 +8,8 @@ export const LEVERAGES = [1, 2, 3, 5, 10, 20];
 export const DEFAULT_SLIPPAGE_BPS = 50;
 /** What a trader may set: tighter hardly ever fills, wider gives the fill away on a thin book. */
 export const SLIPPAGE_RANGE_BPS = { min: 5, max: 500 };
-/** Panic has to get out: never held to less than this. */
-const PANIC_SLIPPAGE_BPS = 300;
 /** The saved setting, held to the range whatever was stored. */
 export const slippageInRange = (bps: number) => Math.min(SLIPPAGE_RANGE_BPS.max, Math.max(SLIPPAGE_RANGE_BPS.min, Math.round(bps) || DEFAULT_SLIPPAGE_BPS));
-export const panicSlippage = (bps: number) => Math.max(PANIC_SLIPPAGE_BPS, slippageInRange(bps));
 /** Size step when the venue doesn't give one. */
 export const DEFAULT_LOT = 0.01;
 /** Large-order warning range (% of available); the max turns the guard off. */

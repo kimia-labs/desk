@@ -14,7 +14,7 @@ const data = await import("@/data/source");
 const { useJournal } = await import("@/store/journal");
 const { useSession } = await import("@/store/session");
 const { marketSlippageBps, useSettings } = await import("@/store/settings");
-const { asksFirst, closeAllPositions, closeOrder, closePosition } = await import("./tradeActions");
+const { asksFirst, closeOrder, closePosition } = await import("./tradeActions");
 const { toRequest } = await import("@/widgets/dom/actions");
 
 const position: Position = { venue: "phoenix", kind: "perp", symbol: "SOL", side: "long", size: 2, entry: 1, mark: 1, uPnl: 0, margin: 1, equityUsd: 1 };
@@ -51,14 +51,6 @@ test("one setting caps market orders everywhere, held to its range", () => {
     useSettings.setState({ maxSlippageBps: saved });
     expect(marketSlippageBps()).toBe(used);
   }
-});
-
-test("Panic keeps enough slippage to fill, however tight the setting", async () => {
-  useSettings.setState({ maxSlippageBps: 5 });
-  await closeAllPositions([position]);
-  useSettings.setState({ maxSlippageBps: 450 });
-  await closeAllPositions([position]);
-  expect(sent.map(capOf)).toEqual([300, 450]);
 });
 
 test("closes stop asking when that is turned off, but ask again after one that wasn't confirmed", async () => {

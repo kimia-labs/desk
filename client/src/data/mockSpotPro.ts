@@ -29,6 +29,12 @@ export const isPastPrice = ({ kind, price }: Pick<SpotOrderRequest, "kind" | "pr
 
 const endOrder = (id: string) => (orders = orders.map((o) => (o.id === id ? { ...o, status: "cancelled", updatedAt: Date.now() } : o)));
 
+/** Panic: copy trading goes off and spot orders but stop-losses end. */
+export function stopMockSpotPro() {
+  orders.filter((o) => o.status === "waiting" && o.kind !== "stop_loss").forEach((o) => endOrder(o.id));
+  setFollows((all) => all.map((f) => ({ ...f, on: false })));
+}
+
 export const mockSpotPro: Omit<SpotProSource, "telegramCommandsSet"> = {
   spotProtection: async () => tip,
   async spotProtectionSet(next) {
@@ -67,11 +73,6 @@ export const mockSpotPro: Omit<SpotProSource, "telegramCommandsSet"> = {
   async copyRemove(id) {
     copy = { follows: copy.follows.filter((f) => f.id !== id), log: copy.log.filter((e) => e.followId !== id) };
     return copy;
-  },
-  async autoStopAll() {
-    orders.filter((o) => o.status === "waiting" && o.kind !== "stop_loss").forEach((o) => endOrder(o.id));
-    setFollows((all) => all.map((f) => ({ ...f, on: false })));
-    return [];
   },
   rpcGet: async () => ({ address: rpc }),
   async rpcSet(raw) {

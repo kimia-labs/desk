@@ -93,9 +93,3 @@ pub fn copy_remove(app: Shown<'_>, id: String) -> R<CopyState> {
     app.copier.remove(&dir, &id)?;
     Ok(app.copier.list(&dir))
 }
-
-/// Panic: ends what trades by itself. Returns what is already on its way.
-#[tauri::command]
-pub fn auto_stop_all(app: S<'_>) -> Vec<String> {
-    app.auto_stop_all()
-}
