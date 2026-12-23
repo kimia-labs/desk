@@ -11,7 +11,7 @@ const POOLS_MS = 30_000;
 const ROUTE_MS = 15_000;
 /** Routed reference buy, USD. */
 const ROUTE_USD = "100";
-const num = "px-2 text-right font-mono tabular-nums";
+const num = "px-2 text-right tabular-nums";
 
 const usd = (px: number) => `$${px.toPrecision(6)}`;
 
@@ -36,7 +36,7 @@ function Pools({ mint }: { mint: string }) {
     <div className="flex h-full flex-col overflow-auto text-[12px]">
       <p className="flex shrink-0 justify-between px-3 py-1.5 text-muted-foreground">
         <span>Jupiter route (${ROUTE_USD} buy)</span>
-        <span className="font-mono text-foreground tabular-nums">{routed.data ? `${usd(routedPx(routed.data))} · ${routed.data.routeLabel}` : "n/a"}</span>
+        <span className="tabular-nums text-foreground">{routed.data ? `${usd(routedPx(routed.data))} · ${routed.data.routeLabel}` : "n/a"}</span>
       </p>
       <table className="w-full">
         <thead className="sticky top-0 border-y border-line bg-panel text-muted-foreground">

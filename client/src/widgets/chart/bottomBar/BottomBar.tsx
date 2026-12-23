@@ -42,7 +42,7 @@ export function BottomBar({ chart, scale, onScale, onRange }: Props) {
 /** Ticks every second on its own so the bar doesn't re-render. */
 function Clock() {
   const now = useNow();
-  return <span className="shrink-0 px-1 font-mono text-[11px] text-muted-foreground tabular-nums">{clockFormat.format(now)}</span>;
+  return <span className="shrink-0 px-1 tabular-nums text-[11px] text-muted-foreground">{clockFormat.format(now)}</span>;
 }
 
 function ScaleToggle({ label, title, on, onClick }: { label: string; title: string; on: boolean; onClick: () => void }) {

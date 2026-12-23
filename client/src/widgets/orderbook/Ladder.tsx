@@ -3,7 +3,7 @@ import { VenueLogo } from "@/components/market";
 import { cn } from "@/lib/utils";
 import { formatCents, formatNumber } from "@/lib/format";
 import { VENUE_LABEL, type Market } from "@/model";
-import { last, type Row } from "./book";
+import { holdRows, last, type Row } from "./book";
 
 /** Book price text: cents for predictions, the market's decimals otherwise. */
 export function bookPriceFormatter(market: Market) {
@@ -26,15 +26,19 @@ export type LadderProps = {
 };
 
 /** Each half scrolls on its own; wheel stays inside the book instead of scrolling the board. */
-const HALF = "min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-width:thin]";
+const HALF = "min-h-0 flex-1 overflow-y-auto overscroll-contain";
 const MERGED_COLS = "grid-cols-[1fr_1fr_1fr_2.25rem]";
 /** LadderRow height (h-5). */
 const ROW_PX = 20;
 
-export function Ladder({ bids, asks, merged, fmt, fmtSize, onPick }: LadderProps) {
+/** Give it a `key` per market and price step: held rows belong to one of them. */
+export function Ladder({ bids: liveBids, asks: liveAsks, merged, fmt, fmtSize, onPick }: LadderProps) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const spreadRef = useRef<HTMLDivElement>(null);
   const halfPx = useWholeRowHalf(bodyRef, spreadRef);
+  const [held, setHeld] = useState<{ bids: Row[]; asks: Row[] } | null>(null);
+  const bids = held ? holdRows(held.bids, liveBids) : liveBids;
+  const asks = held ? holdRows(held.asks, liveAsks) : liveAsks;
   const max = Math.max(last(bids)?.total ?? 0, last(asks)?.total ?? 0);
   const cols = merged ? MERGED_COLS : "grid-cols-3";
   const row = (r: Row, side: "ask" | "bid") => (
@@ -45,19 +49,21 @@ export function Ladder({ bids, asks, merged, fmt, fmtSize, onPick }: LadderProps
   const halfStyle = halfPx === undefined ? undefined : { height: halfPx };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col font-mono text-[12px] tabular-nums">
+    <div className="flex min-h-0 flex-1 flex-col tabular-nums text-[12px]">
       <div className={cn("grid shrink-0 px-3 py-1.5 font-sans text-[11px] text-muted-foreground", cols)}>
-        <span>Price</span>
+        <span className={held ? "text-warn" : undefined} title={held ? "Rows stay still while the pointer is over them" : undefined}>
+          {held ? "Price held" : "Price"}
+        </span>
         <span className="text-right">Size</span>
         <span className="text-right">Total</span>
         {merged ? <span className="sr-only">Venues</span> : null}
       </div>
-      <div ref={bodyRef} className="flex min-h-0 flex-1 flex-col justify-center">
+      <div ref={bodyRef} onPointerEnter={() => setHeld({ bids: liveBids, asks: liveAsks })} onPointerLeave={() => setHeld(null)} className="flex min-h-0 flex-1 flex-col justify-center">
         {/* column-reverse: best ask sits on the spread and the scroll starts there; scroll up for deeper asks */}
         <div className={cn(half, "flex flex-col-reverse")} style={halfStyle}>
           {asks.map((r) => row(r, "ask"))}
         </div>
-        <SpreadRow ref={spreadRef} bid={bids[0]?.price} ask={asks[0]?.price} fmt={fmt} />
+        <SpreadRow ref={spreadRef} bid={liveBids[0]?.price} ask={liveAsks[0]?.price} fmt={fmt} />
         <div className={half} style={halfStyle}>
           {bids.map((r) => row(r, "bid"))}
         </div>

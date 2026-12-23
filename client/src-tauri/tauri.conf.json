@@ -21,13 +21,14 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "trafficLightPosition": { "x": 20, "y": 30 },
-        "backgroundColor": "#0a0a0a",
-        "theme": "Dark"
+        "backgroundColor": "#161717",
+        "theme": "Dark",
+        "backgroundThrottling": "disabled"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://app.hyperliquid.xyz https://coin-images.coingecko.com https://assets.geckoterminal.com; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://localhost:8080 ws://localhost:8080; object-src 'none'; base-uri 'none'; form-action 'none'",
-      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://app.hyperliquid.xyz https://coin-images.coingecko.com https://assets.geckoterminal.com; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 ws://localhost:1421 http://localhost:8080 ws://localhost:8080; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://app.hyperliquid.xyz https://coin-images.coingecko.com https://assets.geckoterminal.com https://phoenixcdn.trade https://app.pacifica.fi; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://app.hyperliquid.xyz https://coin-images.coingecko.com https://assets.geckoterminal.com https://phoenixcdn.trade https://app.pacifica.fi; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 ws://localhost:1421; object-src 'none'; base-uri 'none'; form-action 'none'",
       "dangerousDisableAssetCspModification": ["style-src"]
     }
   },

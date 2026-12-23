@@ -14,8 +14,10 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-store = "2"
+tauri-plugin-updater = "2"
 # Backend crates by path (main/crates). Not workspace members: this workspace stays standalone.
 desk-model = { path = "../../crates/model", features = ["ts"] }
 desk-engine = { path = "../../crates/engine", features = ["ts"] }
@@ -23,6 +25,7 @@ desk-wire = { path = "../../crates/wire", features = ["ts"] }
 desk-signer = { path = "../../crates/signer" }
 desk-pacifica = { path = "../../crates/pacifica" }
 desk-phoenix = { path = "../../crates/phoenix" }
+desk-hyperliquid = { path = "../../crates/hyperliquid" }
 desk-jup-predict = { path = "../../crates/jup-predict" }
 desk-news = { path = "../../crates/news" }
 desk-backtest = { path = "../../crates/backtest", features = ["ts"] }
@@ -46,6 +49,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSString"] }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util", "net", "io-util"] }
 desk-signer = { path = "../../crates/signer", features = ["test-util"] }
 

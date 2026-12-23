@@ -368,21 +368,6 @@ pub(crate) fn build_position_tpsl(
     })
 }
 
-/// `cancel_all_orders`, reduce-only orders included.
-pub(crate) fn build_cancel_all(symbol: Option<&str>) -> Built {
-    let mut d = Map::new();
-    d.insert("all_symbols".into(), symbol.is_none().into());
-    d.insert("exclude_reduce_only".into(), false.into());
-    if let Some(s) = symbol {
-        d.insert("symbol".into(), s.into());
-    }
-    Built {
-        op: "cancel_all_orders",
-        path: "/orders/cancel_all",
-        data: d,
-    }
-}
-
 /// `cancel_order`, or `cancel_stop_order` for trigger rows (TP/SL/stops).
 pub(crate) fn build_cancel(symbol: &str, venue_order_id: &str, is_trigger: bool) -> Result<Built> {
     let (key, id) = match venue_order_id.parse::<u64>() {
@@ -410,6 +395,29 @@ pub(crate) fn build_cancel(symbol: &str, venue_order_id: &str, is_trigger: bool)
             path: "/orders/cancel",
             data: d,
         }
+    })
+}
+
+/// New price and size for a resting limit. The venue makes the new order post-only.
+pub(crate) fn build_edit(
+    req: &OrderRequest,
+    m: &MarketMeta,
+    venue_order_id: &str,
+) -> Result<Built> {
+    let new = build(req, m, Decimal::ZERO, None)?;
+    let mut d = build_cancel(&m.symbol, venue_order_id, false)?.data;
+    for key in ["price", "amount"] {
+        let v = new.data.get(key);
+        d.insert(
+            key.into(),
+            v.cloned()
+                .ok_or_else(|| reject("local_edit", format!("no {key}")))?,
+        );
+    }
+    Ok(Built {
+        op: "edit_order",
+        path: "/orders/edit",
+        data: d,
     })
 }
 
@@ -604,20 +612,6 @@ mod tests {
         );
         assert_eq!(stop.data["client_order_id"], CLOID);
         assert!(build_cancel("SOL", "nope", false).is_err());
-    }
-
-    #[test]
-    fn cancel_all_scopes() {
-        let all = build_cancel_all(None);
-        assert_eq!(
-            Value::Object(all.data),
-            json!({"all_symbols":true,"exclude_reduce_only":false})
-        );
-        let one = build_cancel_all(Some("SOL"));
-        assert_eq!(
-            Value::Object(one.data),
-            json!({"all_symbols":false,"exclude_reduce_only":false,"symbol":"SOL"})
-        );
     }
 
     #[test]

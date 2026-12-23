@@ -1,3 +1,4 @@
+import { isToken } from "@/lib/venueSpot";
 import { useRef, useState } from "react";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -44,7 +45,7 @@ function ChartLayout({ id, config: saved, market, marketRef, fullscreen }: Layou
   const [tab, setTab] = useState<ChartTab>("chart");
   const isPerp = market.kind === "perp";
   const shownTab = isPerp ? tab : "chart";
-  const config = { ...saved, timeframe: timeframeFor(saved.timeframe, market.kind) };
+  const config = { ...saved, timeframe: timeframeFor(saved.timeframe, isToken(market) ? "spot" : "perp") };
   const update = (patch: ConfigPatch) => useBoards.getState().updateWidget(id, { config: { ...saved, ...patch } });
 
   return (
@@ -56,7 +57,7 @@ function ChartLayout({ id, config: saved, market, marketRef, fullscreen }: Layou
           tab={shownTab}
           onTab={setTab}
           isPerp={isPerp}
-          timeframes={timeframesFor(market.kind)}
+          timeframes={timeframesFor(isToken(market) ? "spot" : "perp")}
           fullscreen={fullscreen}
         />
         {/* hidden, not unmounted: switching tabs keeps the chart's view and drawings session */}

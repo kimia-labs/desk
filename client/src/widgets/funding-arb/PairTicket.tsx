@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { IconLoader2 } from "@tabler/icons-react";
+import { MarketName } from "@/components/MarketName";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { NumericInput } from "@/components/ui/numeric-input";
 import { Switch } from "@/components/ui/switch";
-import { VenueLogo } from "@/components/market";
 import { tickerSub, useSubs } from "@/data/connect";
 import { source, toErrorDto } from "@/data/source";
 import type { PairSpec, PairState } from "@/gen";
@@ -119,7 +119,7 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
         <DialogTitle>Open {coin} funding pair</DialogTitle>
         <DialogDescription>
           Long {VENUE_LABEL[long.venue]}, short {VENUE_LABEL[short.venue]}. Net APR ({holdLabel(holdHours)} hold){" "}
-          <span className="font-mono">{netApr === undefined ? "—" : formatPct(netApr)}</span>.
+          <span className="tabular-nums">{netApr === undefined ? "—" : formatPct(netApr)}</span>.
         </DialogDescription>
       </DialogHeader>
 
@@ -141,7 +141,7 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
                   placeholder={unit === "usd" ? "USD" : coin}
                   value={amount}
                   onChange={setAmount}
-                  className="font-mono"
+                  className="tabular-nums"
                 />
               </div>
               <div className="w-28">
@@ -161,18 +161,18 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
             </div>
             {unit === "usd" && base > 0 && (
               <p className="text-muted-foreground">
-                ≈ <span className="font-mono">{size}</span> {coin} per leg
+                ≈ <span className="tabular-nums">{size}</span> {coin} per leg
               </p>
             )}
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="pair-leverage">Leverage (1–{Number.isFinite(maxLeverage) ? maxLeverage : "∞"}x)</Label>
-              <NumericInput id="pair-leverage" decimals={0} value={leverage} onChange={setLeverage} className="font-mono" />
+              <NumericInput id="pair-leverage" decimals={0} value={leverage} onChange={setLeverage} className="tabular-nums" />
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="pair-slippage">Max slippage (bps)</Label>
-              <NumericInput id="pair-slippage" decimals={0} value={slippage} onChange={setSlippage} className="font-mono" />
+              <NumericInput id="pair-slippage" decimals={0} value={slippage} onChange={setSlippage} className="tabular-nums" />
             </div>
           </div>
           <div className="flex items-center justify-between gap-2">
@@ -202,15 +202,15 @@ function TicketBody({ row, holdHours, busy, setBusy, onClose }: BodyProps) {
         <div className="flex flex-col gap-3 text-[12px]">
           <dl className="grid grid-cols-2 gap-y-1">
             <dt className="text-muted-foreground">Size per leg</dt>
-            <dd className="text-right font-mono">
+            <dd className="text-right tabular-nums">
               {size} {coin}
             </dd>
             <dt className="text-muted-foreground">Leverage</dt>
-            <dd className="text-right font-mono">{lev}x</dd>
+            <dd className="text-right tabular-nums">{lev}x</dd>
             <dt className="text-muted-foreground">Max slippage</dt>
-            <dd className="text-right font-mono">{slippage} bps</dd>
+            <dd className="text-right tabular-nums">{slippage} bps</dd>
             <dt className="text-muted-foreground">Auto-close on flip</dt>
-            <dd className="text-right font-mono">{autoClose ? "On" : "Off"}</dd>
+            <dd className="text-right tabular-nums">{autoClose ? "On" : "Off"}</dd>
           </dl>
           <LegsPreview legs={legs} />
           <p className="text-muted-foreground">Both venues are checked first; nothing is sent if a check fails. Then both legs go out at once as market orders.</p>
@@ -269,15 +269,16 @@ function LegsPreview({ legs }: { legs: Leg[] }) {
           <tr key={l.side}>
             <td className="py-1">
               <span className="inline-flex items-center gap-1.5">
-                <VenueLogo venue={l.market.venue} />
                 <span className={l.side === "long" ? "text-pos" : "text-neg"}>{l.side === "long" ? "Long" : "Short"}</span>
-                <span className="text-muted-foreground">{l.market.kind === "spot" ? l.market.name : l.market.symbol}</span>
+                <MarketName venue={l.market.venue} symbol={l.market.symbol}>
+                  {l.market.kind === "spot" ? l.market.name : l.market.symbol}
+                </MarketName>
               </span>
             </td>
-            <td className="py-1 text-right font-mono tabular-nums">{l.price ? formatNumber(l.price, l.market.decimals) : "—"}</td>
-            <td className="py-1 text-right font-mono tabular-nums">{formatUsd(l.notional)}</td>
-            <td className="py-1 text-right font-mono tabular-nums">{formatUsd(l.fee)}</td>
-            <td className="py-1 text-right font-mono tabular-nums">{formatUsd(l.margin)}</td>
+            <td className="py-1 text-right tabular-nums">{l.price ? formatNumber(l.price, l.market.decimals) : "—"}</td>
+            <td className="py-1 text-right tabular-nums">{formatUsd(l.notional)}</td>
+            <td className="py-1 text-right tabular-nums">{formatUsd(l.fee)}</td>
+            <td className="py-1 text-right tabular-nums">{formatUsd(l.margin)}</td>
           </tr>
         ))}
       </tbody>

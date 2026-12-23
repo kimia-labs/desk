@@ -11,7 +11,7 @@ type Config = { market?: MarketRef };
 
 const time = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { hour12: false });
 const th = "px-3 py-1.5 font-normal text-muted-foreground";
-const num = "px-3 py-0.5 text-right font-mono tabular-nums";
+const num = "px-3 py-0.5 text-right tabular-nums";
 
 /** Shared by trades + liquidations: subscribes the market's prints, renders `pick(store)`. */
 export function Tape({ market: ref, pick, empty }: { market: MarketRef; pick: "trades" | "liquidations"; empty: string }) {

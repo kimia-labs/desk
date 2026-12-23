@@ -19,7 +19,7 @@ const REST_POLL_MS = 120_000;
 const NO_TRADES: Trade[] = [];
 const time = (ms: number) => new Date(ms).toLocaleTimeString("en-GB", { hour12: false });
 const th = "px-2 py-1.5 font-normal text-muted-foreground";
-const num = "px-2 py-0.5 text-right font-mono tabular-nums";
+const num = "px-2 py-0.5 text-right tabular-nums";
 
 function View({ config, market: ref }: { config: Config; market: MarketRef }) {
   const market = findMarket(ref);

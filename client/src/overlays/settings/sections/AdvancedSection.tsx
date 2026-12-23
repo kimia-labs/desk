@@ -7,6 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   DEFAULT_SERVER_URL,
   DEV_ORDER_STATES,
+  isDesktopSource,
   source,
   type DataSourceKind,
   type DevCgState,
@@ -18,6 +19,7 @@ import { useAccount } from "@/store/account";
 import { VENUES, useMarket } from "@/store/market";
 import { useSettings } from "@/store/settings";
 import { SettingRow } from "@/overlays/settings/SettingRow";
+import { RpcRow } from "@/overlays/settings/sections/RpcRow";
 import { disconnectWallet } from "@/overlays/settings/walletActions";
 
 type DeskVenue = (typeof VENUES)[number];
@@ -30,6 +32,7 @@ const ORDER_STATE_LABEL: Record<DevOrderState, string> = {
   pending: "Pending",
   partially_filled: "Partially filled",
   rejected: "Rejected",
+  every_other_rejected: "Every other rejected",
   geo_blocked: "Geo-blocked",
   not_onboarded: "Not onboarded",
   rate_limited: "Rate limited",
@@ -42,7 +45,8 @@ const SOURCE_LABEL: Record<DataSourceKind, string> = { server: "Server", rust: "
 const SOURCE_KINDS = Object.keys(SOURCE_LABEL) as DataSourceKind[];
 /** Mock is a dev tool: offered in vite dev and plain browsers, not in a release desktop build. */
 const OFFERS_MOCK = import.meta.env.DEV || !("__TAURI_INTERNALS__" in window);
-const HTTP_URL_RE = /^https?:\/\/\S+$/;
+/** What the desktop app's content policy accepts (client/src-tauri/src/csp.rs). */
+const SERVER_URL_RE = /^(https:\/\/[a-z0-9.-]+|http:\/\/(localhost|127\.0\.0\.1))(:\d+)?\/?$/i;
 
 // stores hold the old source's data; a fresh start is the honest switch
 const restartDataLayer = () => setTimeout(() => location.reload(), RELOAD_DELAY_MS);
@@ -71,6 +75,7 @@ export function AdvancedSection() {
         </Select>
       </SettingRow>
       <ServerUrlRow />
+      <RpcRow />
       {source?.dev && <DevControls dev={source.dev} />}
       <SettingRow icon={IconLogout} title="Wallet" description={hasWallet ? "Connected" : "None (account widgets ask to connect)"}>
         <Button variant="secondary" size="xs" disabled={!hasWallet} onClick={() => void disconnectWallet()}>Disconnect</Button>
@@ -79,7 +84,7 @@ export function AdvancedSection() {
   );
 }
 
-/** Typed freely; on blur/Enter a valid http(s) URL (or empty = default) is saved and the data layer restarts. */
+/** Typed freely; on blur/Enter a valid address (or empty = default) is saved, for the next start of the desktop app. */
 function ServerUrlRow() {
   const serverUrl = useSettings((s) => s.serverUrl);
   const [draft, setDraft] = useState<string | null>(null);
@@ -87,8 +92,10 @@ function ServerUrlRow() {
     const url = draft?.trim();
     setDraft(null);
     if (url === undefined || url === serverUrl) return;
-    if (url && !HTTP_URL_RE.test(url)) return void toast.error("Server URL must start with http:// or https://");
+    if (url && !SERVER_URL_RE.test(url)) return void toast.error("Use an https:// address like https://desk.example.com. http:// works only for localhost.");
     useSettings.getState().set({ serverUrl: url });
+    // the desktop app lets the page reach one server, chosen at launch
+    if (isDesktopSource(source)) return void toast("Saved. Quit and reopen Desk to use this server.", { duration: Infinity });
     restartDataLayer();
   };
   return (

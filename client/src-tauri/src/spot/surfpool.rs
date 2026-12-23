@@ -51,6 +51,8 @@ fn bonk(side: OrderSide, size: Size) -> SpotQuoteRequest {
         side,
         size,
         slippage_bps: 100,
+        money: SpotMoney::Usdc,
+        spend: None,
     }
 }
 
@@ -64,7 +66,9 @@ async fn surfpool_swaps_buy_then_sell() {
     let buy = quote(bonk(OrderSide::Buy, Size::Usd(5.into())))
         .await
         .unwrap();
-    let r = execute(&rpc, &signer, &buy.quote_id).await.unwrap();
+    let (r, _) = execute(&rpc, &signer, &buy.quote_id, PAIR_FEE, None)
+        .await
+        .unwrap();
     assert_eq!(r.status, OrderStatus::Filled);
     assert_eq!(held(&rpc, &me, USDC_MINT).await, 95_000_000);
     let got = held(&rpc, &me, BONK).await;
@@ -80,7 +84,9 @@ async fn surfpool_swaps_buy_then_sell() {
     let sell = quote(bonk(OrderSide::Sell, Size::Base(half.into())))
         .await
         .unwrap();
-    execute(&rpc, &signer, &sell.quote_id).await.unwrap();
+    execute(&rpc, &signer, &sell.quote_id, PAIR_FEE, None)
+        .await
+        .unwrap();
     assert_eq!(held(&rpc, &me, BONK).await, got - half * BONK_UNIT);
     let usdc = (held(&rpc, &me, USDC_MINT).await - 95_000_000) as f64 / 1e6;
     assert!(
@@ -136,8 +142,10 @@ async fn surfpool_refuses_tampered_swaps() {
         };
         let q = quote(bonk(side, size)).await.unwrap();
         let s = take(&q.quote_id, now_s()).unwrap();
-        let (mut tx, _, loaded) = build_swap(&rpc, &user, &s).await.unwrap();
-        check(&tx, &user, &loaded, &s).unwrap();
+        let (mut tx, _, loaded) = build_swap(&rpc, &user, &s, PAIR_FEE.request())
+            .await
+            .unwrap();
+        check(&tx, &user, &loaded, &s, PAIR_FEE.cap().unwrap(), None).unwrap();
 
         let keys: Vec<&[u8]> = tx.message[5..5 + 32 * tx.message[4] as usize]
             .chunks(32)
@@ -146,7 +154,9 @@ async fn surfpool_refuses_tampered_swaps() {
         let (system, stranger) = (at(SYSTEM), at(JUP6));
         let transfer = [&2u32.to_le_bytes()[..], &1_000_000u64.to_le_bytes()].concat();
         push_ix(&mut tx, system, &[0, stranger], &transfer);
-        let e = check(&tx, &user, &loaded, &s).unwrap_err().to_string();
+        let e = check(&tx, &user, &loaded, &s, PAIR_FEE.cap().unwrap(), None)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("System instruction"), "{side:?}: {e}");
     }
 }

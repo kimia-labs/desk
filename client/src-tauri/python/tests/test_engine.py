@@ -38,7 +38,7 @@ def flat_bars(n: int, price: float = 100.0) -> list[tuple]:
 
 def run(code: str, bars: list[tuple], *, funding=(), capital=1000.0, slippage_bps=0.0,
         tick=0.01, extra: dict | None = None, files: tuple[str, ...] = (),
-        kind: str = "perp") -> tuple[int, dict]:
+        kind: str = "perp", live_from: int | None = None) -> tuple[int, dict]:
     """Writes a run folder like the desk does and runs kimia_bt on it. `files`: run-folder paths
     whose text comes back under the output's "_files" key (None = not written)."""
     with tempfile.TemporaryDirectory() as d:
@@ -57,16 +57,93 @@ def run(code: str, bars: list[tuple], *, funding=(), capital=1000.0, slippage_bp
                 f"{t},{r}\n" for t, r in rates))
         spec = {"strategy": "t", "markets": list(markets), "interval": "1h", "from": bars[0][0],
                 "to": bars[-1][0], "capital": capital, "slippageBps": slippage_bps}
-        (d / "spec.json").write_text(json.dumps({"spec": spec, "markets": meta}))
+        (d / "spec.json").write_text(json.dumps({"spec": spec, "markets": meta, "liveFrom": live_from}))
         (d / "strategy.py").write_text(code)
         p = subprocess.run([sys.executable, "-I", "-B", "-m", "kimia_bt", str(d)], capture_output=True,
                            text=True, timeout=120)
-        out = d / ("result.json" if p.returncode == 0 else "error.json")
+        done = "result.json" if live_from is None else "signal.json"
+        out = d / (done if p.returncode == 0 else "error.json")
         if not out.exists():
             raise AssertionError(f"no output; stderr:\n{p.stderr}")
         result = json.loads(out.read_text())
         result["_files"] = {f: (d / f).read_text() if (d / f).exists() else None for f in files}
         return p.returncode, result
+
+
+class SignalTest(unittest.TestCase):
+    """Paper/live: `target` after the last closed bar."""
+
+    def signal(self, body: str, bars, live_from: int, **kw) -> dict:
+        rc, r = run(strategy(body), bars, live_from=live_from, **kw)
+        self.assertEqual(rc, 0, r)
+        r.pop("_files")
+        return r
+
+    def test_order_on_the_last_closed_bar_is_the_target(self):
+        body = """
+            if bar_index == 3:
+                strategy.entry("L", strategy.long)
+            if bar_index == 5:
+                strategy.close("L")
+        """
+        want = {3: 0, 4: 1, 5: 1, 6: 0}
+        for n, target in want.items():
+            with self.subTest(bars=n):
+                self.assertEqual(self.signal(body, flat_bars(n), T0 + 2 * H),
+                                 {"bar": T0 + (n - 1) * H, "target": target})
+
+    def test_warm_up_bars_place_no_orders_but_run_the_strategy(self):
+        self.assertEqual(self.signal("""
+            if bar_index == 1:
+                strategy.entry("L", strategy.long)
+        """, flat_bars(5), T0 + 3 * H)["target"], 0)
+        self.assertEqual(self.signal("""
+            from pynecore.lib import ta
+            if ta.sma(close, 4) > 0:
+                strategy.entry("L", strategy.long)
+        """, flat_bars(5), T0 + 4 * H)["target"], 1, "the average is warm on the first live bar")
+
+    def test_orders_from_the_stand_in_bar_are_ignored(self):
+        """Bar 5 hasn't closed: an entry on it would be a look-ahead decision."""
+        self.assertEqual(self.signal("""
+            if bar_index == 5:
+                strategy.entry("L", strategy.long)
+        """, flat_bars(5), T0)["target"], 0)
+
+    def test_limit_waits_for_its_price(self):
+        body = """
+            if bar_index == 2:
+                strategy.entry("L", strategy.long, limit=99)
+        """
+        bars = flat_bars(4)
+        self.assertEqual(self.signal(body, bars, T0)["target"], 0)
+        bars.append((T0 + 4 * H, 100, 100, 98, 100, 1))
+        self.assertEqual(self.signal(body, bars, T0)["target"], 1)
+
+    def test_replay_never_moves_an_old_size(self):
+        """Percent-of-equity size, prices then triple: the held size must not drift."""
+        code = strategy("""
+            if bar_index == 3:
+                strategy.entry("L", strategy.long)
+        """, qty=50).replace("strategy.fixed", "strategy.percent_of_equity")
+        bars = [*flat_bars(4), *((T0 + i * H, 100 * i, 100 * i, 100 * i, 100 * i, 1) for i in range(4, 9))]
+        sizes = set()
+        for n in range(5, 10):
+            rc, r = run(code, bars[:n], live_from=T0 + 2 * H, slippage_bps=10)
+            self.assertEqual(rc, 0, r)
+            sizes.add(r["target"])
+        self.assertEqual(len(sizes), 1, sizes)
+
+    def test_every_template_gives_a_signal(self):
+        for path in sorted(TEMPLATES.glob("*.py")):
+            with self.subTest(template=path.stem):
+                rc, r = run(path.read_text(), flat_bars(300), live_from=T0 + 290 * H)
+                self.assertEqual(rc, 0, r)
+
+    def test_strategy_error_writes_error_json(self):
+        rc, r = run(strategy("raise ValueError('no')"), flat_bars(3), live_from=T0)
+        self.assertEqual(rc, 1)
+        self.assertIn("ValueError", r["message"])
 
 
 class EngineTest(unittest.TestCase):
@@ -162,14 +239,14 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(t["entryTime"], T0 + 4 * H, "ETH 55 on bar 3 → fill at bar 4 open")
 
     def test_every_template_runs_and_trades(self):
-        """Sine-wave prices (period 40h) cross every average and band; +0.01%/h funding makes
-        the carry template short."""
+        """Sine-wave prices (period 40h) cross every average and band, then climb so the trend and
+        breakout templates trigger too; +0.01%/h funding makes the carry template short."""
         import math
         bars = []
-        for i in range(400):
-            p = 100 + 10 * math.sin(i * 2 * math.pi / 40) + i * 0.01
+        for i in range(700):
+            p = 100 + 10 * math.sin(i * 2 * math.pi / 40) + i * 0.01 + max(0, i - 400) * 0.5
             bars.append((T0 + i * H, p, p + 0.5, p - 0.5, p, 1.0))
-        rates = [((T0 + i * H) * 1000, 0.0001) for i in range(400)]
+        rates = [((T0 + i * H) * 1000, 0.0001) for i in range(700)]
         for path in sorted(TEMPLATES.glob("*.py")):
             with self.subTest(template=path.stem):
                 rc, r = run(path.read_text(), bars, funding=rates)

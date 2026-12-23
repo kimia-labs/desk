@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, type RefObject } from "react";
 import type { Vela } from "@luxalgo/vela";
 import { formatNumber } from "@/lib/format";
 import { isTyping } from "@/lib/hotkeys";
+import { WIDGET_ID } from "@/lib/windows";
 import type { Market } from "@/model";
 import { useBoards, useWidgetLink, type LinkColor } from "@/store/boards";
 import { useMarket } from "@/store/market";
@@ -15,12 +16,14 @@ import { designerLines, levelOf } from "./designerLines";
 
 const HINT_PERPS_ONLY = "Designer: perps only";
 const HINT_LINK_TICKET = "Link an order ticket to this chart (same colour)";
+const HINT_SAME_WINDOW = "The designer needs the chart and its ticket in the same window";
+const HINT_CLICK = "Click the chart to draw an order";
 
 type BoardsState = ReturnType<typeof useBoards.getState>;
 
-/** First order ticket on the active board sharing the chart's colour (unlinked never pairs). */
+/** First order ticket in this window sharing the chart's colour (unlinked never pairs). */
 function linkedTicketId(s: BoardsState, link: LinkColor): string | null {
-  if (link === "none") return null;
+  if (link === "none" || WIDGET_ID) return null;
   const board = s.boards.find((b) => b.id === s.activeBoardId);
   return board?.widgets.find((w) => w.type === "order-ticket" && w.link === link)?.id ?? null;
 }
@@ -64,13 +67,15 @@ export function useDesigner(chart: Vela | null, chartId: string, market: Market,
   const discard = useCallback(() => send({ kind: "discard" }), [send]);
   useEscape(draft ? discard : null);
 
-  return { draft, hint: hintFor(isOn, isPerp, ticketId), price, send: () => send({ kind: "submit" }), discard };
+  return { draft, hint: hintFor(isOn, isPerp, ticketId, draft !== null), price, send: () => send({ kind: "submit" }), discard };
 }
 
-function hintFor(isOn: boolean, isPerp: boolean, ticketId: string | null) {
+function hintFor(isOn: boolean, isPerp: boolean, ticketId: string | null, hasDraft: boolean) {
   if (!isOn) return null;
   if (!isPerp) return HINT_PERPS_ONLY;
-  return ticketId ? null : HINT_LINK_TICKET;
+  if (WIDGET_ID) return HINT_SAME_WINDOW;
+  if (!ticketId) return HINT_LINK_TICKET;
+  return hasDraft ? null : HINT_CLICK;
 }
 
 /**

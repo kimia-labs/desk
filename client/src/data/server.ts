@@ -1,5 +1,6 @@
 import type { StreamEvent, Sub, Venue } from "@/model";
-import { toErrorDto, type CgStatus, type DataSource } from "./source";
+import { noteAge } from "@/lib/oldData";
+import { isErrorDto, toErrorDto, type CgStatus, type DataSource } from "./source";
 
 // Market data from desk-server (main/server); wallet, account, orders and algos stay on the
 // local Rust source, which signs and sends orders to venues directly. The server WS reconnects
@@ -7,10 +8,16 @@ import { toErrorDto, type CgStatus, type DataSource } from "./source";
 // Jupiter Predict data is Polymarket's and is fetched on the device only: every read and
 // stream sub for it goes to local Rust, never to the server.
 
-const ON_DEVICE: Venue = "jupiter_predict";
-const onDevice = (venue: string) => venue === ON_DEVICE;
+// Hyperliquid too: its data is public and the server has no feed for it.
+const ON_DEVICE: string[] = ["jupiter_predict", "hyperliquid"] satisfies Venue[];
+const onDevice = (venue: string) => ON_DEVICE.includes(venue);
 const subOnDevice = (s: Sub) => "venue" in s && onDevice(s.venue);
 
+/** Spot tokens and launches exist on the server only. */
+const servedByRust = (s: Sub) => "venue" in s && s.venue !== "solana";
+
+/** A server that doesn't answer in this time counts as unreachable. */
+const TIMEOUT_MS = 10_000;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 /** WebSocket.OPEN */
@@ -29,6 +36,8 @@ export interface ServerDeps {
   local: DataSource;
   openSocket?: (url: string) => Socket;
   fetch?: typeof fetch;
+  /** Server stream lost (true) or back (false): Pacifica and Phoenix come from local Rust meanwhile. */
+  onDown?: (down: boolean) => void;
 }
 
 export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
@@ -42,10 +51,11 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
     const query = new URLSearchParams(
       Object.entries(params).flatMap(([k, v]) => (v === undefined ? [] : [[k, String(v)]])),
     );
-    const res = await fetchFn(`${base}${path}?${query}`, init).catch((e: unknown) => {
+    const unreachable = (e: unknown) => {
       throw { kind: "network", message: `Data server unreachable (${base}): ${toErrorDto(e).message}` };
-    });
-    const text = await res.text();
+    };
+    const res = await fetchFn(`${base}${path}?${query}`, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) }).catch(unreachable);
+    const text = await res.text().catch(unreachable);
     let body: unknown;
     try {
       body = JSON.parse(text);
@@ -53,8 +63,21 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
       body = undefined;
     }
     // the server sends ErrorDto; a proxy in front (ALB, WAF) may send plain text or HTML
+    if (!res.ok && res.status >= 502 && res.status <= 504 && !isErrorDto(body)) unreachable(new Error(`HTTP ${res.status}`));
     if (!res.ok) throw toErrorDto(body ?? new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`));
+    if (path.startsWith("/v1/cg/")) noteAge(path, body, res.headers);
     return body as T;
+  };
+
+  /** Server stream lost: venue data comes from local Rust until it is back. */
+  let down = false;
+  /** A venue read the server can't be reached for is answered by local Rust. */
+  const orLocal = async <T>(venue: string, local: () => Promise<T>, remote: () => Promise<T>): Promise<T> => {
+    if (down || onDevice(venue)) return local();
+    return remote().catch((e: unknown) => {
+      if (toErrorDto(e).kind === "network") return local();
+      throw e;
+    });
   };
 
   const cg = <T>(path: string, params?: Params) => get<T>(`/v1/cg/${path}`, params, { headers: CG_HEADERS });
@@ -64,6 +87,8 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
   let socket: Socket | null = null;
   /** Reconnect the open stream now, skipping any backoff wait. */
   let reconnectNow = () => {};
+  /** Rust streams the on-device venues always, the rest only while the server is down. */
+  const setLocalSubs = () => local.setSubs(down ? subs.filter(servedByRust) : subs.filter(subOnDevice));
   const sendSubs = () =>
     socket?.readyState === OPEN &&
     socket.send(JSON.stringify({ op: "set", subs: subs.filter((s) => !subOnDevice(s)) }));
@@ -72,15 +97,14 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
     ...local,
     kind: "server",
 
-    markets: (venue) => (onDevice(venue) ? local.markets(venue) : get("/v1/markets", { venue })),
-    tickers: (venue) => (onDevice(venue) ? local.tickers(venue) : get("/v1/tickers", { venue })),
+    markets: (venue) => orLocal(venue, () => local.markets(venue), () => get("/v1/markets", { venue })),
+    tickers: (venue) => orLocal(venue, () => local.tickers(venue), () => get("/v1/tickers", { venue })),
     events: () => local.events(),
-    book: (venue, symbol) => (onDevice(venue) ? local.book(venue, symbol) : get("/v1/book", { venue, symbol })),
+    book: (venue, symbol) => orLocal(venue, () => local.book(venue, symbol), () => get("/v1/book", { venue, symbol })),
     candles: (venue, symbol, interval, from, to) =>
-      onDevice(venue)
-        ? local.candles(venue, symbol, interval, from, to)
-        : get("/v1/candles", { venue, symbol, interval, from, to }),
-    fundingHistory: (venue, symbol, from, to) => get("/v1/funding", { venue, symbol, from, to }),
+      orLocal(venue, () => local.candles(venue, symbol, interval, from, to), () => get("/v1/candles", { venue, symbol, interval, from, to })),
+    fundingHistory: (venue, symbol, from, to) =>
+      orLocal(venue, () => local.fundingHistory(venue, symbol, from, to), () => get("/v1/funding", { venue, symbol, from, to })),
 
     cgStatus: async () => (await get<{ coingecko?: CgStatus }>("/health")).coingecko ?? { status: "off" },
     spotSearch: (q) => cg("search", { q }),
@@ -115,18 +139,34 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
       let delay = BACKOFF_MIN_MS;
       let retry: ReturnType<typeof setTimeout> | undefined;
       const served = new Set<Venue>();
+      const localStatus = new Map<Venue, StreamEvent>();
+      const setDown = (next: boolean) => {
+        if (down === next) return;
+        down = next;
+        setLocalSubs();
+        deps.onDown?.(down);
+      };
 
       // Rust keeps desk/account/algo and the on-device venue's feed. Other venues' Rust status
       // describes only the account link (the desk event carries it); their feed status comes
-      // from the server.
-      const closeLocal = local.openStream((e) => (e.type !== "status" || onDevice(e.data.venue)) && onEvent(e));
-      local.setSubs(subs.filter(subOnDevice));
+      // from the server, unless that is down.
+      const closeLocal = local.openStream((e) => {
+        if (e.type === "status") {
+          localStatus.set(e.data.venue, e);
+          if (!down && !onDevice(e.data.venue)) return;
+        }
+        onEvent(e);
+      });
+      setLocalSubs();
 
       const connect = () => {
         const ws = openSocket(`${base.replace(/^http/, "ws")}/v1/stream`);
         socket = ws;
+        const slow = setTimeout(() => ws.close(), TIMEOUT_MS);
         ws.onopen = () => {
+          clearTimeout(slow);
           delay = BACKOFF_MIN_MS;
+          setDown(false);
           sendSubs();
         };
         ws.onmessage = (m) => {
@@ -137,8 +177,11 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
           }
         };
         ws.onclose = () => {
+          clearTimeout(slow);
           if (closed || socket !== ws) return;
-          served.forEach((venue) => onEvent({ type: "status", data: { venue, status: "disconnected" } }));
+          // local ticks bring these feeds back at once when Rust has the venue
+          served.forEach((venue) => onEvent(localStatus.get(venue) ?? { type: "status", data: { venue, status: "disconnected" } }));
+          setDown(true);
           retry = setTimeout(connect, delay);
           delay = Math.min(delay * 2, BACKOFF_MAX_MS);
         };
@@ -165,7 +208,7 @@ export function serverSource(baseUrl: string, deps: ServerDeps): DataSource {
 
     setSubs(next) {
       subs = next;
-      local.setSubs(subs.filter(subOnDevice));
+      setLocalSubs();
       sendSubs();
     },
 

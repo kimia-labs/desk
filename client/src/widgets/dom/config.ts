@@ -1,6 +1,10 @@
-import type { MarketRef } from "@/model";
+import type { Market, MarketRef } from "@/model";
+import { minOrder } from "./actions";
 
 export type Grouping = 1 | 2 | 5 | 10 | 25 | 100;
+
+/** Order size = lots × multiplier; `multiplier` = base units per lot. */
+export type LotSize = { lots: number; multiplier: number };
 
 export type DomConfig = {
   market: MarketRef;
@@ -8,9 +12,8 @@ export type DomConfig = {
   autoCenter: boolean;
   /** asks on the left, bids on the right */
   flip: boolean;
-  lots: number;
-  /** base units per lot */
-  multiplier: number;
+  /** by market id: 1 lot of SOL is not 1 lot of BTC */
+  sizes: Record<string, LotSize>;
   post: boolean;
   reduce: boolean;
 };
@@ -22,11 +25,13 @@ export const DEFAULT_DOM_CONFIG: DomConfig = {
   grouping: 1,
   autoCenter: true,
   flip: false,
-  lots: 1,
-  multiplier: 1,
+  sizes: {},
   post: false,
   reduce: false,
 };
 
 /** Boards saved before the click-trader lack the newer fields. */
 export const withDefaults = (config: Partial<DomConfig>): DomConfig => ({ ...DEFAULT_DOM_CONFIG, ...config });
+
+/** Until the trader sets one, a lot is the smallest size the market takes, never a whole coin. */
+export const lotsFor = (config: DomConfig, market: Market): LotSize => config.sizes[market.id] ?? { lots: 1, multiplier: minOrder(market) };

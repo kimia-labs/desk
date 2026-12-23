@@ -6,14 +6,16 @@ export type CliSide = "buy" | "sell";
 export type CliSize = { unit: "base" | "usd"; value: number };
 
 export type CliCommand =
-  | { type: "order"; side: CliSide; size: CliSize; price?: number }
+  | { type: "order"; side: CliSide; size: CliSize; price?: number; /** post-only at the best price of its own side */ isAtBest?: true }
   | { type: "scale"; side: CliSide; size: CliSize; from: number; to: number; count: number }
   | { type: "chase"; side: CliSide; size: CliSize }
   | { type: "twap"; side: CliSide; size: CliSize; minutes: number }
   /** symbol undefined = the CLI's current market */
-  | { type: "cancel"; scope: "all" } | { type: "cancel"; scope: "symbol"; symbol?: string }
+  | { type: "cancel"; scope: "all" } | { type: "cancel"; scope: "last" } | { type: "cancel"; scope: "symbol"; symbol?: string }
   /** 0 < fraction ≤ 1 */
   | { type: "close"; fraction: number }
+  /** stop-loss to the entry price */
+  | { type: "breakeven" }
   | { type: "set"; name: string; value: string }
   | { type: "alias"; name: string; body: string }
   | { type: "help" };
@@ -25,11 +27,14 @@ export class CliError extends Error {}
 export const USAGE = {
   buy: "buy <size|$usd> [price]",
   sell: "sell <size|$usd> [price]",
+  bid: "bid <size|$usd>",
+  ask: "ask <size|$usd>",
   scale: "scale <buy|sell> <size|$usd> <from> <to> <count>",
   chase: "chase <buy|sell> <size|$usd>",
   twap: "twap <buy|sell> <size|$usd> <minutes>",
-  cancel: "cancel [all|<symbol>]",
+  cancel: "cancel [last|all|<symbol>]",
   close: "close [<pct>%]",
+  breakeven: "breakeven",
   set: "set @<name> <value>",
   alias: "alias <name> <command…>",
   help: "help",
@@ -99,7 +104,8 @@ function parseAlias(args: string[]): CliCommand {
 function parseCancel(args: string[]): CliCommand {
   expectArgs("cancel", args, 0, 1);
   if (args.length === 0) return { type: "cancel", scope: "symbol" };
-  if (args[0].toLowerCase() === "all") return { type: "cancel", scope: "all" };
+  const scope = args[0].toLowerCase();
+  if (scope === "all" || scope === "last") return { type: "cancel", scope };
   return { type: "cancel", scope: "symbol", symbol: args[0].toUpperCase() };
 }
 
@@ -109,6 +115,13 @@ function parseWords(word: CommandWord, args: string[]): CliCommand {
     case "sell":
       expectArgs(word, args, 1, 2);
       return { type: "order", side: word, size: sizeOf(args[0]), ...(args[1] !== undefined && { price: positive(args[1], "price") }) };
+    case "bid":
+    case "ask":
+      expectArgs(word, args, 1);
+      return { type: "order", side: word === "bid" ? "buy" : "sell", size: sizeOf(args[0]), isAtBest: true };
+    case "breakeven":
+      expectArgs(word, args, 0);
+      return { type: "breakeven" };
     case "scale":
       expectArgs(word, args, 5);
       return { type: "scale", side: sideOf(args[0]), size: sizeOf(args[1]), from: positive(args[2], "price"), to: positive(args[3], "price"), count: wholeCount(args[4]) };

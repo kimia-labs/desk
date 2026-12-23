@@ -48,7 +48,7 @@ export function StatusRows() {
   );
 }
 
-const Pnl = ({ value }: { value: number }) => <b className={cn("ml-1 font-mono", value >= 0 ? "text-pos!" : "text-neg!")}>{formatSignedUsd(value, 0)}</b>;
+const Pnl = ({ value }: { value: number }) => <b className={cn("ml-1 tabular-nums", value >= 0 ? "text-pos!" : "text-neg!")}>{formatSignedUsd(value, 0)}</b>;
 
 function ClearCompare() {
   return (
@@ -77,7 +77,7 @@ function LiveRows({ live }: { live: LiveRun }) {
       return (
         <Row tone="muted" icon={spin} aside={stop}>
           Fetching <b>{marketShort(live.market ?? "")}</b> data{" "}
-          <span className="font-mono">
+          <span className="tabular-nums">
             {live.done}/{live.total}
           </span>
           <Progress value={(live.done ?? 0) / (live.total || 1)} />
@@ -86,14 +86,14 @@ function LiveRows({ live }: { live: LiveRun }) {
     case "waiting":
       return (
         <Row tone="warn" icon={<IconClock />} aside={stop}>
-          Venue rate limit, retrying in <b className="font-mono">{Math.max(0, Math.ceil(((live.waitUntil ?? now) - now) / 1000))}s</b>
+          Venue rate limit, retrying in <b className="tabular-nums">{Math.max(0, Math.ceil(((live.waitUntil ?? now) - now) / 1000))}s</b>
         </Row>
       );
     case "cohort":
       return (
         <Row tone="muted" icon={spin} aside={stop}>
           Cohort runs{" "}
-          <span className="font-mono">
+          <span className="tabular-nums">
             {live.done}/{live.total}
           </span>
           <Progress value={live.progress} />
@@ -102,7 +102,7 @@ function LiveRows({ live }: { live: LiveRun }) {
     case "running":
       return (
         <Row tone="muted" icon={spin} aside={stop}>
-          Running strategy <b className="font-mono">{Math.round(live.progress * 100)}%</b>
+          Running strategy <b className="tabular-nums">{Math.round(live.progress * 100)}%</b>
           <Progress value={live.progress} />
         </Row>
       );
@@ -115,9 +115,9 @@ const pctOr = (f?: number) => (f === undefined ? "–" : formatPct(f, 1));
 function CohortRow({ summary: c }: { summary: CohortSummary }) {
   return (
     <Row tone="muted" icon={<IconUsersGroup />}>
-      Cohort ran <b>{c.done}/{c.total}</b> launches · hit <b className="font-mono">{c.hitRate === undefined ? "–" : `${Math.round(c.hitRate * 100)}%`}</b> · median{" "}
-      <b className="font-mono">{pctOr(c.medianReturn)}</b> · mean <b className="font-mono">{pctOr(c.meanReturn)}</b> · died{" "}
-      <b className="font-mono">{c.diedPct === undefined ? "–" : `${Math.round(c.diedPct * 100)}%`}</b>
+      Cohort ran <b>{c.done}/{c.total}</b> launches · hit <b className="tabular-nums">{c.hitRate === undefined ? "–" : `${Math.round(c.hitRate * 100)}%`}</b> · median{" "}
+      <b className="tabular-nums">{pctOr(c.medianReturn)}</b> · mean <b className="tabular-nums">{pctOr(c.meanReturn)}</b> · died{" "}
+      <b className="tabular-nums">{c.diedPct === undefined ? "–" : `${Math.round(c.diedPct * 100)}%`}</b>
       <p className="text-[12px] text-faint">~{formatNumber(c.estCredits, 0)} credits</p>
     </Row>
   );
@@ -155,7 +155,7 @@ function ShownRows({ shown }: { shown: Shown }) {
         <>
           <Row tone="pos" icon={<IconCheck />}>
             Ran <b>{formatNumber(barCount(summary.spec), 0)} bars</b> to <Pnl value={net} />
-            {summary.stats && <span className="ml-1.5 font-mono text-[12px] text-faint">{formatPct(summary.stats.returnPct, 1)}</span>}
+            {summary.stats && <span className="ml-1.5 tabular-nums text-[12px] text-faint">{formatPct(summary.stats.returnPct, 1)}</span>}
           </Row>
           {dd && result && dd.depth > 0 && (
             <Row tone="warn" icon={<IconExclamationMark />}>
@@ -163,7 +163,7 @@ function ShownRows({ shown }: { shown: Shown }) {
               <b>
                 {shortDate(result.equity[dd.start].time)} → {shortDate(result.equity[dd.trough].time)}
               </b>
-              <span className="ml-2 font-mono text-neg">{formatPct(-dd.depth, 1)}</span>
+              <span className="ml-2 tabular-nums text-neg">{formatPct(-dd.depth, 1)}</span>
             </Row>
           )}
         </>

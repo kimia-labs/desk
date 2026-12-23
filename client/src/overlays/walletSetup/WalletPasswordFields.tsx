@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/PasswordInput";
 import { Switch } from "@/components/ui/switch";
 import { NewPasswordFields } from "@/components/wallet/NewPasswordFields";
 import { isDesktopSource, source } from "@/data/source";
@@ -72,9 +72,8 @@ function ExistingPasswordField({ form }: { form: WalletPassword }) {
       <label htmlFor={id} className="text-[12px] text-muted-foreground">
         Wallet password
       </label>
-      <Input
+      <PasswordInput
         id={id}
-        type="password"
         autoComplete="current-password"
         value={form.password}
         onChange={(e) => form.onPassword(e.target.value)}

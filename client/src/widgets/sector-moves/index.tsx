@@ -32,7 +32,7 @@ function View() {
             }}
           >
             <span className="truncate font-medium">{t.name}</span>
-            <span className="font-mono tabular-nums">{formatPct(t.change24h)}</span>
+            <span className="tabular-nums">{formatPct(t.change24h)}</span>
           </div>
         ))}
       </div>
@@ -42,7 +42,7 @@ function View() {
             <li key={`${n.at}-${n.title}`} title={n.body} className="flex flex-col gap-0.5 px-2 py-1">
               <span className="flex gap-1.5">
                 <span className="line-clamp-1 flex-1 font-medium">{n.title}</span>
-                <span className="font-mono text-muted-foreground">{formatTimeAgo(n.at * 1000)}</span>
+                <span className="tabular-nums text-muted-foreground">{formatTimeAgo(n.at * 1000)}</span>
               </span>
               <span className="line-clamp-2 text-muted-foreground">{n.body}</span>
             </li>

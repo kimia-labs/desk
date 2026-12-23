@@ -9,10 +9,12 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { VenueLogo } from "@/components/market";
 import { VENUE_LABEL } from "@/model";
 import { marketById, useMarket } from "@/store/market";
 import { cn } from "@/lib/utils";
 import { INTERVALS, RANGE_PRESETS, marketShort, pickable, type BtInterval, type RangePreset } from "../math";
+import { MarketLogo } from "../MarketLogo";
 import { Pills } from "../Pills";
 import { cancel, run, setForm, useBacktest } from "../useBacktest";
 import { CohortRow } from "./CohortRow";
@@ -127,7 +129,10 @@ function MarketChip({ id, traded }: { id: string; traded: boolean }) {
   const makeTraded = () => setForm({ markets: [id, ...useBacktest.getState().form.markets.filter((m) => m !== id)] });
   const venue = marketById(id)?.venue;
   return (
-    <span className={cn("inline-flex h-7 items-center rounded-full pl-2.5 text-[12px] ring-1", traded ? "bg-panel-2 ring-primary/50" : "ring-line")}>
+    <span className={cn("inline-flex h-7 items-center rounded-full pl-1.5 text-[12px] ring-1", traded ? "bg-panel-2 ring-primary/50" : "ring-line")}>
+      <span className="mr-1.5 flex">
+        <MarketLogo id={id} size={16} />
+      </span>
       {traded ? (
         <span className="flex items-center gap-1.5">
           {marketShort(id)}
@@ -143,7 +148,11 @@ function MarketChip({ id, traded }: { id: string; traded: boolean }) {
           <TooltipContent>Make this the traded market</TooltipContent>
         </Tooltip>
       )}
-      {venue && <span className="ml-1.5 text-[10px] text-faint">{VENUE_LABEL[venue]}</span>}
+      {venue && (
+        <span className="ml-1.5 flex items-center gap-1 text-[10px] text-faint">
+          <VenueLogo venue={venue} size={12} /> {VENUE_LABEL[venue]}
+        </span>
+      )}
       <button type="button" onClick={remove} aria-label={`Remove ${marketShort(id)}`} className="ml-0.5 grid size-7 place-items-center rounded-full text-faint outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring">
         <IconX className="size-3" aria-hidden />
       </button>
@@ -177,7 +186,9 @@ function AddMarket() {
                   setOpen(false);
                 }}
               >
+                <MarketLogo id={m.id} size={16} />
                 <span className="flex-1 truncate">{m.name}</span>
+                <VenueLogo venue={m.venue} size={12} />
                 <span className="text-[11px] text-faint">{VENUE_LABEL[m.venue]}</span>
               </CommandItem>
             ))}

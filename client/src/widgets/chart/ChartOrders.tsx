@@ -1,47 +1,52 @@
-import { useCallback, useMemo, useRef, useState, type RefObject } from "react";
+import { useCallback, useMemo, useState, type RefObject } from "react";
 import type { Vela } from "@luxalgo/vela";
 import { toast } from "sonner";
-import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { RemoveStopDialog } from "@/components/RemoveStopDialog";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { useAsk } from "@/components/useAsk";
 import { source, toErrorDto } from "@/data/source";
-import { authorize } from "@/lib/touchId";
-import { decimal, orderOutcome } from "@/lib/trading";
-import type { Market, OrderRequest, TpSl } from "@/model";
+import { describeMove, guardFor, moveBlock, moveNote, moveOrder } from "@/lib/moveOrder";
+import { approved } from "@/lib/tradeActions";
+import { decimal } from "@/lib/trading";
+import type { Market, TpSl } from "@/model";
 import { useAccount } from "@/store/account";
+import { marketById } from "@/store/market";
+import { exitNote } from "@/widgets/positions/TpslCell";
 import {
   LEG_TAG,
   formatFor,
   orderLines,
   priceDecimals,
   pruneMoved,
-  reducesPosition,
   snapToTick,
   type Format,
   type LineAction,
   type Moved,
-  type RestingLimit,
 } from "./orderLines";
 import { PointMenu, type Point } from "./PointMenu";
+import { useTradeZones, withPnl } from "./tradeZones";
 import { useChartLines } from "./useChartLines";
 
 // C4: the desk's positions and orders for the chart's perp market as lines. Drag TP/SL → moved
-// at once (reverts on error); drag a limit → confirm, then cancel + re-place; click → Cancel menu.
+// at once (reverts on error); drag a limit → the order moves (lib/moveOrder); a far-off price or a stop asks first; click → Cancel menu.
 
-type Props = { chart: Vela | null; market: Market; merged: boolean; pointer: RefObject<Point> };
+type Props = { chart: Vela | null; market: Market; merged: boolean; zones: boolean; pointer: RefObject<Point> };
 type TpslAction = Extract<LineAction, { kind: "tpsl" }>;
-type LimitMove = { id: string; order: RestingLimit; to: number; reduceOnly: boolean };
 type LineMenu = { at: Point; label: string; action: LineAction };
 
-export function ChartOrders({ chart, market, merged, pointer }: Props) {
+export function ChartOrders({ chart, market, merged, zones, pointer }: Props) {
   const desk = useAccount((s) => s.desk);
   const [moved, setMoved] = useState<Moved>({});
-  const [limitMove, setLimitMove] = useState<LimitMove | null>(null);
+  const { ask, dialog } = useAsk();
   const [menu, setMenu] = useState<LineMenu | null>(null);
-  const moveConfirmed = useRef(false);
+  const [stopRemoval, setStopRemoval] = useState<LineMenu | null>(null);
 
   const scope = useMemo(() => ({ market, merged }), [market, merged]);
   const format = useMemo(() => formatFor(scope), [scope]);
-  const lines = useMemo(() => orderLines(desk, scope, moved), [desk, scope, moved]);
+  const lines = useMemo(() => {
+    const plain = orderLines(desk, scope, moved);
+    return zones ? withPnl(plain) : plain;
+  }, [desk, scope, moved, zones]);
   const liveMoves = pruneMoved(moved, lines);
   if (liveMoves !== moved) setMoved(liveMoves);
 
@@ -51,14 +56,32 @@ export function ChartOrders({ chart, market, merged, pointer }: Props) {
     (id: string, dropped: number) => {
       const action = lines.find((l) => l.id === id)?.action;
       if (!action) return;
-      const to = snapToTick(dropped, market);
+      // a merged chart shows orders of other venues: their own tick counts
+      const own = action.kind === "tpsl" ? action.position : action.order;
+      const sizing = marketById(`${own.venue}:${own.symbol}`) ?? market;
+      const to = snapToTick(dropped, sizing);
       if (to === action.deskPrice) return unmove(id);
-      setMoved((m) => ({ ...m, [id]: { from: action.deskPrice, to } }));
-      if (action.kind === "tpsl") return void moveTpsl(action, to, market, format, () => unmove(id));
-      moveConfirmed.current = false;
-      setLimitMove({ id, order: action.order, to, reduceOnly: reducesPosition(action.order, desk) });
+      const revert = () => unmove(id);
+      const show = () => setMoved((m) => ({ ...m, [id]: { from: action.deskPrice, to } }));
+      if (action.kind === "tpsl") {
+        show();
+        const tpsl = movedTpsl(action, to, sizing);
+        const note = exitNote(action.position, { [action.leg]: tpsl });
+        return ask(note, { title: `Move ${LEG_TAG[action.leg]}`, confirmLabel: "Move", run: () => void moveTpsl(action, tpsl, to, format, revert), onNo: revert });
+      }
+      const { order } = action;
+      const change = { price: to };
+      const guard = guardFor(order);
+      const blocked = moveBlock(order, change, sizing, guard.quote);
+      if (blocked) {
+        revert();
+        return void toast.error(`Order not moved: ${blocked}.`);
+      }
+      show();
+      const run = () => void moveOrder(order, change, sizing, "chart").then((isGone) => isGone || revert());
+      ask(moveNote(order, change, guard), { title: `${describeMove(order, change, sizing)}?`, confirmLabel: "Move", run, onNo: revert });
     },
-    [lines, market, format, unmove, desk],
+    [lines, market, format, unmove, ask],
   );
 
   const onClick = useCallback(
@@ -70,33 +93,26 @@ export function ChartOrders({ chart, market, merged, pointer }: Props) {
   );
 
   useChartLines(chart, lines, onMove, onClick);
+  useTradeZones(chart, zones, lines);
 
-  const confirmLimitMove = () => {
-    if (!limitMove) return;
-    moveConfirmed.current = true;
-    void replaceLimit(limitMove, market, format, () => unmove(limitMove.id));
-  };
-
-  const closeLimitMove = (open: boolean) => {
-    if (open || !limitMove) return;
-    if (!moveConfirmed.current) unmove(limitMove.id);
-    setLimitMove(null);
+  const cancelFromMenu = (m: LineMenu) => {
+    if (m.action.kind === "tpsl" && m.action.leg === "stopLoss") setStopRemoval(m);
+    else void cancelLine(m.action, m.label);
   };
 
   return (
     <>
       <PointMenu at={menu?.at ?? null} title={menu?.label ?? ""} onClose={() => setMenu(null)}>
-        <DropdownMenuItem variant="destructive" onSelect={() => menu && void cancelLine(menu.action, menu.label)}>
+        <DropdownMenuItem variant="destructive" onSelect={() => menu && cancelFromMenu(menu)}>
           Cancel
         </DropdownMenuItem>
       </PointMenu>
-      <ConfirmDialog
-        open={limitMove !== null}
-        onOpenChange={closeLimitMove}
-        title="Move limit order"
-        description={limitMove ? describeLimitMove(limitMove, format) : ""}
-        confirmLabel="Move"
-        onConfirm={confirmLimitMove}
+      {dialog}
+      <RemoveStopDialog
+        open={stopRemoval !== null}
+        onOpenChange={(open) => !open && setStopRemoval(null)}
+        market={market.symbol}
+        onConfirm={() => stopRemoval && void cancelLine(stopRemoval.action, stopRemoval.label)}
       />
     </>
   );
@@ -109,18 +125,9 @@ function withoutKey(moved: Moved, id: string): Moved {
 }
 
 /** TP/SL known only from the position (no trigger row) can be moved but not cancelled. */
-const cancellable = (action: LineAction) => action.kind === "limit" || action.trigger !== undefined;
-
-const describeLimitMove = ({ order, to }: LimitMove, f: Format) =>
-  `Move limit ${order.side} ${f.size(order.size)} ${order.symbol} from ${f.price(order.price)} to ${f.price(to)}?`;
+const cancellable = (action: LineAction) => action.kind !== "tpsl" || action.trigger !== undefined;
 
 // ---- runners: authorize, send, report through toasts ----
-
-async function approved(reason: string) {
-  if (await authorize(reason)) return true;
-  toast.info(`${reason}: cancelled`);
-  return false;
-}
 
 /** An unconfirmed ("unknown") action may have landed: say so, never retry. */
 function reportFailure(reason: string, e: unknown) {
@@ -129,15 +136,18 @@ function reportFailure(reason: string, e: unknown) {
   else toast.error(`${reason} failed: ${err.message}`, { duration: Infinity });
 }
 
-/** Replaces the leg's trigger; keeps its limit price (none = market on trigger). */
-async function moveTpsl({ leg, position, trigger }: TpslAction, to: number, market: Market, f: Format, revert: () => void) {
+/** The leg at its new trigger; keeps its limit price (none = market on trigger). */
+function movedTpsl({ trigger }: TpslAction, to: number, market: Market): TpSl {
+  const decimals = priceDecimals(market);
+  return { triggerPrice: decimal(to, decimals), limitPrice: trigger?.price === undefined ? null : decimal(trigger.price, decimals) };
+}
+
+async function moveTpsl({ leg, position }: TpslAction, tpsl: TpSl, to: number, f: Format, revert: () => void) {
   const reason = `Move ${position.symbol} ${LEG_TAG[leg]} to ${f.price(to)}`;
   if (!(await approved(reason))) return revert();
-  const decimals = priceDecimals(market);
-  const tpsl: TpSl = { triggerPrice: decimal(to, decimals), limitPrice: trigger?.price === undefined ? null : decimal(trigger.price, decimals) };
   const [takeProfit, stopLoss] = leg === "takeProfit" ? [tpsl, undefined] : [undefined, tpsl];
   try {
-    await source.setPositionTpsl(position.venue, position.symbol, position.side, takeProfit, stopLoss);
+    await source.setPositionTpsl(position.venue, position.symbol, position.side, takeProfit, stopLoss, "chart");
     toast.success(`${position.symbol} ${LEG_TAG[leg]} moved to ${f.price(to)}`);
   } catch (e) {
     revert();
@@ -145,49 +155,13 @@ async function moveTpsl({ leg, position, trigger }: TpslAction, to: number, mark
   }
 }
 
-/**
- * Same side and remaining size at the new price, new clientId. OpenOrder doesn't carry
- * TIF or leverage, so the replacement is a GTC limit; reduce-only is inferred (reducesPosition).
- */
-function replacementOrder({ order, to, reduceOnly }: LimitMove, market: Market, f: Format): OrderRequest {
-  return {
-    clientId: crypto.randomUUID(),
-    symbol: order.symbol,
-    side: order.side,
-    kind: { type: "limit", price: decimal(to, priceDecimals(market)), tif: "gtc" },
-    size: { unit: "base", value: f.size(order.size) },
-    reduceOnly,
-  };
-}
-
-/** Cancel first; the new order goes out only once the old one is gone (never two resting). */
-async function replaceLimit(move: LimitMove, market: Market, f: Format, revert: () => void) {
-  const { order, to } = move;
-  const describe = `limit ${order.side} ${f.size(order.size)} ${order.symbol}`;
-  const reason = `Move ${describe} to ${f.price(to)}`;
-  if (!(await approved(reason))) return revert();
-  try {
-    await source.cancelOrder(order.venue, order.symbol, order.venueOrderId);
-  } catch (e) {
-    revert();
-    return reportFailure(reason, e);
-  }
-  try {
-    const result = await source.placeOrder(order.venue, replacementOrder(move, market, f));
-    const outcome = orderOutcome(result, describe, order.size, f.price(result.avgPrice ?? to));
-    toast[outcome.level](outcome.text);
-  } catch (e) {
-    reportFailure(`${reason}: old order cancelled, replacement`, e);
-  }
-}
-
 async function cancelLine(action: LineAction, label: string) {
-  const order = action.kind === "limit" ? action.order : action.trigger;
+  const order = action.kind === "tpsl" ? action.trigger : action.order;
   if (!order) return;
   const reason = `Cancel ${order.symbol} ${label}`;
   if (!(await approved(reason))) return;
   try {
-    await source.cancelOrder(order.venue, order.symbol, order.venueOrderId);
+    await source.cancelOrder(order.venue, order.symbol, order.venueOrderId, "chart");
     toast.success(`Cancelled ${order.symbol} ${label}`);
   } catch (e) {
     reportFailure(reason, e);

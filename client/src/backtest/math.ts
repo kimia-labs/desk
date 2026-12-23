@@ -1,3 +1,4 @@
+import { isToken } from "@/lib/venueSpot";
 import type { BtPoint, BtStats, BtTrade, CohortSpec, Market, RunSpec } from "@/gen";
 import { formatNumber, formatSignedUsd, formatUsd, shortKey } from "@/lib/format";
 
@@ -93,7 +94,7 @@ export function marketShort(id: string) {
 
 /** Markets the Run bar offers: perps and spot tokens not picked yet. */
 export const pickable = (markets: Market[], chosen: string[]) =>
-  markets.filter((m) => (m.kind === "perp" || m.kind === "spot") && !chosen.includes(m.id));
+  markets.filter((m) => (m.kind === "perp" || isToken(m)) && !chosen.includes(m.id));
 
 /** "90d", "1y" or "2.5y" for a range in unix s. */
 export function rangeLabel(from: number, to: number) {

@@ -10,8 +10,16 @@ export const HOTKEY_ACTIONS = [
   "closeFocused",
   "cancelFocusedSymbol",
   "reverseFocused",
+  "limitBestBid",
+  "limitBestAsk",
+  "cancelLast",
+  "breakevenStop",
+  "close25",
+  "close50",
+  "close75",
 ] as const;
 export type HotkeyAction = (typeof HOTKEY_ACTIONS)[number];
+/** "" = no keys set. */
 export type Hotkeys = Record<HotkeyAction, string>;
 
 export const DEFAULT_HOTKEYS: Hotkeys = {
@@ -24,6 +32,13 @@ export const DEFAULT_HOTKEYS: Hotkeys = {
   closeFocused: "Shift+C",
   cancelFocusedSymbol: "Shift+X",
   reverseFocused: "Shift+R",
+  limitBestBid: "Alt+B",
+  limitBestAsk: "Alt+A",
+  cancelLast: "Alt+X",
+  breakevenStop: "Alt+E",
+  close25: "Alt+Shift+1",
+  close50: "Alt+Shift+2",
+  close75: "Alt+Shift+3",
 };
 
 type KeyPress = Pick<KeyboardEvent, "code" | "ctrlKey" | "altKey" | "shiftKey" | "metaKey">;
@@ -47,6 +62,13 @@ export const HOTKEY_LABEL: Record<HotkeyAction, string> = {
   closeFocused: "Close focused position",
   cancelFocusedSymbol: "Cancel focused market's orders",
   reverseFocused: "Reverse focused position",
+  limitBestBid: "Limit buy at best bid",
+  limitBestAsk: "Limit sell at best ask",
+  cancelLast: "Cancel last order",
+  breakevenStop: "Move stop to breakeven",
+  close25: "Close 25%",
+  close50: "Close 50%",
+  close75: "Close 75%",
 };
 
 /** "Digit1" → "1", "KeyC" → "C", anything else keeps its code ("F5", "Comma"). */
@@ -82,9 +104,12 @@ export function bindingProblem(hotkeys: Hotkeys, action: HotkeyAction, combo: st
   return taken && taken !== action ? `${formatCombo(combo)} is already ${HOTKEY_LABEL[taken]}` : null;
 }
 
-/** A blocking dialog is open; the non-modal Add Widget drawer doesn't count. */
-export const MODAL_DIALOG = '[role="dialog"]:not([data-widget-drawer]), [role="alertdialog"]';
+/** A blocking dialog is open; the non-modal Add Widget drawer and dialogs still fading out don't count. */
+export const MODAL_DIALOG = '[role="dialog"]:not([data-widget-drawer], [data-state="closed"]), [role="alertdialog"]:not([data-state="closed"])';
 export const isModalOpen = () => document.querySelector(MODAL_DIALOG) !== null;
 
 export const isTyping = (el: EventTarget | null) =>
   el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable);
+
+/** NumericInput: letters and symbols don't type anything there. */
+export const isNumberField = (el: EventTarget | null) => el instanceof HTMLInputElement && (el.inputMode === "decimal" || el.inputMode === "numeric");

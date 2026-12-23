@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { MarketRef, Side, Venue } from "@/model";
+import type { MarketRef, Side, Venue, WalletInfo } from "@/model";
 import type { LinkColor } from "@/store/boards";
 import type { SettingsSectionId } from "@/overlays/settings/sections";
 
@@ -9,11 +9,19 @@ export type TicketIntent = {
   link: LinkColor;
   market?: MarketRef;
   price?: number;
+  /** a chart pick: in Click mode it places the order; any other price only fills in the field */
+  canPlace?: boolean;
+  /** `price` is a stop entry's trigger, not a limit */
+  isStop?: boolean;
   side?: Side;
   /** only this ticket applies it (overrides link matching) */
   ticketId?: string;
   /** trading hotkey: market order at size preset N (0-based) through the ticket's normal submit */
   presetOrder?: number;
+  /** trading hotkey: post-only limit of the ticket's size at the best bid (long) or best ask (short) */
+  isAtBest?: boolean;
+  /** adds to a position: reduce-only would block it, so it is switched off */
+  isOpening?: boolean;
   nonce: number;
 };
 
@@ -68,6 +76,10 @@ type UiStore = {
   venueGates: Partial<Record<Venue, VenueGate>>;
   /** Open deposit/withdraw dialog (one app-wide, mounted in App). */
   funds: FundsRequest | null;
+  /** The send dialog (mounted in App). */
+  sendOpen: boolean;
+  /** Wallet to use once the user agrees to pause this one's algos. */
+  pauseToSwitch: WalletInfo | null;
   set: (patch: Partial<Omit<UiStore, "set" | "sendTicketIntent" | "sendDesignerCommand" | "setVenueGate">>) => void;
   sendTicketIntent: (intent: Omit<TicketIntent, "nonce">) => void;
   sendDesignerCommand: (ticketId: string, request: DesignerRequest) => void;
@@ -86,6 +98,8 @@ export const useUi = create<UiStore>()((set) => ({
   ticketIntent: null,
   venueGates: {},
   funds: null,
+  sendOpen: false,
+  pauseToSwitch: null,
   set: (patch) => set(patch),
   sendTicketIntent: (intent) => set({ ticketIntent: { ...intent, nonce: Date.now() } }),
   // counter, not Date.now(): two drags can land in the same millisecond
@@ -98,8 +112,20 @@ export const openSettings = (section: SettingsSectionId = "general") =>
   useUi.getState().set({ settingsOpen: true, settingsSection: section });
 
 export type FundsVenue = "phoenix" | "pacifica";
+/** Venues Desk can deposit to and withdraw from. */
+export const hasFunds = (venue: Venue): venue is FundsVenue => venue === "phoenix" || venue === "pacifica";
 export type FundsDirection = "deposit" | "withdraw";
 export type FundsRequest = { venue: FundsVenue; direction: FundsDirection };
+
+/** Opens the dialog that sends funds out of the wallet. */
+export const openSend = () => useUi.getState().set({ sendOpen: true });
+
+/** Opens the portfolio with one of its sections in view. */
+export function openPortfolioAt(id: string) {
+  useUi.getState().set({ view: "portfolio" });
+  // the page has to be there first
+  setTimeout(() => document.getElementById(id)?.scrollIntoView({ block: "start" }), 50);
+}
 
 /** Opens the deposit/withdraw dialog from anywhere (ticket, portfolio, settings). */
 export const openFunds = (venue: FundsVenue, direction: FundsDirection) => useUi.getState().set({ funds: { venue, direction } });

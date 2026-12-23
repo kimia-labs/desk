@@ -1,3 +1,4 @@
+import { isToken } from "@/lib/venueSpot";
 import { useState } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -11,7 +12,7 @@ import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { resolveMarkets } from "@/store/market";
 import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
-import { groupLevels, last, mirrorBook, withTotals, type Row } from "./book";
+import { SPOT_HAS_NO_BOOK, groupLevels, last, mirrorBook, withTotals, type Row } from "./book";
 import { Ladder, bookPriceFormatter, sizeDecimals } from "./Ladder";
 import { useBookLevels } from "./useBookLevels";
 import { useWidgetLink } from "@/store/boards";
@@ -29,6 +30,7 @@ export type OrderbookConfig = {
   mergedVenues: Venue[];
 };
 
+/** Venues desk-server merges; Hyperliquid's book comes straight to the device. */
 const PERP_VENUES: Venue[] = ["pacifica", "phoenix"];
 const DEPTHS: Depth[] = [10, 20, 50];
 const GROUPINGS: Grouping[] = [1, 2, 5, 10];
@@ -41,6 +43,7 @@ function View({ id, config, market }: { id: string; config: OrderbookConfig; mar
   if (!markets.length) {
     return <WidgetEmpty message={merged ? "No venues selected. Pick venues in settings." : "Market not found."} />;
   }
+  if (isToken(markets[0])) return <WidgetEmpty message={SPOT_HAS_NO_BOOK} />;
   const isPrediction = markets[0].kind === "prediction";
 
   return (
@@ -89,7 +92,7 @@ function BookBody({ id, config, markets, merged, outcome }: BodyProps) {
     });
 
   if (config.view === "depth") return <DepthChart bids={bids} asks={asks} fmt={fmt} />;
-  return <Ladder bids={bids} asks={asks} merged={merged} fmt={fmt} fmtSize={(n) => formatNumber(n, decimals)} onPick={pick} />;
+  return <Ladder key={`${merged}:${first.id}:${step}:${outcome}`} bids={bids} asks={asks} merged={merged} fmt={fmt} fmtSize={(n) => formatNumber(n, decimals)} onPick={pick} />;
 }
 
 function DepthChart({ bids, asks, fmt }: { bids: Row[]; asks: Row[]; fmt: (p: number) => string }) {
@@ -114,7 +117,7 @@ function DepthChart({ bids, asks, fmt }: { bids: Row[]; asks: Row[]; fmt: (p: nu
         <path d={path(bids)} className="fill-pos/15 stroke-pos" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
         <path d={path(asks)} className="fill-neg/15 stroke-neg" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
       </svg>
-      <div className="flex justify-between font-mono text-[11px] text-muted-foreground tabular-nums">
+      <div className="flex justify-between tabular-nums text-[11px] text-muted-foreground">
         <span>Bids {fmt(lo)}</span>
         <span className="text-foreground">{fmt(mid)}</span>
         <span>{fmt(hi)} Asks</span>

@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    Book, Candle, Error, Fill, FundingRate, Market, OrderRequest, OrderResult, PredictionEvent,
-    Pubkey, Result, Signer, Ticker, Trade, VenueAccount, VenueId, VenueStatus,
+    Book, Candle, Decimal, Error, Fill, FundingRate, MarginMode, Market, OrderRequest, OrderResult,
+    PredictionEvent, Pubkey, Result, Signer, Ticker, Trade, TwapRequest, VenueAccount, VenueId,
+    VenueStatus,
 };
 
 /// What the app wants streamed. The full desired set is sent on a `watch` channel;
@@ -57,6 +58,14 @@ pub enum Event {
     },
 }
 
+/// A limit order as the venue has it now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OnBook {
+    pub is_open: bool,
+    /// Unfilled base size; for an ended order, what was unfilled when it ended.
+    pub left: Decimal,
+}
+
 fn unsupported(what: &str) -> Error {
     Error::Rejected {
         code: "unsupported".into(),
@@ -93,6 +102,18 @@ pub trait Venue: Send + Sync {
         Err(Error::Other("fills not supported on this venue".into()))
     }
 
+    /// Every own fill at or after `since` (unix ms), paged. A row that can't be read is an error:
+    /// a history with a hole must not look whole. Venues whose `fills` is only the latest page
+    /// must override this.
+    async fn fills_since(&self, owner: &Pubkey, since: i64) -> Result<crate::FillHistory> {
+        let mut fills = self.fills(owner).await?;
+        fills.retain(|f| f.at >= since);
+        Ok(crate::FillHistory {
+            fills,
+            complete_from: since,
+        })
+    }
+
     /// Settled funding rates in `[from, to]` (unix ms), oldest first. Venues without a
     /// history source keep this default (`Rejected`, code `unsupported`).
     async fn funding_history(
@@ -115,6 +136,12 @@ pub trait Venue: Send + Sync {
         _since: i64,
     ) -> Result<Vec<crate::FundingPayment>> {
         Err(unsupported("funding payments"))
+    }
+
+    /// Own deposits, withdrawals and transfers at or after `since` (unix ms), any order.
+    /// Venues that don't report them keep this default (`Rejected`, code `unsupported`).
+    async fn transfers(&self, _owner: &Pubkey, _since: i64) -> Result<Vec<crate::Transfer>> {
+        Err(unsupported("transfers"))
     }
 
     /// Long-running: connects, follows `subs`, reconnects with backoff, pushes `Event`s.
@@ -148,6 +175,35 @@ pub trait Venue: Send + Sync {
         venue_order_id: &str,
         signer: &dyn Signer,
     ) -> Result<()>;
+    /// One order as it is now, also right after it ended. `None` = no trace of it.
+    /// The default only knows open ones.
+    async fn on_book(
+        &self,
+        owner: &Pubkey,
+        _symbol: &str,
+        venue_order_id: &str,
+    ) -> Result<Option<OnBook>> {
+        let orders = self.account(owner).await?.open_orders;
+        let row = orders.iter().find(|o| o.venue_order_id == venue_order_id);
+        row.map(|o| {
+            Ok(OnBook {
+                is_open: true,
+                left: Decimal::try_from(o.size).map_err(|e| Error::Decode(e.to_string()))?,
+            })
+        })
+        .transpose()
+    }
+    /// Swaps a resting order for `req` in one step, so there are never two and a refusal can
+    /// leave the old one. `Ok(None)`: the venue has no such step that keeps everything `req`
+    /// asks for, and nothing was sent.
+    async fn move_order(
+        &self,
+        _venue_order_id: &str,
+        _req: &OrderRequest,
+        _signer: &dyn Signer,
+    ) -> Result<Option<OrderResult>> {
+        Ok(None)
+    }
     /// Set (or replace) TP and/or SL on an open perp position; `position_side` is Long/Short.
     /// A `None` leg is left as is. To remove a leg, cancel its trigger row from `open_orders`.
     async fn set_position_tpsl(
@@ -160,9 +216,63 @@ pub trait Venue: Send + Sync {
     ) -> Result<()> {
         Err(unsupported("TP/SL"))
     }
-    /// Cancel every open order, on one symbol or (None) all. Returns how many were cancelled.
+    /// The account's leverage on this market; None where the venue has no such setting or no
+    /// account is linked.
+    async fn leverage(&self, _owner: &Pubkey, _symbol: &str) -> Result<Option<u32>> {
+        Ok(None)
+    }
+    /// None where the market or the account has no such choice.
+    async fn margin_mode(&self, _owner: &Pubkey, _symbol: &str) -> Result<Option<MarginMode>> {
+        Ok(None)
+    }
+    /// The mode of the market's next position. Venues refuse it while one is open.
+    async fn set_margin_mode(
+        &self,
+        _symbol: &str,
+        _mode: MarginMode,
+        _signer: &dyn Signer,
+    ) -> Result<()> {
+        Err(unsupported("choosing the margin mode"))
+    }
+    /// Moves `usd` into (negative: out of) an open isolated position's own margin. An outcome of
+    /// `Error::Unknown` must never be sent again by itself.
+    async fn move_margin(
+        &self,
+        _symbol: &str,
+        _position_side: crate::Side,
+        _usd: crate::Decimal,
+        _signer: &dyn Signer,
+    ) -> Result<()> {
+        Err(unsupported("changing a position's margin"))
+    }
+    /// Starts a TWAP the venue works itself; returns its id.
+    async fn start_twap(&self, _req: &TwapRequest, _signer: &dyn Signer) -> Result<String> {
+        Err(unsupported("a venue TWAP"))
+    }
+    async fn cancel_twap(&self, _symbol: &str, _id: &str, _signer: &dyn Signer) -> Result<()> {
+        Err(unsupported("a venue TWAP"))
+    }
+    /// The venue cancels ALL open orders, stop-losses included, at `at` (unix ms) unless it is
+    /// moved first. None clears it.
+    async fn schedule_cancel(&self, _at: Option<i64>, _signer: &dyn Signer) -> Result<()> {
+        Err(unsupported("a scheduled cancel"))
+    }
+    /// Cancel open orders and the venue's own TWAPs, on one symbol or (None) all. Reduce-only triggers (TP/SL) stay: they
+    /// guard positions. Returns how many were cancelled; `Err` when any was refused.
     async fn cancel_all(&self, _symbol: Option<&str>, _signer: &dyn Signer) -> Result<u32> {
         Err(unsupported("cancel all"))
+    }
+    /// Solana venues only: the RPC to use from the next request on.
+    fn set_rpc(&self, _url: &str) {}
+    /// True when the last account read showed fills whose own take-profit / stop-loss the venue
+    /// hasn't started, or leftovers of that.
+    fn has_unguarded_fills(&self) -> bool {
+        false
+    }
+    /// Sets exits for those fills. `signer` None: nothing may sign now. Returns what the trader
+    /// must be told, each thing once.
+    async fn guard_fills(&self, _signer: Option<&dyn Signer>) -> Vec<String> {
+        vec![]
     }
     /// Reconcile by client id after `Error::Unknown`.
     /// `Ok(None)` ONLY when it is proven the order can never execute (its signed expiry /

@@ -6,15 +6,16 @@ import { useSubs } from "@/data/connect";
 import { useAccount } from "@/store/account";
 import { useBoards } from "@/store/boards";
 import { useMarket } from "@/store/market";
+import { availableFor } from "@/lib/trading";
 import { groupLevels } from "@/widgets/orderbook/book";
 import { lotSize, ownOrders, perpPosition, signedSize } from "./actions";
 import { cancelOrders } from "./cancel";
-import type { DomConfig } from "./config";
+import { lotsFor, type DomConfig, type LotSize } from "./config";
 import { controlActions } from "./controlActions";
 import { DomControls } from "./DomControls";
 import { DomFooter } from "./DomFooter";
 import { DomLadder } from "./DomLadder";
-import { buildLadder, ordersByBucket } from "./ladder";
+import { buildLadder, ordersByBucket, rangeOf, type HeldRange } from "./ladder";
 import { useClickTrader, type ConfirmRequest } from "./useClickTrader";
 import { foldTrades, startSession, tradedByBucket, type TradeSession } from "./volumeAtPrice";
 
@@ -41,7 +42,7 @@ function useOwnAccount(market: Market) {
   return {
     orders: venue ? ownOrders(venue.openOrders, market) : NO_ORDERS,
     position: venue ? perpPosition(venue.positions, market) : undefined,
-    availableUsd: venue?.availableUsd,
+    availableUsd: availableFor(venue, market.symbol),
   };
 }
 
@@ -72,19 +73,22 @@ export function Dom({ id, config, market }: { id: string; config: DomConfig; mar
   const { session, reset } = useTradeSession(trades);
   const account = useOwnAccount(market);
   const confirm = useConfirm();
-  const trader = useClickTrader(market, confirm.ask);
+  const trader = useClickTrader(id, market, confirm.ask);
   const [frozen, setFrozen] = useState<Feed | null>(null);
+  const [held, setHeld] = useState<HeldRange | null>(null);
   const [centreSignal, setCentreSignal] = useState(0);
 
   const shown = frozen ?? { book, session, lastTrade: trades?.[0] };
   const step = market.tick * config.grouping;
   const bids = groupLevels(shown.book?.bids ?? [], step, false);
   const asks = groupLevels(shown.book?.asks ?? [], step, true);
-  const { rows, midIndex } = buildLadder(bids, asks, step);
-  const size = lotSize(config.lots, config.multiplier, market);
+  const { rows, midIndex } = buildLadder(bids, asks, step, held);
+  const lots = lotsFor(config, market);
+  const size = lotSize(lots.lots, lots.multiplier, market);
   const flags = { post: config.post, reduce: config.reduce };
 
   const patch = (p: Partial<DomConfig>) => useBoards.getState().updateWidget(id, { config: { ...config, ...p } });
+  const patchLots = (p: Partial<LotSize>) => patch({ sizes: { ...config.sizes, [market.id]: { ...lots, ...p } } });
   const centre = () => {
     patch({ autoCenter: true });
     setCentreSignal((n) => n + 1);
@@ -97,18 +101,19 @@ export function Dom({ id, config, market }: { id: string; config: DomConfig; mar
   const toggleFreeze = () => setFrozen((f) => (f ? null : { book, session, lastTrade: trades?.[0] }));
   const fmt = (p: number) => formatNumber(p, market.decimals);
 
-  const actions = controlActions({ market, trader, confirm: confirm.ask, size, flags, bestBid: bids[0]?.price, bestAsk: asks[0]?.price, ...account });
+  const actions = controlActions({ market, trader, confirm: confirm.ask, size, flags, book, ...account });
   const place = (side: OrderSide, price: number) => trader.place({ side, size, price, ...flags }, price);
   const cancelAt = (orders: OpenOrder[], price: number) => void trader.run(() => cancelOrders(orders, `Cancel ${market.symbol} orders @ ${fmt(price)}`));
 
   return (
-    <div className="flex h-full flex-col font-mono text-[11px] tabular-nums">
+    <div className="flex h-full flex-col tabular-nums text-[11px]">
       <DomControls
         config={config}
         patch={patch}
+        lots={lots}
+        patchLots={patchLots}
         size={size}
-        symbol={market.symbol}
-        lot={market.lot}
+        market={market}
         frozen={frozen !== null}
         flight={trader.flight}
         refreshing={trader.refreshing}
@@ -130,6 +135,8 @@ export function Dom({ id, config, market }: { id: string; config: DomConfig; mar
           lastTrade={shown.lastTrade}
           flip={config.flip}
           autoCenter={config.autoCenter}
+          held={held !== null}
+          onHold={(on) => setHeld(on ? rangeOf(rows, step) : null)}
           centreSignal={centreSignal}
           fmt={fmt}
           onManualScroll={() => config.autoCenter && patch({ autoCenter: false })}

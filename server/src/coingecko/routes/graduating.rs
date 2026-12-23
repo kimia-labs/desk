@@ -1,23 +1,41 @@
-//! Slice 16 (#80): graduation radar. Megafilter over every launchpad, then one `tokens/multi`
-//! for bonding-curve state.
+//! Slice 16 (#80): graduation radar. One megafilter over the curves still trading, one over the
+//! newest pools curves graduate into, then one `tokens/multi` for bonding-curve state.
 
 use std::collections::HashSet;
 
 use axum::Router;
 use axum::extract::State;
 use axum::routing::get;
-use desk_model::{GraduationRow, PoolInfo};
+use desk_model::{Error, GraduationRow, PoolInfo, Result};
 use serde::Deserialize;
 
-use super::launch::LAUNCHPADS;
 use super::{Cg, Q, Reply, cached, on, require};
 use crate::coingecko::dto::{Doc, Resource, TokenAttrs};
 use crate::coingecko::limit::Class;
-use crate::coingecko::{pools, valid};
+use crate::coingecko::{CoinGecko, pools, valid};
+use crate::history::now_secs;
 
 const FDV_MIN: f64 = 30_000.0;
 /// `tokens/multi` cap.
 const MULTI_MAX: usize = 30;
+/// Room kept for each list when both are long.
+const CURVES_MAX: usize = 18;
+/// Dexes whose pools are bonding curves. PumpSwap is not one: it is where pump.fun graduates go.
+const CURVES: [&str; 10] = [
+    "pump-fun",
+    "raydium-launchlab",
+    "letsbonk-fun",
+    "meteora-dbc",
+    "boop-fun",
+    "moonshot",
+    "moonit",
+    "bags-fm",
+    "heaven",
+    "virtuals-solana",
+];
+/// Where the big launchpads' tokens move when they graduate.
+const DESTINATIONS: [&str; 3] = ["pumpswap", "meteora-damm-v2", "raydium"];
+pub(crate) const FRESH_SECS: i64 = 3_600;
 
 #[derive(Deserialize)]
 struct GradQuery {
@@ -28,41 +46,79 @@ pub fn routes() -> Router<Cg> {
     Router::new().route("/v1/cg/graduating", get(graduating))
 }
 
-/// Launchpad tokens with curve state, busiest first. 2 credits per `REPLY_TTL` per `fdv_min`.
 async fn graduating(State(cg): State<Cg>, q: Q<GradQuery>) -> Reply {
     let cg = on(&cg)?;
     let fdv_min = q?.0.fdv_min.unwrap_or(FDV_MIN);
     require(fdv_min.is_finite() && fdv_min >= 0.0, "fdv_min")?;
-    let fetch = async {
-        let query = [
-            ("dexes", LAUNCHPADS.join(",")),
+    cached(cg, key(fdv_min), fetch(cg, fdv_min, Class::Interactive)).await
+}
+
+fn key(fdv_min: f64) -> String {
+    format!("graduating:{fdv_min}")
+}
+
+/// Tokens that graduated in the last hour, from the radar's own cached answer. An old answer
+/// (credits out) has nothing new in it.
+pub(crate) async fn graduates(cg: &CoinGecko) -> Result<Vec<GraduationRow>> {
+    let load = || async {
+        let rows = fetch(cg, FDV_MIN, Class::System).await?;
+        serde_json::to_value(rows).map_err(|e| Error::Decode(e.to_string()))
+    };
+    let (rows, old) = cg.replies.get_or_old(key(FDV_MIN), load).await?;
+    if old.is_some() {
+        return Ok(vec![]);
+    }
+    let rows: Vec<GraduationRow> =
+        serde_json::from_value(rows).map_err(|e| Error::Decode(e.to_string()))?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| r.completed_at.is_some())
+        .collect())
+}
+
+/// Curves still filling, busiest first, then the last hour's graduates. 3 credits per
+/// `REPLY_TTL` per `fdv_min`.
+async fn fetch(cg: &CoinGecko, fdv_min: f64, class: Class) -> Result<Vec<GraduationRow>> {
+    let filter = |dexes: &[&str], extra: &[(&'static str, &str)]| {
+        let mut query = vec![
+            ("dexes", dexes.join(",")),
             ("fdv_usd_min", fdv_min.to_string()),
             ("sort", "h24_volume_usd_desc".to_owned()),
         ];
-        let found = pools::megafilter(&cg.client, &query, Class::Interactive).await?;
-        let mut seen = HashSet::new();
-        let pools: Vec<PoolInfo> = found
-            .into_iter()
-            .filter(|p| valid::address(&p.base_mint) && seen.insert(p.base_mint.clone()))
-            .take(MULTI_MAX)
-            .collect();
-        if pools.is_empty() {
-            return Ok(vec![]);
-        }
-        let mints: Vec<&str> = pools.iter().map(|p| p.base_mint.as_str()).collect();
-        let path = [
-            "onchain",
-            "networks",
-            "solana",
-            "tokens",
-            "multi",
-            &mints.join(","),
-        ];
-        let doc: Doc<Vec<Resource<TokenAttrs>>> =
-            cg.client.get(&path, &[], Class::Interactive).await?;
-        Ok(rows(pools, &doc.data))
+        query.extend(extra.iter().map(|(k, v)| (*k, (*v).to_owned())));
+        query
     };
-    cached(cg, format!("graduating:{fdv_min}"), fetch).await
+    // a graduated token's curve stops trading but keeps its 24h volume: ask for recent trades
+    let curves = filter(
+        &CURVES,
+        &[("tx_count_min", "1"), ("tx_count_duration", "5m")],
+    );
+    let moved = filter(&DESTINATIONS, &[("pool_created_hour_max", "1")]);
+    let (curves, moved) = tokio::try_join!(
+        pools::megafilter(&cg.client, &curves, class),
+        pools::megafilter(&cg.client, &moved, class)
+    )?;
+    let mut seen = HashSet::new();
+    let pools: Vec<PoolInfo> = (curves.into_iter().take(CURVES_MAX))
+        .chain(moved)
+        .filter(|p| valid::address(&p.base_mint) && seen.insert(p.base_mint.clone()))
+        .take(MULTI_MAX)
+        .collect();
+    if pools.is_empty() {
+        return Ok(vec![]);
+    }
+    let mints: Vec<&str> = pools.iter().map(|p| p.base_mint.as_str()).collect();
+    let mints = mints.join(",");
+    let path = ["onchain", "networks", "solana", "tokens", "multi", &mints];
+    let doc: Doc<Vec<Resource<TokenAttrs>>> = cg.client.get(&path, &[], class).await?;
+    let since = now_secs() - FRESH_SECS;
+    Ok(rows(pools, &doc.data)
+        .into_iter()
+        .filter(|r| match r.completed_at {
+            Some(at) => at >= since,
+            None => !r.pool.launchpad.as_ref().is_some_and(|l| l.completed),
+        })
+        .collect())
 }
 
 fn rows(pools: Vec<PoolInfo>, tokens: &[Resource<TokenAttrs>]) -> Vec<GraduationRow> {
@@ -91,6 +147,7 @@ fn rows(pools: Vec<PoolInfo>, tokens: &[Resource<TokenAttrs>]) -> Vec<Graduation
 mod tests {
     use serde_json::{Value, json};
 
+    use super::*;
     use crate::coingecko::fake::{Fake, Reply as Upstream};
     use crate::coingecko::routes::tests::{get_json, serve};
     use crate::coingecko::tests::cg;
@@ -105,26 +162,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rows_carry_curve_state_from_one_multi_call() {
+    async fn near_and_fresh_rows_only_from_three_calls() {
         let fake = Fake::start().await;
         let filter = "/onchain/pools/megafilter";
         let multi = format!("/onchain/networks/solana/tokens/multi/{EST}%2C{OPERATOR}%2C{KICKS}");
         fake.reply(filter, [Upstream::fixture("megafilter")]);
+        let done = |at: i64| {
+            let at = chrono::DateTime::from_timestamp(at, 0)
+                .unwrap()
+                .to_rfc3339();
+            json!({"graduation_percentage": 100.0, "completed": true, "completed_at": at,
+                   "migrated_destination_pool_address": "Mig"})
+        };
+        let recent = now_secs() - 600;
         let tokens = json!({"data": [
             token(EST, json!({"graduation_percentage": 91.5, "completed": false})),
-            token(OPERATOR, json!({"graduation_percentage": 100.0, "completed": true,
-                                   "completed_at": "2025-12-06T05:46:40Z",
-                                   "migrated_destination_pool_address": "Mig"})),
-            token(KICKS, Value::Null),
+            token(OPERATOR, done(recent)),
+            token(KICKS, done(recent - 2 * FRESH_SECS)),
         ]});
         fake.reply(&multi, [Upstream::ok(tokens)]);
-        let url = serve(Some(cg(&fake.url))).await;
+        let cg = cg(&fake.url);
+        let url = serve(Some(cg.clone())).await;
 
         for _ in 0..2 {
             let (status, body) = get_json(&format!("{url}/v1/cg/graduating")).await;
             assert_eq!(status, 200, "{body}");
             let rows = body.as_array().unwrap();
-            assert_eq!(rows.len(), 2, "KICKS has no curve");
+            assert_eq!(rows.len(), 2, "KICKS graduated hours ago");
             assert_eq!(
                 (
                     rows[0]["graduationPct"].as_f64(),
@@ -132,13 +196,18 @@ mod tests {
                 ),
                 (Some(91.5), None)
             );
-            assert_eq!(rows[1]["completedAt"], 1_765_000_000);
+            assert_eq!(rows[1]["completedAt"], recent);
             assert_eq!(rows[1]["pool"]["launchpad"]["migratedPool"], "Mig");
         }
-        assert_eq!((fake.hits(filter), fake.hits(&multi)), (1, 1), "cached");
-        let uri = fake.uris()[0].replace("%2C", ",");
-        assert!(uri.contains("dexes=pump-fun,pumpswap,"), "{uri}");
-        assert!(uri.contains("fdv_usd_min=30000"), "{uri}");
+        let fresh = graduates(&cg).await.unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].pool.base_mint, OPERATOR);
+        assert_eq!((fake.hits(filter), fake.hits(&multi)), (2, 1), "cached");
+        let uris = fake.uris().join(" ").replace("%2C", ",");
+        assert!(uris.contains("dexes=pump-fun,raydium-launchlab,"), "{uris}");
+        assert!(uris.contains("tx_count_duration=5m"), "{uris}");
+        assert!(uris.contains("dexes=pumpswap,meteora-damm-v2,"), "{uris}");
+        assert!(uris.contains("fdv_usd_min=30000"), "{uris}");
     }
 
     #[tokio::test]

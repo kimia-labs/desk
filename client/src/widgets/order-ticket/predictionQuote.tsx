@@ -54,16 +54,16 @@ export function PredictionQuotePreview({ quote }: { quote: PredictionQuote }) {
           {k === "Fee" ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <dd tabIndex={0} className="cursor-help font-mono tabular-nums underline decoration-dotted underline-offset-2">
+                <dd tabIndex={0} className="cursor-help tabular-nums underline decoration-dotted underline-offset-2">
                   {v}
                 </dd>
               </TooltipTrigger>
-              <TooltipContent className="font-mono tabular-nums">
+              <TooltipContent className="tabular-nums">
                 Jupiter {formatUsd(quote.protocolFeeUsd)} · Polymarket {formatUsd(quote.venueFeeUsd)}
               </TooltipContent>
             </Tooltip>
           ) : (
-            <dd className={k === "Max payout" ? "font-mono text-[14px] font-semibold text-pos tabular-nums" : "font-mono tabular-nums"}>{v}</dd>
+            <dd className={k === "Max payout" ? "tabular-nums text-[14px] font-semibold text-pos" : "tabular-nums"}>{v}</dd>
           )}
         </div>
       ))}

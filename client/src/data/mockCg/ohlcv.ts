@@ -2,7 +2,7 @@ import type { Candle } from "@/model";
 import type { DataSource, Interval } from "../source";
 import { POOLS, addr } from "./tokens";
 
-const STEP: Record<Interval, number> = { "1s": 1, "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14_400, "1d": 86_400 };
+const STEP: Record<Interval, number> = { "1s": 1, "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14_400, "1d": 86_400 };
 const MAX_BARS = 1_000;
 
 /** Deterministic walk ending near the pool's price, so reloads draw the same chart. */

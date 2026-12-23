@@ -3,7 +3,7 @@ import { toast } from "sonner";
 import { IconFingerprint, IconLock, IconShieldLock } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/PasswordInput";
 import { Switch } from "@/components/ui/switch";
 import { NewPasswordFields } from "@/components/wallet/NewPasswordFields";
 import { source, toErrorDto } from "@/data/source";
@@ -104,7 +104,7 @@ function ChangePasswordForm({ onDone }: { onDone: () => void }) {
         <label htmlFor={currentId} className="text-[12px] text-muted-foreground">
           Current password
         </label>
-        <Input id={currentId} type="password" autoComplete="current-password" autoFocus value={current} onChange={(e) => setCurrent(e.target.value)} />
+        <PasswordInput id={currentId} autoComplete="current-password" autoFocus value={current} onChange={(e) => setCurrent(e.target.value)} />
       </div>
       <NewPasswordFields password={password} confirm={confirm} onPassword={setPassword} onConfirm={setConfirm} error={blocker} />
       {error && (

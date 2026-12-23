@@ -10,7 +10,7 @@ export function OhlcLegend({ chart, left }: { chart: Vela | null; left: number }
   const tone = ohlc.up ? "text-pos" : "text-neg";
   const parts: [string, string][] = [["O", ohlc.o], ["H", ohlc.h], ["L", ohlc.l], ["C", ohlc.c]];
   return (
-    <div style={{ left }} className="pointer-events-none absolute top-1.5 z-10 flex gap-2 font-mono text-[11px] tabular-nums">
+    <div style={{ left }} className="pointer-events-none absolute top-1.5 z-10 flex gap-2 tabular-nums text-[11px]">
       {parts.map(([k, v]) => (
         <span key={k}>
           <span className="text-muted-foreground">{k}</span> <span className={tone}>{v}</span>

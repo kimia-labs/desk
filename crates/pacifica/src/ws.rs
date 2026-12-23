@@ -8,7 +8,7 @@ use std::time::Duration;
 use desk_model::{Event, Market, Pubkey, Result, Subscription, VenueId, VenueStatus};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, interval, interval_at, sleep};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
@@ -30,6 +30,8 @@ const HILO_MIN_GAP: Duration = Duration::from_secs(20);
 const ACCOUNT_SEED_TIMEOUT: Duration = Duration::from_secs(20);
 /// Account events wait for the seed, so a failed one is retried after this.
 const ACCOUNT_SEED_RETRY: Duration = Duration::from_secs(5);
+/// Open orders come as changes only: a full re-read heals a missed one. 5 of 100 credits.
+const ACCOUNT_REREAD: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 60_000 });
 /// No Pacifica account yet (never deposited): re-check rarely, it only changes on a deposit.
 const NOT_ONBOARDED_RETRY: Duration = Duration::from_secs(60);
 type HiLoFetch<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
@@ -103,6 +105,9 @@ pub(crate) struct WsState {
     /// The REST seed landed, so `acct.orders` is the real open-orders list. Until then no
     /// account goes out: an empty list would read as "every order filled".
     seeded: bool,
+    /// Order updates streamed while a REST read is in flight: the read may be older than them.
+    streamed: Vec<Value>,
+    rereading: bool,
     /// Set by `handle` on a subscribe 429; the session takes it and resends slower.
     pub rate_limited: bool,
 }
@@ -152,12 +157,14 @@ impl WsState {
             wire.insert(json!({"source":"account_info","account":a}).to_string());
             wire.insert(json!({"source":"account_positions","account":a}).to_string());
             wire.insert(json!({"source":"account_order_updates","account":a}).to_string());
+            wire.insert(json!({"source":"account_leverage","account":a}).to_string());
         }
         if account != self.account {
             self.account = account;
             self.have_info = false;
             self.have_positions = false;
             self.seeded = false;
+            self.streamed.clear();
             self.acct.info = Default::default();
             self.acct.positions.clear();
             self.acct.orders.clear();
@@ -180,12 +187,15 @@ impl WsState {
             self.acct.marks.entry(symbol).or_insert(mark);
         }
         self.acct.leverage = st.leverage;
-        // ponytail: order updates streamed while the seed was in flight (~1s) are replaced;
-        // merge by order id if that window ever shows.
         self.acct.orders = st.orders;
+        for d in std::mem::take(&mut self.streamed) {
+            // it parsed when it came in
+            let _ = parse::apply_order_updates(&mut self.acct.orders, &d);
+        }
         self.have_info = true;
         self.have_positions = true;
         self.seeded = true;
+        self.rereading = false;
     }
 
     fn account_event(&self) -> Option<Event> {
@@ -193,11 +203,12 @@ impl WsState {
             .then(|| Event::Account(self.acct.snapshot()))
     }
 
+    #[cfg(test)]
     pub fn handle(&mut self, text: &str) -> Vec<Event> {
-        let Ok(v) = serde_json::from_str::<Value>(text) else {
-            tracing::warn!(text, "pacifica ws: non-json");
-            return vec![];
-        };
+        serde_json::from_str(text).map_or(vec![], |v| self.take(&v))
+    }
+
+    pub fn take(&mut self, v: &Value) -> Vec<Event> {
         let d = &v["data"];
         match v.get("channel").and_then(Value::as_str) {
             Some("book") => {
@@ -298,7 +309,12 @@ impl WsState {
             },
             Some("account_order_updates") if self.account.is_some() => {
                 match parse::apply_order_updates(&mut self.acct.orders, d) {
-                    Ok(()) => self.account_event().into_iter().collect(),
+                    Ok(()) => {
+                        if !self.seeded || self.rereading {
+                            self.streamed.push(d.clone());
+                        }
+                        self.account_event().into_iter().collect()
+                    }
                     Err(e) => {
                         tracing::warn!(%e, "pacifica ws: bad orders");
                         vec![]
@@ -309,7 +325,7 @@ impl WsState {
             None => {
                 match v.get("code").and_then(Value::as_i64) {
                     Some(429) => self.rate_limited = true,
-                    Some(_) => tracing::warn!(text, "pacifica ws: error"),
+                    Some(_) => tracing::warn!(%v, "pacifica ws: error"),
                     None => {}
                 }
                 vec![]
@@ -385,6 +401,9 @@ async fn session(
         return Exit::Done;
     }
 
+    let (_live, mut orders) = p.live.begin();
+    // Orders written, waiting for the venue's answer.
+    let mut entered: HashMap<String, oneshot::Sender<Value>> = HashMap::new();
     let mut st = WsState::default();
     // `wire`: what we want upstream. `sent`: what we told Pacifica. One message per `gap`
     // closes the difference.
@@ -405,6 +424,7 @@ async fn session(
     let mut last_hilo: Option<Instant> = None;
     // Runs beside the socket so a slow/queued REST seed never stalls WS reads.
     let mut account_seed: Option<AccountSeed<'_>> = None;
+    let mut last_read = Instant::now();
 
     loop {
         if changed {
@@ -412,6 +432,7 @@ async fn session(
             let desired = subs.borrow_and_update().clone();
             let prev_owner = st.account;
             wire = st.set_desired(&desired);
+            p.live.set_owner(st.account);
             // Fresh REST snapshot for a new account stream (and on every reconnect, since state is per session).
             if st.account != prev_owner {
                 account_seed = st
@@ -420,6 +441,15 @@ async fn session(
             }
         }
         tokio::select! {
+            Some(o) = orders.recv() => {
+                if o.may_send() {
+                    entered.retain(|_, a| !a.is_closed());
+                    entered.insert(o.id, o.answer);
+                    if w.send(Message::text(o.text)).await.is_err() {
+                        return Exit::Reconnect { healthy: got_any };
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(next_send), if sent != wire => {
                 let m = if let Some(s) = sent.difference(&wire).next().cloned() {
                     sent.remove(&s);
@@ -443,7 +473,17 @@ async fn session(
                         stale = false;
                         if status(tx, VenueStatus::Ok).await.is_err() { return Exit::Done; }
                     }
-                    for mut e in st.handle(t.as_str()) {
+                    let Ok(v) = serde_json::from_str::<Value>(t.as_str()) else {
+                        tracing::warn!(text = t.as_str(), "pacifica ws: non-json");
+                        continue;
+                    };
+                    if let Some(answer) = v["id"].as_str().and_then(|id| entered.remove(id)) {
+                        let _ = answer.send(v);
+                        continue;
+                    }
+                    p.live.note(&v);
+                    for mut e in st.take(&v) {
+                        if let Event::Account(a) = &e { p.live.set_orders(&a.open_orders); }
                         if let Event::Ticker(t) = &mut e { p.fill_hilo(t); }
                         if tx.send(e).await.is_err() { return Exit::Done; }
                     }
@@ -473,6 +513,10 @@ async fn session(
                     stale = true;
                     if status(tx, VenueStatus::Stale).await.is_err() { return Exit::Done; }
                 }
+                if st.seeded && account_seed.is_none() && last_read.elapsed() > ACCOUNT_REREAD {
+                    st.rereading = true;
+                    account_seed = st.account.map(|o| seed_future(p, o, Duration::ZERO));
+                }
                 let hilo_due = last_hilo.is_none_or(|t| t.elapsed() >= HILO_MIN_GAP);
                 if hilo_fetch.is_none() && hilo_due && let Some(sym) = p.hilo.stale(&st.tickers) {
                     last_hilo = Some(Instant::now());
@@ -483,7 +527,9 @@ async fn session(
                 account_seed = None;
                 match r {
                     Ok(s) if st.account == Some(owner) => {
+                        last_read = Instant::now();
                         st.seed(s);
+                        p.live.set_orders(&st.acct.orders);
                         if let Some(e) = st.account_event()
                             && tx.send(e).await.is_err()
                         {
@@ -600,7 +646,7 @@ mod tests {
             removed,
             [&json!({"source":"book","symbol":"SOL","agg_level":1}).to_string()]
         );
-        assert_eq!(added.len(), 4); // candle + account_info/positions/orders; prices kept
+        assert_eq!(added.len(), 5); // candle + account_info/positions/orders/leverage; prices kept
         assert!(w2.contains(&json!({"source":"prices"}).to_string()));
         assert_eq!(
             st.set_desired(&[]),
@@ -766,6 +812,41 @@ mod tests {
         assert_eq!(st.acct.marks["SOL"], 120.0);
         assert_eq!(st.acct.marks["BTC"], 1.0);
         assert!(st.account_event().is_some());
+    }
+
+    /// Updates that land while REST answers are newer than that answer.
+    #[test]
+    fn seed_keeps_streamed_order_updates() {
+        let mut st = WsState::default();
+        st.set_desired(&[Subscription::Account {
+            owner: Pubkey([1; 32]),
+        }]);
+        let update = |id: u64, status: &str| {
+            json!({"channel":"account_order_updates","data":[{"i":id,"s":"SOL","d":"ask","ip":"1",
+                   "a":"1","f":"0","os":status,"ot":"stop_market","sp":"9","r":true,"ct":1}]})
+            .to_string()
+        };
+        let mut listed = vec![];
+        let rows = json!([{"i":1,"s":"SOL","d":"ask","a":"1","os":"open"}]);
+        parse::apply_order_updates(&mut listed, &rows).unwrap();
+        let rest = || AccountState {
+            orders: listed.clone(),
+            ..Default::default()
+        };
+        let ids = |st: &WsState| -> Vec<String> {
+            let o = st.acct.orders.iter();
+            o.map(|o| o.venue_order_id.clone()).collect()
+        };
+        st.handle(&update(1, "cancelled"));
+        st.handle(&update(2, "open"));
+        st.seed(rest());
+        assert_eq!(ids(&st), ["2"], "1 was a ghost, 2 was lost");
+        assert!(st.acct.orders[0].is_protective());
+        // the periodic read wins over the past, not over what streams meanwhile
+        st.rereading = true;
+        st.handle(&update(3, "open"));
+        st.seed(rest());
+        assert_eq!(ids(&st), ["1", "3"]);
     }
 
     /// Fake server: conn 1 sends a book, goes silent (→ Stale), closes (→ Disconnected);

@@ -1,3 +1,5 @@
+import { iconOf, isToken, isVenueSpot } from "@/lib/venueSpot";
+import { TokenIcon } from "@/components/TokenIcon";
 import { IconChevronDown } from "@tabler/icons-react";
 import { CoinIcon, FlashNumber, VenueLogo } from "@/components/market";
 import { formatCents, formatCompactUsd, formatPct, formatSignedUsd } from "@/lib/format";
@@ -38,9 +40,9 @@ function MarketIdentity({ market, marketRef }: { market?: Market; marketRef: Mar
           <IconChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
         </button>
       </WidgetMarketPicker>
-      {market?.kind === "spot" && <SafetyBadge mint={market.symbol} />}
+      {market && isToken(market) && <SafetyBadge mint={market.symbol} />}
       {market?.maxLeverage !== undefined && (
-        <span className="rounded-chip bg-up/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-up">{market.maxLeverage}x</span>
+        <span className="rounded-chip bg-up/15 px-1.5 py-0.5 tabular-nums text-[11px] font-medium text-up">{market.maxLeverage}x</span>
       )}
     </div>
   );
@@ -48,7 +50,8 @@ function MarketIdentity({ market, marketRef }: { market?: Market; marketRef: Mar
 
 function MarketLogo({ market }: { market: Market }) {
   if (market.kind === "prediction") return <VenueLogo venue={market.venue} size={20} />;
-  return <CoinIcon symbol={market.kind === "spot" ? market.name : market.symbol} src={market.image} size={20} />;
+  if (isToken(market)) return <TokenIcon mint={market.symbol} symbol={market.name} size={20} className="" />;
+  return <CoinIcon {...iconOf(market)} size={20} />;
 }
 
 function MarketStats({ market }: { market: Market }) {
@@ -57,7 +60,8 @@ function MarketStats({ market }: { market: Market }) {
   return (
     <div className="flex min-w-0 flex-1 items-center gap-5 overflow-x-auto px-2 whitespace-nowrap [scrollbar-width:none]">
       {ticker && market.kind === "perp" && <PerpStats market={market} ticker={ticker} />}
-      {ticker && market.kind === "spot" && <SpotStats market={market} ticker={ticker} />}
+      {ticker && isToken(market) && <SpotStats market={market} ticker={ticker} />}
+      {ticker && isVenueSpot(market) && <VenueSpotStats market={market} ticker={ticker} />}
       {ticker && market.kind === "prediction" && <PredictionStats market={market} ticker={ticker} />}
     </div>
   );
@@ -93,6 +97,18 @@ function PredictionStats({ market, ticker }: { market: Market; ticker: Ticker })
   return (
     <>
       <StatColumn label="Price" hint="Last Yes price.">
+        <FlashNumber value={ticker.last}>{formatTickerPrice(market, ticker.last)}</FlashNumber>
+      </StatColumn>
+      <ChangeStat market={market} ticker={ticker} />
+      <VolumeStat ticker={ticker} />
+    </>
+  );
+}
+
+function VenueSpotStats({ market, ticker }: { market: Market; ticker: Ticker }) {
+  return (
+    <>
+      <StatColumn label="Price" hint="Last trade on the venue's own book.">
         <FlashNumber value={ticker.last}>{formatTickerPrice(market, ticker.last)}</FlashNumber>
       </StatColumn>
       <ChangeStat market={market} ticker={ticker} />

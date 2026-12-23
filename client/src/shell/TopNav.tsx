@@ -1,46 +1,28 @@
-import {
-  IconEye,
-  IconEyeOff,
-  IconFlask,
-  IconPlus,
-  IconPointer,
-  IconSettings,
-  IconVolume,
-  IconVolumeOff,
-  type Icon,
-} from "@tabler/icons-react";
+import { IconPlus, IconPointer } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { useSettings } from "@/store/settings";
-import { openSettings, useUi } from "@/store/ui";
+import { useUi } from "@/store/ui";
+import { DemoLabel } from "@/components/DemoLabel";
 import { AccountMenu } from "@/shell/AccountMenu";
 import { BoardTabs } from "@/shell/BoardTabs";
-import { HotkeysPopover } from "@/shell/HotkeysPopover";
+import { LossChip } from "@/shell/LossChip";
+import { MoreMenu } from "@/shell/MoreMenu";
 import { NavBalance } from "@/shell/NavBalance";
 import { NavTip } from "@/shell/NavTip";
 import { PanicMenu } from "@/shell/PanicMenu";
 import { SessionChip } from "@/shell/SessionChip";
-import { FOCUS_RING } from "@/shell/navClasses";
-import { openBacktestWindow } from "@/backtest/openWindow";
+import { StrategyChip } from "@/shell/StrategyChip";
 import kimiaMark from "@/assets/brand/kimia-mark.png";
 
-const ICON_BTN = "text-muted-foreground";
-const ICON_BTN_ON = "skeuo bg-panel text-foreground";
-/** HotkeysPopover renders its own trigger; match the ghost icon buttons around it. */
-const HOTKEYS_TRIGGER = cn(
-  "flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-150 hover:bg-panel hover:text-foreground",
-  FOCUS_RING,
-);
+const NAV_BTN = "text-muted-foreground";
+const NAV_BTN_ON = "skeuo bg-seg text-foreground";
+const DESIGNER_LABEL = "Designer mode: draw orders on the chart";
 
 const toggleDesigner = () => useUi.getState().set({ designerMode: !useUi.getState().designerMode });
-const toggleHideBalances = () => useSettings.getState().set({ hideBalances: !useSettings.getState().hideBalances });
-const toggleFillSound = () => useSettings.getState().set({ fillSound: !useSettings.getState().fillSound });
 const toggleWidgetPalette = () => useUi.getState().set({ widgetPaletteOpen: !useUi.getState().widgetPaletteOpen });
 
 export function TopNav({ onCloseBoard }: { onCloseBoard: (id: string) => void }) {
   const isDesigner = useUi((s) => s.designerMode);
-  const isHidden = useSettings((s) => s.hideBalances);
-  const isSoundOn = useSettings((s) => s.fillSound);
   const isPaletteOpen = useUi((s) => s.widgetPaletteOpen);
 
   return (
@@ -49,68 +31,31 @@ export function TopNav({ onCloseBoard }: { onCloseBoard: (id: string) => void })
       <BoardTabs onCloseBoard={onCloseBoard} />
 
       <div className="ml-auto flex shrink-0 items-center gap-1">
+        <DemoLabel />
         <NavBalance />
         <SessionChip />
+        <LossChip />
+        <StrategyChip />
         <PanicMenu />
-        <HotkeysPopover className={HOTKEYS_TRIGGER} />
-        <NavToggle
-          icon={IconPointer}
-          label="Designer mode: draw orders on the chart"
-          isOn={isDesigner}
-          onToggle={toggleDesigner}
-        />
-        <NavToggle
-          icon={isHidden ? IconEyeOff : IconEye}
-          label={isHidden ? "Show balances" : "Hide balances"}
-          isOn={isHidden}
-          onToggle={toggleHideBalances}
-        />
-        <NavToggle
-          icon={isSoundOn ? IconVolume : IconVolumeOff}
-          label={isSoundOn ? "Mute fill sound" : "Unmute fill sound"}
-          isOn={isSoundOn}
-          onToggle={toggleFillSound}
-        />
-        <NavTip label="Backtest">
-          <Button variant="ghost" size="icon" aria-label="Backtest" onClick={openBacktestWindow} className={ICON_BTN}>
-            <IconFlask aria-hidden />
-          </Button>
-        </NavTip>
-        <NavTip label="Settings" keys="⌘,">
-          <Button variant="ghost" size="icon" aria-label="Settings" onClick={() => openSettings()} className={ICON_BTN}>
-            <IconSettings aria-hidden />
+        <NavTip label={DESIGNER_LABEL}>
+          <Button
+            variant="ghost"
+            aria-label={DESIGNER_LABEL}
+            aria-pressed={isDesigner}
+            onClick={toggleDesigner}
+            className={cn(NAV_BTN, isDesigner && NAV_BTN_ON)}
+          >
+            <IconPointer aria-hidden /> Draw
           </Button>
         </NavTip>
         <NavTip label="Add widget">
-          <Button variant="ghost" size="icon" aria-label="Add widget"
-            aria-expanded={isPaletteOpen}
-            onClick={toggleWidgetPalette}
-            className={ICON_BTN}
-          >
-            <IconPlus aria-hidden />
+          <Button variant="ghost" aria-label="Add widget" aria-expanded={isPaletteOpen} onClick={toggleWidgetPalette} className={NAV_BTN}>
+            <IconPlus aria-hidden /> Widget
           </Button>
         </NavTip>
+        <MoreMenu />
         <AccountMenu />
       </div>
     </div>
-  );
-}
-
-type ToggleProps = { icon: Icon; label: string; isOn: boolean; onToggle: () => void };
-
-function NavToggle({ icon: ToggleIcon, label, isOn, onToggle }: ToggleProps) {
-  return (
-    <NavTip label={label}>
-      <Button
-        variant="ghost"
-        size="icon"
-        aria-label={label}
-        aria-pressed={isOn}
-        onClick={onToggle}
-        className={cn(ICON_BTN, isOn && ICON_BTN_ON)}
-      >
-        <ToggleIcon aria-hidden />
-      </Button>
-    </NavTip>
   );
 }

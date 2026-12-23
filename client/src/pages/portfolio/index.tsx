@@ -8,11 +8,14 @@ import { EquityChart } from "@/pages/portfolio/EquityChart";
 import { EquitySummary } from "@/pages/portfolio/EquitySummary";
 import { VenueCards } from "@/pages/portfolio/VenueCards";
 import { ExecutionSection } from "@/pages/portfolio/execution";
+import { HistorySection } from "@/pages/portfolio/history";
+import { OrderLogSection } from "@/pages/portfolio/orderLog";
 import { JournalSection } from "@/pages/portfolio/journal";
 import { RiskSection } from "@/pages/portfolio/risk";
+import { TransfersSection } from "@/pages/portfolio/transfers";
 import { WalletsSection } from "@/pages/portfolio/wallets";
 import { LpSection } from "@/pages/portfolio/wallets/lp";
-import { useJournal } from "@/store/journal";
+import { useWalletEntries } from "@/store/journal";
 
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]';
 
@@ -58,7 +61,7 @@ function PortfolioBody() {
   const walletLoaded = useAccount((s) => s.walletLoaded);
   const deskLoaded = useAccount((s) => s.desk !== null);
   const desk = useDesk();
-  const entries = useJournal((s) => s.entries);
+  const entries = useWalletEntries();
 
   if (!walletLoaded) return <WidgetLoading />;
   if (!hasWallet(wallet))
@@ -81,6 +84,9 @@ function PortfolioBody() {
       <ActivitySections />
       <ExecutionSection entries={entries} />
       <JournalSection />
+      <HistorySection />
+      <TransfersSection />
+      <OrderLogSection />
     </>
   );
 }

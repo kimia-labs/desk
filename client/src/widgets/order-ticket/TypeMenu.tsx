@@ -17,7 +17,7 @@ export function TypeMenu({ value, onChange }: { value: TicketType; onChange: (t:
         <button
           type="button"
           aria-label={`Order type: ${typeLabel(value)}`}
-          className="flex h-9 w-full shrink-0 items-center justify-between gap-2 rounded-control bg-background/40 px-3 text-[12px] font-semibold tracking-wide whitespace-nowrap uppercase hover:bg-panel-2"
+          className="flex h-9 w-full shrink-0 items-center justify-between gap-2 rounded-control bg-background/40 px-3 text-[12px] font-medium tracking-wide whitespace-nowrap uppercase hover:bg-panel-2"
         >
           <span className="truncate">{typeLabel(value)}</span>
           <IconChevronDown className={cn("h-3.5 w-3.5 text-muted-foreground transition-transform", open && "rotate-180")} aria-hidden />

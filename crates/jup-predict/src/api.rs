@@ -265,6 +265,7 @@ fn parse_position(p: &Value) -> Option<PredictPosition> {
             position_pubkey: Some(pubkey.clone()),
             take_profit: None,
             stop_loss: None,
+            margin_mode: None,
         },
         pubkey,
         contracts_micro,
@@ -350,11 +351,16 @@ pub(crate) fn parse_order_status(v: &Value, client_id: &str) -> OrderResult {
         filled_size,
         avg_price,
         tx_signature: s(&v["latestSignature"]),
-        message: Some(if closed {
-            format!("{raw} (closed)")
-        } else {
-            raw
-        }),
+        // the app shows a message on a filled order as a problem with it
+        message: (!matches!(status, OrderStatus::Filled | OrderStatus::PartiallyFilled)).then(
+            || {
+                if closed {
+                    format!("{raw} (closed)")
+                } else {
+                    raw
+                }
+            },
+        ),
     }
 }
 
@@ -515,7 +521,7 @@ mod tests {
             r.venue_order_id.as_deref(),
             Some("ELqr4QiefocbfzsA7SsAtLJQsLLarxQT8pUTawQBVm1x")
         );
-        assert_eq!(r.message.as_deref(), Some("partially_filled (closed)"));
+        assert_eq!(r.message, None);
         let p = parse_order_status(&serde_json::json!({"status":"created","history":[]}), "c");
         assert_eq!(p.status, OrderStatus::Pending);
         assert_eq!(p.filled_size, 0.0);

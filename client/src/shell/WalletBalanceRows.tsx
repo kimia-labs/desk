@@ -25,7 +25,7 @@ function BalanceRow({ symbol, value }: { symbol: string; value: string }) {
     <div className="flex items-center gap-2 px-2 py-1 text-[12px]">
       <CoinIcon symbol={symbol} size={14} />
       {symbol}
-      <span className="ml-auto font-mono tabular-nums">{value}</span>
+      <span className="ml-auto tabular-nums">{value}</span>
     </div>
   );
 }

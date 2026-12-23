@@ -15,7 +15,7 @@ export function DesignerBar({ draft, hint, price, onSend, onDiscard }: Props) {
   return (
     <div role="toolbar" aria-label="Designed order" className={cn(FLOAT, "flex max-w-[calc(100%-2rem)] items-center gap-2 py-1.5 pr-1.5 pl-3")}>
       <div className="flex min-w-0 flex-col">
-        <span className="truncate font-mono tabular-nums">{designerSummary(draft, price)}</span>
+        <span className="truncate tabular-nums">{designerSummary(draft, price)}</span>
         {draft.reason && <span className="truncate text-[11px] text-warn">{draft.reason}</span>}
       </div>
       <Button
@@ -23,7 +23,7 @@ export function DesignerBar({ draft, hint, price, onSend, onDiscard }: Props) {
         onClick={onSend}
         disabled={draft.reason !== null}
         title={draft.reason ?? undefined}
-        className={cn("font-semibold text-neutral-950", draft.isLong ? "bg-pos hover:bg-pos/90" : "bg-neg hover:bg-neg/90")}
+        className={cn("text-neutral-950", draft.isLong ? "bg-pos" : "bg-neg")}
       >
         {draft.isLong ? "Buy" : "Sell"}
       </Button>

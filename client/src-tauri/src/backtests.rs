@@ -69,6 +69,18 @@ const TEMPLATES: &[(&str, &str)] = &[
         "funding_carry",
         include_str!("../python/templates/funding_carry.py"),
     ),
+    (
+        "macd_trend",
+        include_str!("../python/templates/macd_trend.py"),
+    ),
+    (
+        "donchian_breakout",
+        include_str!("../python/templates/donchian_breakout.py"),
+    ),
+    (
+        "supertrend",
+        include_str!("../python/templates/supertrend.py"),
+    ),
 ];
 
 impl Backtests {
@@ -174,7 +186,13 @@ impl Backtests {
                 spec: &spec,
                 feeds: &feeds,
                 cancel,
-                on: &on,
+                on: &|e| {
+                    // no longer running by the time anyone hears it is done
+                    if matches!(e, BacktestEvent::Done { .. }) {
+                        this.lock().remove(&run_id);
+                    }
+                    on(e)
+                },
             };
             this.bt.execute(job).await;
             this.lock().remove(&run_id);
@@ -321,7 +339,7 @@ fn modified_ms(path: &Path) -> i64 {
 }
 
 /// Each market id → its venue and perp or spot market, in order.
-async fn resolve(app: &App, ids: &[String]) -> Result<Vec<(Arc<dyn Venue>, Market)>> {
+pub(crate) async fn resolve(app: &App, ids: &[String]) -> Result<Vec<(Arc<dyn Venue>, Market)>> {
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         let (venue, symbol) = parse_market_id(id)?;

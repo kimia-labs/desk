@@ -1,6 +1,6 @@
 import { useSampledTickers } from "@/store/useSampledTickers";
 import { useState } from "react";
-import { IconArrowDown, IconArrowUp } from "@tabler/icons-react";
+import { IconArrowDown, IconArrowUp, IconChartTreemap, IconList } from "@tabler/icons-react";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { ChangeText, CoinIcon, VenueLogo } from "@/components/market";
@@ -12,13 +12,14 @@ import { tickerSub, useSubs } from "@/data/connect";
 import { useBoards, useWidgetLink } from "@/store/boards";
 import { useMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
+import { Heatmap } from "./Heatmap";
 import { screen, type SortKey } from "./rows";
 import { SpotTable } from "./spot";
 
 type Tab = "perp" | "spot";
-type Config = { sort: SortKey; desc: boolean; venue: Venue | "all"; tab?: Tab };
+type Config = { sort: SortKey; desc: boolean; venue: Venue | "all"; tab?: Tab; view?: "list" | "heatmap"; sectors?: boolean };
 
-const PERP_VENUES: Venue[] = ["pacifica", "phoenix"];
+const PERP_VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid"];
 const COLS: { key: SortKey; label: string }[] = [
   { key: "symbol", label: "Market" },
   { key: "last", label: "Price" },
@@ -27,7 +28,7 @@ const COLS: { key: SortKey; label: string }[] = [
   { key: "openInterestUsd", label: "OI" },
   { key: "fundingLong", label: "Funding APR" },
 ];
-const num = "w-[12ch] px-2 text-right font-mono tabular-nums";
+const num = "w-[12ch] px-2 text-right tabular-nums";
 
 function View({ id, config }: { id: string; config: Config }) {
   const link = useWidgetLink(id);
@@ -66,6 +67,16 @@ function View({ id, config }: { id: string; config: Config }) {
             ))}
           </ToggleGroup>
         )}
+        {!spot && (
+          <ToggleGroup type="single" size="sm" variant="outline" value={config.view ?? "list"} onValueChange={(v) => v && save({ view: v as Config["view"] })} aria-label="View">
+            <ToggleGroupItem value="list" aria-label="List" title="List">
+              <IconList aria-hidden />
+            </ToggleGroupItem>
+            <ToggleGroupItem value="heatmap" aria-label="Heatmap" title="Heatmap">
+              <IconChartTreemap aria-hidden />
+            </ToggleGroupItem>
+          </ToggleGroup>
+        )}
       </div>
       {spot ? (
         <SpotTable query={query} />
@@ -73,6 +84,8 @@ function View({ id, config }: { id: string; config: Config }) {
         <FeedGate venues={config.venue === "all" ? PERP_VENUES : [config.venue]} partial>
           {rows.length === 0 ? (
             <WidgetEmpty message="No markets match." />
+          ) : config.view === "heatmap" ? (
+            <Heatmap rows={rows} grouped={config.sectors ?? false} onGroup={(sectors) => save({ sectors })} onSelect={link === "none" ? undefined : select} />
           ) : (
             <div className="h-full overflow-auto">
               <table className="w-full text-[12px]">
@@ -124,7 +137,7 @@ function View({ id, config }: { id: string; config: Config }) {
 }
 
 function Settings(_: { config: Config; onChange: (c: Config) => void }) {
-  return <p className="text-[12px] text-muted-foreground">Perps: click a header to sort; with a link group, click a row to drive it. Spot: top Solana pools by 24h volume.</p>;
+  return <p className="text-[12px] text-muted-foreground">Perps: click a header to sort, or switch to the heatmap; with a link group, click a market to drive it. Spot: top Solana pools by 24h volume.</p>;
 }
 
 const screener: WidgetModule<Config> = {

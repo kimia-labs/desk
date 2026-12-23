@@ -59,13 +59,13 @@ function Aggr({ market, bucketMs }: { market: Market; bucketMs: BucketMs }) {
 
   return (
     <div className="flex h-full flex-col gap-2 p-3 text-[11px]">
-      <div className="flex flex-wrap gap-x-3 font-mono tabular-nums">
+      <div className="flex flex-wrap gap-x-3 tabular-nums">
         <span className="text-pos">Buy {formatCompactUsd(buy)}</span>
         <span className="text-neg">Sell {formatCompactUsd(sell)}</span>
         <span className={buy >= sell ? "text-pos" : "text-neg"}>Δ {formatCompactUsd(buy - sell)}</span>
       </div>
       <Chart bars={bars} />
-      <div className="flex justify-between font-mono text-muted-foreground tabular-nums">
+      <div className="flex justify-between tabular-nums text-muted-foreground">
         <span>{time(bars[0].start)}</span>
         <span>{time(now)}</span>
       </div>

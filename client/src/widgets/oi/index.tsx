@@ -23,7 +23,7 @@ function View({ market }: { config: Config; market: MarketRef }) {
       <div className="flex flex-col gap-3 p-3 text-[12px]">
         <div className="flex items-baseline justify-between">
           <span className="text-muted-foreground">Open interest</span>
-          <span className="font-mono text-[15px] font-medium">{formatCompactUsd(total)}</span>
+          <span className="tabular-nums text-[15px] font-medium">{formatCompactUsd(total)}</span>
         </div>
         {rows.map(({ m, oi }) => {
           const share = oi !== undefined && total > 0 ? oi / total : 0;
@@ -31,7 +31,7 @@ function View({ market }: { config: Config; market: MarketRef }) {
             <div key={m.id} className="flex flex-col gap-1">
               <div className="flex items-center gap-1.5">
                 <VenueLogo venue={m.venue} /> {VENUE_LABEL[m.venue]}
-                <span className="ml-auto font-mono tabular-nums">
+                <span className="ml-auto tabular-nums">
                   {oi === undefined ? "—" : `${formatCompactUsd(oi)} · ${formatNumber(share * 100, 0)}%`}
                 </span>
               </div>

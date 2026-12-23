@@ -2,9 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { WidgetError, WidgetLoading } from "@/board/WidgetStates";
 import { source, toErrorDto } from "@/data/source";
-import type { EquityPoint } from "@/gen";
+import type { EquityPoint, VenueFlows } from "@/gen";
 import { formatSignedUsd, formatUsd } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { equityChange } from "@/lib/portfolio";
+import { VENUE_LABEL } from "@/model";
+import { useAccount } from "@/store/account";
 import { useSettings } from "@/store/settings";
 import { Panel } from "@/pages/portfolio/Panel";
 import { EQUITY_RANGES, equityPaths, maskAmount, rangeStart, type EquityRange } from "@/pages/portfolio/portfolioMath";
@@ -22,7 +24,7 @@ export function EquityChart() {
         {history.error ? (
           <WidgetError message={`Equity history unavailable: ${history.error}`} onRetry={history.reload} />
         ) : history.points ? (
-          <EquityPlot points={history.points} />
+          <EquityPlot points={history.points} flows={history.flows} />
         ) : (
           <WidgetLoading rows={5} />
         )}
@@ -32,7 +34,10 @@ export function EquityChart() {
 }
 
 function useEquityHistory(range: EquityRange) {
+  const pubkey = useAccount((s) => s.wallet.pubkey);
   const [points, setPoints] = useState<EquityPoint[]>();
+  /** undefined while loading; [] = no venue could be asked */
+  const [flows, setFlows] = useState<VenueFlows[]>();
   const [error, setError] = useState<string>();
   const [attempt, setAttempt] = useState(0);
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
@@ -40,16 +45,27 @@ function useEquityHistory(range: EquityRange) {
     let isCurrent = true;
     const now = Date.now();
     setPoints(undefined);
+    setFlows(undefined);
     setError(undefined);
     source.equityHistory(rangeStart(range, now), now).then(
-      (p) => isCurrent && setPoints(p),
+      (p) => {
+        if (!isCurrent) return;
+        setPoints(p);
+        if (p.length < 2) return;
+        // carried values in the first point can be older than it
+        const since = Math.min(...p[0].venues.map((v) => v.at), p[0].time);
+        source.venueFlows(since).then(
+          (f) => isCurrent && setFlows(f),
+          () => isCurrent && setFlows([]),
+        );
+      },
       (e) => isCurrent && setError(toErrorDto(e).message),
     );
     return () => {
       isCurrent = false;
     };
-  }, [range, attempt]);
-  return { points, error, reload };
+  }, [range, attempt, pubkey]);
+  return { points, flows, error, reload };
 }
 
 function RangeButtons({ value, onChange }: { value: EquityRange; onChange: (r: EquityRange) => void }) {
@@ -66,19 +82,29 @@ function RangeButtons({ value, onChange }: { value: EquityRange; onChange: (r: E
   ));
 }
 
-function EquityPlot({ points }: { points: EquityPoint[] }) {
+function EquityPlot({ points, flows }: { points: EquityPoint[]; flows?: VenueFlows[] }) {
   const hidden = useSettings((s) => s.hideBalances);
   const paths = equityPaths(points, VIEW_W, VIEW_H);
   if (!paths) return <p className="m-auto max-w-sm text-center text-[12px] text-muted-foreground">{NO_HISTORY}</p>;
 
   const first = points[0];
   const last = points[points.length - 1];
-  const change = last.totalEquityUsd - first.totalEquityUsd;
+  const change = flows && equityChange(points, flows);
+  // nothing could be told apart from a deposit: no number at all
+  const isKnown = change && points.some((p) => p.venues.some((v) => v.venue !== "jupiter_predict" && !change.unknown.includes(v.venue)));
+  const notes = [
+    change && change.unknown.length > 0 && `Deposits and withdrawals unknown, not counted as PnL: ${change.unknown.map((v) => VENUE_LABEL[v]).join(", ")}`,
+    points.some((p) => p.venues.some((v) => v.venue === "jupiter_predict")) && "Predictions are in the line, not in the PnL",
+    paths.gaps > 0 && "Dashed: Desk was closed, nothing recorded",
+  ].filter(Boolean);
   return (
     <div className="flex flex-1 flex-col gap-2 text-[11px] text-muted-foreground">
-      <div className="flex justify-between font-mono tabular-nums">
+      <div className="flex justify-between tabular-nums">
         <span>High {maskAmount(formatUsd(paths.max), hidden)}</span>
-        <span className={cn(change >= 0 ? "text-pos" : "text-neg")}>{maskAmount(formatSignedUsd(change), hidden)} over range</span>
+        <span>
+          {change && Math.abs(change.moved) >= 0.01 && `${change.moved > 0 ? "Deposited" : "Withdrawn"} ${maskAmount(formatUsd(Math.abs(change.moved)), hidden)} · `}
+          PnL {isKnown ? <span className={change.pnl >= 0 ? "text-pos" : "text-neg"}>{maskAmount(formatSignedUsd(change.pnl), hidden)}</span> : "—"}
+        </span>
       </div>
       <svg
         role="img"
@@ -87,15 +113,21 @@ function EquityPlot({ points }: { points: EquityPoint[] }) {
         preserveAspectRatio="none"
         className="h-40 w-full flex-1 text-up"
       >
-        <path d={paths.area} className="fill-current opacity-15" />
+        <linearGradient id="equity-fill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="currentColor" stopOpacity={0.2} />
+          <stop offset="1" stopColor="currentColor" stopOpacity={0} />
+        </linearGradient>
+        <path d={paths.area} fill="url(#equity-fill)" />
+        <path d={paths.bridge} fill="none" stroke="currentColor" strokeWidth={1.5} strokeDasharray="4 4" className="opacity-40" vectorEffect="non-scaling-stroke" />
         <path d={paths.line} fill="none" stroke="currentColor" strokeWidth={1.5} vectorEffect="non-scaling-stroke" />
       </svg>
-      <div className="flex justify-between font-mono tabular-nums">
+      <div className="flex justify-between tabular-nums">
         <span>Low {maskAmount(formatUsd(paths.min), hidden)}</span>
         <span>
           {formatTime(first.time)} – {formatTime(last.time)}
         </span>
       </div>
+      {notes.length > 0 && <p>{notes.join(". ")}.</p>}
     </div>
   );
 }

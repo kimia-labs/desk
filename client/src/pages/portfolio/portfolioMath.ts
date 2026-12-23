@@ -23,25 +23,39 @@ export function rangeStart(range: EquityRange, now: number): number {
   return span === null ? 0 : now - span;
 }
 
-export type ChartPaths = { line: string; area: string; min: number; max: number };
+export type ChartPaths = { line: string; area: string; bridge: string; min: number; max: number; gaps: number };
 
-/** SVG line + filled area for equity over time, scaled into a width x height box. Needs 2+ points. */
+/** Desk logs at least every 4 minutes while open (app.rs EQUITY_LOG_EVERY): longer apart means it was closed. */
+const GAP_MS = 10 * 60_000;
+
+/** SVG line + filled area for equity over time, scaled into a width x height box. `bridge` joins the ends where Desk was closed: nothing is known there. Needs 2+ points. */
 export function equityPaths(points: EquityPoint[], width: number, height: number): ChartPaths | null {
   if (points.length < 2) return null;
   const values = points.map((p) => p.totalEquityUsd);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const min = values.reduce((a, b) => Math.min(a, b));
+  const max = values.reduce((a, b) => Math.max(a, b));
   const t0 = points[0].time;
   const tSpan = points[points.length - 1].time - t0 || 1;
   const vSpan = max - min || 1;
-  const coords = points.map((p) => {
-    const x = ((p.time - t0) / tSpan) * width;
+  const runs: { x: number; y: number }[][] = [];
+  points.forEach((p, i) => {
+    if (i === 0 || p.time - points[i - 1].time > GAP_MS) runs.push([]);
     const y = max === min ? height / 2 : height - ((p.totalEquityUsd - min) / vSpan) * height;
-    return `${round(x)},${round(y)}`;
+    runs[runs.length - 1].push({ x: round(((p.time - t0) / tSpan) * width), y: round(y) });
   });
-  const line = `M${coords.join("L")}`;
-  const area = `${line}L${width},${height}L0,${height}Z`;
-  return { line, area, min, max };
+  const lines = runs.map((r) => {
+    // a lone point between two gaps: a short dash, a zero-length line doesn't show
+    const drawn = r.length > 1 ? r : [r[0], { ...r[0], x: r[0].x + 1 }];
+    return `M${drawn.map((c) => `${c.x},${c.y}`).join("L")}`;
+  });
+  return {
+    line: lines.join(""),
+    area: `M${runs.flat().map((c) => `${c.x},${c.y}`).join("L")}L${width},${height}L0,${height}Z`,
+    bridge: runs.slice(1).map((r, i) => `M${runs[i][runs[i].length - 1].x},${runs[i][runs[i].length - 1].y}L${r[0].x},${r[0].y}`).join(""),
+    min,
+    max,
+    gaps: runs.length - 1,
+  };
 }
 
 const round = (n: number) => Math.round(n * 100) / 100;

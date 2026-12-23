@@ -16,7 +16,7 @@ export function StatColumn({ label, hint, children }: { label: string; hint: str
         </TooltipTrigger>
         <TooltipContent className="max-w-60">{hint}</TooltipContent>
       </Tooltip>
-      <span className="font-mono text-[12px] font-medium tabular-nums">{children}</span>
+      <span className="tabular-nums text-[12px] font-medium">{children}</span>
     </div>
   );
 }

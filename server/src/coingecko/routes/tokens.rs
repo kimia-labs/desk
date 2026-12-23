@@ -1,15 +1,13 @@
 //! Search, CoinGecko coins, token overview and token pools.
 
-use axum::Json;
 use axum::extract::{Path, State};
-use desk_model::{CoinRef, TokenOverview};
+use desk_model::CoinRef;
 use serde::Deserialize;
 
-use super::{Cg, Q, Reply, cached, on, require};
+use super::{Cg, Q, Reply, answer, cached, on, require};
 use crate::coingecko::dto::Coin;
 use crate::coingecko::limit::Class;
 use crate::coingecko::{pools, valid};
-use crate::gateway::ApiError;
 
 #[derive(Deserialize)]
 pub struct SearchQuery {
@@ -45,13 +43,11 @@ pub async fn coin(State(cg): State<Cg>, Path(id): Path<String>) -> Reply {
     cached(cg, format!("coin:{id}"), fetch).await
 }
 
-pub async fn token(
-    State(cg): State<Cg>,
-    Path(mint): Path<String>,
-) -> Result<Json<TokenOverview>, ApiError> {
+pub async fn token(State(cg): State<Cg>, Path(mint): Path<String>) -> Reply {
     let cg = on(&cg)?;
     require(valid::address(&mint), "mint")?;
-    Ok(Json(cg.token(&mint, Class::Interactive).await?))
+    let (token, old) = cg.token_or_old(&mint, Class::Interactive).await?;
+    Ok(answer(token, old))
 }
 
 pub async fn pools(State(cg): State<Cg>, Path(mint): Path<String>) -> Reply {

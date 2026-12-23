@@ -29,8 +29,9 @@ test("wallets in fixtures are synthetic", async () => {
 });
 
 test("a spot quote swaps once", async () => {
+  const fee = { level: "off", maxLamports: 0 } as const;
   const q = await mockCg.spotQuote({ mint: FARTCOIN, side: "buy", size: { unit: "usd", value: "100" }, slippageBps: 50 });
   expect(q.costUsd).toBeCloseTo(q.inUsd - q.outAmount * q.refPx);
-  expect((await mockCg.spotSwap(q.quoteId)).status).toBe("filled");
-  await expect(mockCg.spotSwap(q.quoteId)).rejects.toMatchObject({ code: "quote_expired" });
+  expect((await mockCg.spotSwap(q.quoteId, fee, false)).status).toBe("filled");
+  await expect(mockCg.spotSwap(q.quoteId, fee, false)).rejects.toMatchObject({ code: "quote_expired" });
 });

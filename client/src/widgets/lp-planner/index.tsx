@@ -16,7 +16,7 @@ const POLL_MS = 15 * 60_000;
 const MAX_POOLS = 5;
 const LOOKBACK_S = 90 * 86_400;
 const th = "sticky top-0 bg-panel px-2 py-1.5 font-normal text-muted-foreground";
-const td = "px-2 py-1 text-right font-mono tabular-nums";
+const td = "px-2 py-1 text-right tabular-nums";
 
 /** Deepest pools of the token, fee-enriched from `/pools/multi`, with 90 d of 1h candles each. */
 async function load(mint: string): Promise<{ pool: PoolInfo; candles: Candle[] }[]> {

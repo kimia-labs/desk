@@ -13,7 +13,7 @@ const prediction = { id: "jupiter:M1", venue: "jupiter", kind: "prediction", sym
 
 // hand-made 100 USDC → SOL quote, desk shape (costUsd = inUsd − outAmount × refPx)
 const JUP_QUOTE: SpotQuote = {
-  inMint: "EPjFWdd5AufqSSqeM2qACyxTv7AWX2rdbVEjNxZr6TRq",
+  inMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
   outMint: "So11111111111111111111111111111111111111112",
   inAmount: 100,
   outAmount: 0.71342,

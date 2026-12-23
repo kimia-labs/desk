@@ -1,12 +1,13 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { IconPlus, IconX } from "@tabler/icons-react";
+import { RemoveStopDialog } from "@/components/RemoveStopDialog";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { NumericInput } from "@/components/ui/numeric-input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { formatNumber } from "@/lib/format";
-import { TPSL_LABEL, findTpslRow, removeTpsl, setTpsl, type TpslLeg } from "@/lib/tradeActions";
+import { TPSL_LABEL, findTpslRows, removeTpsl, setTpsl, type TpslLeg } from "@/lib/tradeActions";
 import { decimal, stepDecimals, tpslTrigger, type PerpSide, type TpslKind } from "@/lib/trading";
 import { cn } from "@/lib/utils";
 import type { Position, TpSl } from "@/model";
@@ -14,8 +15,11 @@ import { useAccount } from "@/store/account";
 import { marketById } from "@/store/market";
 import { tpslError } from "@/widgets/positions/positionMath";
 import { PCT_DECIMALS } from "@/widgets/order-ticket/TpslSection";
+import { liqOfHeld } from "@/widgets/order-ticket/liq";
+import { exitWarning } from "@/lib/trading";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 
-const INPUT_CLASS = "h-7 font-mono text-[12px]";
+const INPUT_CLASS = "h-7 tabular-nums text-[12px]";
 
 const LEG_KIND: Record<TpslLeg, TpslKind> = { takeProfit: "tp", stopLoss: "sl" };
 
@@ -37,7 +41,7 @@ function priceDecimals(p: Position) {
 function initialDrafts(p: Position): Drafts {
   const orders = useAccount.getState().desk?.venues.flatMap((v) => v.openOrders) ?? [];
   const limitOf = (leg: TpslLeg) => {
-    const row = findTpslRow(orders, p, leg);
+    const [row] = findTpslRows(orders, p, leg);
     return row?.orderType.endsWith("_limit") && row.price !== undefined ? String(row.price) : "";
   };
   return { takeProfit: { trigger: "", limit: limitOf("takeProfit") }, stopLoss: { trigger: "", limit: limitOf("stopLoss") } };
@@ -62,32 +66,44 @@ function resolveLeg(p: Position, leg: TpslLeg, draft: Draft, initialLimit: strin
   return { changed, error: null, trigger, tpsl: { triggerPrice: String(trigger), limitPrice } };
 }
 
+/** Why the legs about to be saved need an explicit confirm, or null. */
+export function exitNote(p: Position, legs: Partial<Record<TpslLeg, TpSl>>): string | null {
+  const parsed = (leg?: TpSl) => leg && { trigger: Number(leg.triggerPrice), limit: leg.limitPrice === null ? undefined : Number(leg.limitPrice) };
+  return exitWarning({ side: p.side, price: p.mark, than: "mark", liqs: [liqOfHeld(p)], takeProfit: parsed(legs.takeProfit), stopLoss: parsed(legs.stopLoss) });
+}
+
 /** Trigger price (or "— +") opening the TP/SL editor, plus ✕ to remove a set leg. */
 export function TpslCell({ position, leg }: { position: Position; leg: TpslLeg }) {
-  const trigger = position[leg];
+  const [confirming, setConfirming] = useState(false);
+  // an exit that came with an entry can cover part of the position only
+  const partial = useAccount((s) => findTpslRows(s.desk?.venues.flatMap((v) => v.openOrders) ?? [], position, leg)[0]?.triggerPrice);
+  const trigger = position[leg] ?? partial;
+  const isPartial = position[leg] === undefined && partial !== undefined;
   const label = `${TPSL_LABEL[leg]} ${marketName(position)} ${position.side}`;
   return (
     <span className="inline-flex items-center gap-0.5">
       <TpslPopover position={position}>
         <button
           type="button"
+          title={isPartial ? "Covers only part of this position" : undefined}
           aria-label={trigger === undefined ? `Add ${label}` : `Edit ${label}`}
-          className={cn("rounded px-1 font-mono tabular-nums hover:bg-panel-2", trigger === undefined ? "text-muted-foreground" : null)}
+          className={cn("rounded px-1 tabular-nums hover:bg-panel-2", trigger === undefined ? "text-muted-foreground" : null)}
         >
           {trigger === undefined ? (
             <span className="inline-flex items-center gap-1">
               — <IconPlus className="size-3" aria-hidden />
             </span>
           ) : (
-            formatNumber(trigger, priceDecimals(position))
+            `${formatNumber(trigger, priceDecimals(position))}${isPartial ? " part" : ""}`
           )}
         </button>
       </TpslPopover>
       {trigger === undefined ? null : (
-        <Button size="icon-xs" variant="ghost" aria-label={`Remove ${label}`} className="text-muted-foreground" onClick={() => void removeTpsl(position, leg)}>
+        <Button size="icon-xs" variant="ghost" aria-label={`Remove ${label}`} className="text-muted-foreground" onClick={() => (leg === "stopLoss" ? setConfirming(true) : void removeTpsl(position, leg))}>
           <IconX aria-hidden />
         </Button>
       )}
+      <RemoveStopDialog open={confirming} onOpenChange={setConfirming} market={marketName(position)} onConfirm={() => void removeTpsl(position, leg)} />
     </span>
   );
 }
@@ -118,8 +134,14 @@ function TpslForm({ position, onSaved }: { position: Position; onSaved: () => vo
   const canSave = !saving && changedLegs.length > 0 && changedLegs.every((leg) => resolved[leg].error === null);
 
   const edit = (leg: TpslLeg, patch: Partial<Draft>) => setDrafts((d) => ({ ...d, [leg]: { ...d[leg], ...patch } }));
-  const save = async (e: FormEvent) => {
+  const [confirming, setConfirming] = useState(false);
+  const note = exitNote(position, Object.fromEntries(changedLegs.map((leg) => [leg, resolved[leg].tpsl])));
+  const submit = (e: FormEvent) => {
     e.preventDefault();
+    if (note && canSave) return setConfirming(true);
+    void save();
+  };
+  const save = async () => {
     if (!canSave) return;
     setSaving(true);
     const saved = await setTpsl(position, Object.fromEntries(changedLegs.map((leg) => [leg, resolved[leg].tpsl])));
@@ -128,13 +150,13 @@ function TpslForm({ position, onSaved }: { position: Position; onSaved: () => vo
   };
 
   return (
-    <form onSubmit={save} className="flex flex-col gap-3">
+    <form onSubmit={submit} className="flex flex-col gap-3">
       <div className="flex justify-between text-muted-foreground">
         <span>
-          Entry <span className="font-mono text-foreground tabular-nums">{formatNumber(position.entry, decimals)}</span>
+          Entry <span className="tabular-nums text-foreground">{formatNumber(position.entry, decimals)}</span>
         </span>
         <span>
-          Mark <span className="font-mono text-foreground tabular-nums">{formatNumber(position.mark, decimals)}</span>
+          Mark <span className="tabular-nums text-foreground">{formatNumber(position.mark, decimals)}</span>
         </span>
       </div>
       {LEGS.map((leg) => (
@@ -160,6 +182,7 @@ function TpslForm({ position, onSaved }: { position: Position; onSaved: () => vo
           {saving ? "Saving…" : "Save"}
         </Button>
       </div>
+      <ConfirmDialog open={confirming} onOpenChange={setConfirming} title="Check the price" description={`${note}. Save it anyway?`} confirmLabel="Save anyway" onConfirm={() => void save()} />
     </form>
   );
 }

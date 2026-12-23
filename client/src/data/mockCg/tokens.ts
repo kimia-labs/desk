@@ -1,5 +1,6 @@
 import type { CoinRef, PoolInfo, SpotHit, TokenOverview } from "@/model";
 import type { DataSource } from "../source";
+import { USDC_MINT } from "@/lib/risk/exposure";
 import { VIRTUALS_POOLS } from "./virtuals";
 
 // Foundation fixtures: tokens, pools, search. Mints are real public tokens; every wallet and
@@ -13,7 +14,7 @@ const DAY = 86_400;
 export const FARTCOIN = "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump";
 export const BONK = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263";
 const SOL = "So11111111111111111111111111111111111111112";
-const USDC = "EPjFWdd5AufqSSqeM2qACyxTv7AWX2rdbVEjNxZr6TRq";
+const USDC = USDC_MINT;
 
 export const POOLS: PoolInfo[] = [
   {
@@ -28,7 +29,7 @@ export const POOLS: PoolInfo[] = [
     reserveUsd: 18_400_000,
     fdvUsd: 820_000_000,
     volume24hUsd: 41_000_000,
-    change24h: 3.4,
+    change24h: 0.034,
     txns24h: { buys: 21_400, sells: 19_800, buyers: 6_100, sellers: 5_300 },
     createdAt: NOW - 420 * DAY,
     feeFrac: 0.0025,
@@ -47,7 +48,7 @@ export const POOLS: PoolInfo[] = [
     reserveUsd: 2_900_000,
     fdvUsd: 821_000_000,
     volume24hUsd: 6_200_000,
-    change24h: 3.5,
+    change24h: 0.035,
     createdAt: NOW - 300 * DAY,
     feeFrac: 0.003,
     gtScore: 88,
@@ -65,7 +66,7 @@ export const POOLS: PoolInfo[] = [
     reserveUsd: 9_100_000,
     fdvUsd: 1_600_000_000,
     volume24hUsd: 12_500_000,
-    change24h: -1.8,
+    change24h: -0.018,
     createdAt: NOW - 700 * DAY,
     feeFrac: 0.0025,
     gtScore: 92,
@@ -83,7 +84,7 @@ export const POOLS: PoolInfo[] = [
     reserveUsd: 31_000,
     fdvUsd: 41_000,
     volume24hUsd: 88_000,
-    change24h: 140,
+    change24h: 1.4,
     createdAt: NOW - 3_600,
     launchpad: { graduationPct: 82.5, completed: false, curvePool: addr("PumpCurvePoo") },
     gtScore: 18,
@@ -92,12 +93,16 @@ export const POOLS: PoolInfo[] = [
 ];
 
 const poolsOf = (mint: string) => POOLS.filter((p) => p.baseMint === mint);
+/** Tokens only the launch feed and graduation radar list; they trade on MOCKPUMP's curve. */
+const LAUNCHED: Record<string, string> = { [addr("GradMint")]: "GRAD", [addr("NearlyMint")]: "NEARLY" };
+const launched = (mint: string): PoolInfo[] => (LAUNCHED[mint] ? [{ ...POOLS.find((p) => p.launchpad)!, baseMint: mint, baseSymbol: LAUNCHED[mint] }] : []);
 const notFound = (what: string): never => {
   throw { kind: "rejected", code: "not_found", message: `${what} not found` };
 };
 
 export const overview = (mint: string): TokenOverview => {
-  const [pool] = poolsOf(mint);
+  const pools = [...poolsOf(mint), ...launched(mint)];
+  const [pool] = pools;
   if (!pool) return notFound("token");
   return {
     market: {
@@ -116,9 +121,9 @@ export const overview = (mint: string): TokenOverview => {
     priceUsd: pool.priceUsd,
     change24h: pool.change24h,
     fdvUsd: pool.fdvUsd,
-    liquidityUsd: poolsOf(mint).reduce((sum, p) => sum + (p.reserveUsd ?? 0), 0),
+    liquidityUsd: pools.reduce((sum, p) => sum + (p.reserveUsd ?? 0), 0),
     volume24hUsd: pool.volume24hUsd,
-    tokenCreatedAt: Math.min(...poolsOf(mint).map((p) => p.createdAt ?? NOW)),
+    tokenCreatedAt: Math.min(...pools.map((p) => p.createdAt ?? NOW)),
     launchpad: pool.launchpad,
   };
 };

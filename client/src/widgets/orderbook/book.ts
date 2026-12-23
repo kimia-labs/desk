@@ -31,6 +31,16 @@ export function withTotals(levels: BookLevel[]): Row[] {
   return levels.map((l) => ({ ...l, total: (total += l.size) }));
 }
 
+/**
+ * Rows for a book under the pointer: the prices stay where they were, so a click lands on the one it
+ * was aimed at. Sizes stay live; a price that left the book reads 0.
+ */
+export function holdRows(held: Row[], live: Row[]): Row[] {
+  if (held.length === 0) return live; // the pointer was there before the book loaded
+  const now = new Map(live.map((r) => [r.price, r]));
+  return withTotals(held.map((h) => now.get(h.price) ?? { ...h, size: 0 }));
+}
+
 /** Sizes in quote currency (USDC): base size × price per level. */
 export const inQuote = (levels: BookLevel[]): BookLevel[] => levels.map((l) => ({ ...l, size: l.size * l.price }));
 
@@ -41,3 +51,5 @@ export function mirrorBook(yes: Pick<Book, "bids" | "asks">): Pick<Book, "bids" 
   const flip = (l: Level): Level => ({ ...l, price: 1 - l.price });
   return { bids: yes.asks.map(flip), asks: yes.bids.map(flip) };
 }
+
+export const SPOT_HAS_NO_BOOK = "Spot trades have no order book: they fill from pools through Jupiter.";

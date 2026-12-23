@@ -35,7 +35,7 @@ function View({ market }: { config: Config; market: MarketRef }) {
           <div className="flex items-center gap-2">
             <span className="min-w-0 flex-1">{c.label}</span>
             {TAG[c.level] && <span className={cn("text-[10px] font-medium uppercase", TONE[c.level])}>{TAG[c.level]}</span>}
-            <span className={cn("font-mono tabular-nums", TONE[c.level])}>{c.value}</span>
+            <span className={cn("tabular-nums", TONE[c.level])}>{c.value}</span>
           </div>
           <span className="text-[10px] text-muted-foreground">{c.source}</span>
         </div>

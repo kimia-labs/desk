@@ -2,7 +2,8 @@ import { IconWallet } from "@tabler/icons-react";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
 import { formatNumber, formatSignedUsd, formatUsd, shortKey } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, isPerpVenue, type Venue, type VenueAccount, type VenueStatus } from "@/model";
+import { VENUE_LABEL, type Venue, type VenueAccount, type VenueStatus } from "@/model";
+import { hasFunds } from "@/store/ui";
 import { useAccount, useWalletUsd } from "@/store/account";
 import { useSettings } from "@/store/settings";
 import { useUi, type VenueGate } from "@/store/ui";
@@ -34,12 +35,13 @@ export function VenueCards({ venues }: { venues: VenueAccount[] }) {
   );
 }
 
-/** The wallet's own SOL/USDC, outside every venue: what Deposit moves in. */
+/** What the wallet itself holds, outside every venue: Deposit moves its SOL and USDC in. */
 function WalletCard() {
   const hidden = useSettings((s) => s.hideBalances);
   const wallet = useWalletUsd();
+  const tokensLoaded = useAccount((s) => s.walletTokens !== null);
   const pubkey = useAccount((s) => s.wallet.pubkey);
-  const amount = (text: string) => (wallet ? maskAmount(text, hidden) : "—");
+  const amount = (value: number | null | undefined, format: (v: number) => string) => (value == null ? "—" : maskAmount(format(value), hidden));
   return (
     <section aria-label="Wallet" className="flex flex-col gap-3 rounded-panel bg-panel p-4 text-[12px]">
       <header className="flex items-center gap-2">
@@ -49,11 +51,12 @@ function WalletCard() {
       </header>
       <div>
         <p className="text-muted-foreground">Value</p>
-        <p className="font-mono text-[18px] font-semibold tabular-nums">{amount(formatUsd(wallet?.totalUsd ?? 0))}</p>
+        <p className="tabular-nums text-[18px] font-semibold">{amount(wallet.usd, formatUsd)}</p>
       </div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
-        <Stat label="USDC" value={amount(formatUsd(wallet?.usdc ?? 0))} />
-        <Stat label="SOL" value={amount(formatNumber(wallet?.sol ?? 0, 4))} />
+        <Stat label="USDC" value={amount(wallet.usdc, formatUsd)} />
+        <Stat label="SOL" value={amount(wallet.sol, (v) => formatNumber(v, 4))} />
+        <Stat label="Other tokens" value={amount(tokensLoaded ? wallet.tokensUsd : null, formatUsd)} />
       </dl>
       <p className="mt-auto text-muted-foreground">Not trading yet: deposit to a venue to use it.</p>
     </section>
@@ -72,7 +75,7 @@ export function VenueCard({ account }: { account: VenueAccount }) {
       </header>
       <div>
         <p className="text-muted-foreground">Equity</p>
-        <p className="font-mono text-[18px] font-semibold tabular-nums">{amount(account.equityUsd)}</p>
+        <p className="tabular-nums text-[18px] font-semibold">{amount(account.equityUsd)}</p>
       </div>
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1">
         <Stat label="Collateral" value={amount(account.collateralUsd)} />
@@ -84,7 +87,7 @@ export function VenueCard({ account }: { account: VenueAccount }) {
           className={account.uPnl >= 0 ? "text-pos" : "text-neg"}
         />
       </dl>
-      {isPerpVenue(account.venue) && <FundsButtons venue={account.venue} className="mt-auto" />}
+      {hasFunds(account.venue) && <FundsButtons venue={account.venue} className="mt-auto" />}
     </section>
   );
 }
@@ -104,7 +107,7 @@ function Stat({ label, value, className }: { label: string; value: string; class
   return (
     <div className="flex justify-between gap-2">
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className={cn("font-mono tabular-nums", className)}>{value}</dd>
+      <dd className={cn("tabular-nums", className)}>{value}</dd>
     </div>
   );
 }

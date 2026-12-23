@@ -1,3 +1,4 @@
+import { isToken } from "@/lib/venueSpot";
 import type { Market, MarketKind, MarketRef, PredictionEvent, SpotHit, Ticker, Venue } from "@/model";
 import { VENUES, searchMarkets } from "@/store/market";
 
@@ -13,6 +14,9 @@ export type PickerRow = { key: string; symbol: string; ref: MarketRef; market?: 
 
 export const ROWS_PER_PAGE = 40;
 const FUNDING_HOURS = 8;
+
+/** Widgets for spot show token data by mint, which only Solana tokens have. */
+export const fitsKind = (m: Market, onlyKind?: MarketKind) => !onlyKind || (onlyKind === "spot" ? isToken(m) : m.kind === onlyKind);
 
 type RowsInput = {
   markets: Market[];
@@ -32,7 +36,7 @@ type RowsInput = {
 
 /** Filter (kind, venue, category), rank by search, group by coin, order, then keep favorites when asked. */
 export function pickerRows(input: RowsInput): PickerRow[] {
-  const shown = (m: Market) => (!input.onlyKind || m.kind === input.onlyKind) && inVenue(m, input.venue) && inCategory(m, input.category);
+  const shown = (m: Market) => fitsKind(m, input.onlyKind) && inVenue(m, input.venue) && inCategory(m, input.category);
   const ranked = searchMarkets(input.markets.filter(shown), input.query, Infinity);
   const groups = [...bySymbol(ranked).values()].map((members) => groupRows(members, input));
   const listed = new Set(input.markets.map((m) => m.id));

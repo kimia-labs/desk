@@ -66,9 +66,9 @@ function View({ market }: { config: Config; market: MarketRef }) {
           {data.map((t) => (
             <tr key={t.address} className="border-t border-line/50">
               <td className="px-3 py-1 font-mono">{t.label ?? shortKey(t.address)}</td>
-              <td className={cn("px-3 py-1 text-right font-mono tabular-nums", t.realizedPnlUsd < 0 ? "text-neg" : "text-pos")}>{formatCompactUsd(t.realizedPnlUsd)}</td>
-              <td className="px-3 py-1 text-right font-mono tabular-nums">{formatCompactUsd(t.unrealizedPnlUsd)}</td>
-              <td className="px-3 py-1 text-right font-mono text-muted-foreground tabular-nums">
+              <td className={cn("px-3 py-1 text-right tabular-nums", t.realizedPnlUsd < 0 ? "text-neg" : "text-pos")}>{formatCompactUsd(t.realizedPnlUsd)}</td>
+              <td className="px-3 py-1 text-right tabular-nums">{formatCompactUsd(t.unrealizedPnlUsd)}</td>
+              <td className="px-3 py-1 text-right tabular-nums text-muted-foreground">
                 {t.buys}/{t.sells}
               </td>
             </tr>
@@ -82,8 +82,8 @@ function View({ market }: { config: Config; market: MarketRef }) {
         recent.map((t) => (
           <div key={t.tx} className="flex items-center gap-2 px-3 py-1">
             <span className={cn("w-[4ch] capitalize", t.kind === "buy" ? "text-pos" : "text-neg")}>{t.kind}</span>
-            <span className="flex-1 font-mono tabular-nums">{formatCompactUsd(t.usd)}</span>
-            <span className="font-mono text-muted-foreground tabular-nums">{formatTimeAgo(t.at * 1000, now)}</span>
+            <span className="flex-1 tabular-nums">{formatCompactUsd(t.usd)}</span>
+            <span className="tabular-nums text-muted-foreground">{formatTimeAgo(t.at * 1000, now)}</span>
           </div>
         ))
       )}

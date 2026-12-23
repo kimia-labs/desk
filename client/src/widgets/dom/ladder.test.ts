@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { BookLevel } from "@/widgets/orderbook/book";
 import type { OpenOrder } from "@/model";
-import { buildLadder, formatCompact, MAX_ROWS_EACH_SIDE, maxRowSize, ordersByBucket } from "./ladder";
+import { buildLadder, formatCompact, MAX_ROWS_EACH_SIDE, maxRowSize, ordersByBucket, rangeOf } from "./ladder";
 
 const level = (price: number, size: number): BookLevel => ({ price, size, venue: "phoenix", venues: ["phoenix"] });
 
@@ -42,4 +42,17 @@ test("ordersByBucket sums own orders per side; formatCompact shortens", () => {
 
 test("buildLadder on an empty book has no rows", () => {
   expect(buildLadder([], [], 1)).toEqual({ rows: [], midIndex: 0 });
+});
+
+test("a held ladder keeps every row where it is while the market moves; sizes stay live", () => {
+  const before = buildLadder([level(9, 2), level(7, 1)], [level(12, 3), level(13, 4)], 1);
+  const held = rangeOf(before.rows, 1);
+  const up = [[level(11, 5), level(9, 1)], [level(14, 6), level(16, 2)]] as const;
+  const after = buildLadder([...up[0]], [...up[1]], 1, held);
+  expect(after.rows.map((r) => r.price)).toEqual(before.rows.map((r) => r.price));
+  expect(after.rows.find((r) => r.price === 11)).toMatchObject({ bid: 5, isBestBid: true });
+  expect(after.rows.find((r) => r.price === 12)?.ask).toBeUndefined();
+  // let go: the rows follow the market again. A range from another grouping is ignored
+  expect(buildLadder([...up[0]], [...up[1]], 1, null).rows[0].price).toBe(16);
+  expect(buildLadder([...up[0]], [...up[1]], 1, { ...held, step: 2 }).rows[0].price).toBe(16);
 });

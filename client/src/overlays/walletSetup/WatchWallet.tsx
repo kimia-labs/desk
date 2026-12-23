@@ -8,9 +8,9 @@ import { setWallet } from "@/store/account";
 
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
-type Props = { onDone?: () => void; onError: (message: string | null) => void };
+type Props = { name?: string; onDone?: () => void; onError: (message: string | null) => void };
 
-export function WatchWallet({ onDone, onError }: Props) {
+export function WatchWallet({ name, onDone, onError }: Props) {
   const [watchKey, setWatchKey] = useState("");
 
   const submit = async (e: FormEvent) => {
@@ -18,7 +18,7 @@ export function WatchWallet({ onDone, onError }: Props) {
     const pubkey = watchKey.trim();
     if (!PUBKEY_RE.test(pubkey)) return onError("That isn't a valid Solana public key.");
     try {
-      setWallet(await source.walletWatch(pubkey));
+      setWallet(await source.walletWatch(pubkey, name));
       toast.success("Watching wallet");
       onDone?.();
     } catch (err) {

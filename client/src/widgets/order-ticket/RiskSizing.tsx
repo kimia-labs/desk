@@ -1,78 +1,74 @@
-import { useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
-import { NumericInput } from "@/components/ui/numeric-input";
-import { riskSize } from "@/lib/trading";
-import { INPUT_CLASS, MiniToggle, PCT_DECIMALS } from "./TpslSection";
-
-type RiskUnit = "usd" | "pct";
+import { CoinIcon } from "@/components/market";
+import { formatUsd } from "@/lib/format";
+import type { Market } from "@/model";
+import { sizeText } from "@/lib/bestVenue";
+import { AmountField } from "./fields";
+import { MiniToggle, PCT_DECIMALS } from "./TpslSection";
+import type { RiskDraft, RiskResult, RiskUnit } from "./riskSize";
 
 const RISK_UNITS: { value: RiskUnit; label: string }[] = [
   { value: "usd", label: "$" },
   { value: "pct", label: "%" },
 ];
 const USD_DECIMALS = 2;
-const MAX_RISK_PCT = 100;
+const RISK_CHIPS: Record<RiskUnit, number[]> = { usd: [25, 50, 100, 250], pct: [0.5, 1, 2, 3] };
 
-/** Size from a stop and the $ (or % of available) you accept losing there; applying also sets the SL. */
-export function RiskSizing({
-  id,
-  entry,
-  available,
-  lot,
-  symbol,
-  priceDecimals,
-  onApply,
-}: {
+type Props = {
   id: string;
-  entry: number;
-  available: number;
-  lot: number;
-  symbol: string;
+  market: Market;
+  draft: RiskDraft;
+  onChange: (draft: RiskDraft) => void;
+  /** Also the order's stop-loss. */
+  stop: string;
+  onStop: (stop: string) => void;
   priceDecimals: number;
-  onApply: (size: number, stop: number) => void;
-}) {
-  const [stopInput, setStopInput] = useState("");
-  const [riskInput, setRiskInput] = useState("");
-  const [riskUnit, setRiskUnit] = useState<RiskUnit>("usd");
-  const stop = Number(stopInput) || 0;
-  const risk = Number(riskInput) || 0;
-  const riskUsd = riskUnit === "usd" ? risk : (available * risk) / 100;
-  const riskProblem = riskUnit === "pct" && risk > MAX_RISK_PCT ? `Risk must be at most ${MAX_RISK_PCT}%` : null;
-  const size = !riskProblem && stop > 0 && entry > 0 ? riskSize({ entry, stop, riskUsd, lot }) : null;
+  result: RiskResult;
+  note: string | null;
+};
 
+/** Size from what the trade may lose and its stop: the ticket sends this size with that stop-loss. */
+export function RiskSizing({ id, market, draft, onChange, stop, onStop, priceDecimals, result, note }: Props) {
+  const isPct = draft.unit === "pct";
   return (
-    <div className="flex flex-col gap-1.5 border-t border-border/60 pt-3">
-      <div className="flex items-center justify-between">
-        <Label htmlFor={`${id}-stop`} className="text-[12px] font-normal text-muted-foreground">
-          Size by risk
-        </Label>
-        <MiniToggle label="Risk as" value={riskUnit} items={RISK_UNITS} onChange={setRiskUnit} />
-      </div>
-      <div className="grid grid-cols-2 gap-1.5">
-        <NumericInput id={`${id}-stop`} decimals={priceDecimals} placeholder="Stop price" value={stopInput} onChange={setStopInput} className={INPUT_CLASS} />
-        <NumericInput
-          decimals={riskUnit === "usd" ? USD_DECIMALS : PCT_DECIMALS}
-          aria-label={riskUnit === "usd" ? "Risk in USD" : "Risk as % of available"}
-          aria-invalid={riskProblem ? true : undefined}
-          placeholder={riskUnit === "usd" ? "Risk $" : "Risk % of available"}
-          value={riskInput}
-          onChange={setRiskInput}
-          className={INPUT_CLASS}
-        />
-      </div>
-      <div className="flex items-center justify-between gap-2">
-        {riskProblem ? (
-          <span role="alert" className="text-[11px] text-neg">
-            {riskProblem}
-          </span>
+    <div className="flex flex-col gap-3">
+      <AmountField
+        id={`${id}-risk`}
+        label="Risk at the stop, with fees"
+        aside={isPct && result.riskUsd > 0 ? formatUsd(result.riskUsd) : undefined}
+        value={draft.input}
+        placeholder="0"
+        onChange={(input) => onChange({ ...draft, input })}
+        step={isPct ? 0.5 : 5}
+        decimals={isPct ? PCT_DECIMALS : USD_DECIMALS}
+        suffix={<MiniToggle label="Risk in dollars or % of the account" value={draft.unit} items={RISK_UNITS} onChange={(unit) => onChange({ unit, input: "" })} />}
+        chips={RISK_CHIPS[draft.unit].map((n) => ({ label: isPct ? `${n}%` : `$${n}`, onClick: () => onChange({ ...draft, input: String(n) }) }))}
+      />
+      <AmountField
+        id={`${id}-risk-stop`}
+        label="Stop price"
+        value={stop}
+        placeholder="0"
+        onChange={onStop}
+        step={market.tick}
+        decimals={priceDecimals}
+        suffix={<span className="text-muted-foreground">USD</span>}
+      />
+      <div className="flex items-center justify-between gap-2" aria-live="polite">
+        <span className="shrink-0 text-muted-foreground">Size</span>
+        {result.problem ? (
+          <span className="text-right text-[11px] text-muted-foreground">{result.problem}</span>
         ) : (
-          <span className="font-mono text-[11px] text-muted-foreground">{size === null ? "Size —" : `Size ${size} ${symbol}`}</span>
+          <span className="flex items-center gap-1.5 tabular-nums text-[13px] font-medium">
+            <CoinIcon symbol={market.symbol} src={market.image} size={14} />
+            {sizeText(result.size, market)} {market.symbol}
+          </span>
         )}
-        <Button size="xs" variant="secondary" disabled={size === null} onClick={() => size !== null && onApply(size, stop)}>
-          Apply
-        </Button>
       </div>
+      {note && (
+        <p role="alert" className="text-[11px] text-warn">
+          {note}.
+        </p>
+      )}
     </div>
   );
 }

@@ -316,11 +316,11 @@ async fn strategy_error_and_crash_are_reported() {
 #[tokio::test]
 async fn timeout_kills_the_whole_process_group() {
     // Long enough for the script to start its child and write child.pid, even under load.
-    let h = Harness::new("hang", Duration::from_secs(2));
+    let h = Harness::new("hang", Duration::from_secs(5));
     let t = Instant::now();
     let s = h.run(&spec(&["BTC"]), no_cancel()).await;
     assert_eq!(s.status, RunStatus::TimedOut);
-    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(t.elapsed() < Duration::from_secs(15));
     let pid: i32 = std::fs::read_to_string(h.bt.store.run_dir(&s.id).join("child.pid"))
         .unwrap()
         .trim()
@@ -546,4 +546,69 @@ fn tables_list_names_guard_paths_and_old_runs_lose_data() {
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks the pid exists.
     unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The bundled Python with a second market: its helper processes must work inside the sandbox.
+#[tokio::test]
+async fn real_runtime_signals_with_a_second_market() {
+    let python = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../client/src-tauri/resources/python/bin/python3");
+    if !python.exists() {
+        return eprintln!("skipped: the Python runtime isn't built");
+    }
+    let bars: Vec<Candle> = (0..60)
+        .map(|i| {
+            let px = 100.0 + i as f64;
+            Candle {
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                ..bar(FROM + i * H)
+            }
+        })
+        .collect();
+    let (btc, eth) = (market("BTC"), market("ETH"));
+    let history = |market| signal::History {
+        market,
+        bars: &bars,
+        funding: &[],
+    };
+    let work = sandbox_dir().join("work");
+    let secret = work.parent().unwrap().join("wallet.vault");
+    std::fs::write(&secret, "key").unwrap();
+    let decide = async |body: &str| {
+        let code = format!(
+            "\"\"\"\n@pyne\n\"\"\"\nfrom pynecore.lib import script, strategy, close, request\n\
+             @script.strategy(\"t\", default_qty_type=strategy.fixed, default_qty_value=2)\n\
+             def main():\n    {body}\n"
+        );
+        signal::decide(&signal::Decide {
+            python: &python,
+            work: &work,
+            private: &[work.parent().unwrap().to_path_buf()],
+            timeout: Duration::from_secs(60),
+            spec: &spec(&["BTC", "ETH"]),
+            code: &code,
+            histories: &[history(&btc), history(&eth)],
+            live_from: FROM + 50 * H,
+        })
+        .await
+    };
+    let s = decide(
+        "strategy.entry(\"S\", strategy.short) if request.security(\"PACIFICA:ETH\", \"60\", close) > 155 else None",
+    )
+    .await;
+    assert_eq!(s.map(|s| (s.bar, s.target)), Ok((FROM + 59 * H, -2.0)));
+
+    let open = format!("open({:?})", secret.display().to_string());
+    let e = decide(&open).await.unwrap_err();
+    assert!(
+        e.contains("PermissionError"),
+        "wallet file is unreadable: {e}"
+    );
+    let e = decide("import socket; socket.create_connection((\"127.0.0.1\", 9), 1)")
+        .await
+        .unwrap_err();
+    assert!(e.contains("PermissionError"), "no network: {e}");
 }

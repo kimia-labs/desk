@@ -78,26 +78,31 @@ impl EquityLog {
     /// venue's latest equity at that time (rows before `from` seed the sum).
     pub fn history(&self, owner: &Pubkey, from: i64, to: i64) -> Vec<EquityPoint> {
         let owner = owner.to_string();
-        let mut latest: HashMap<VenueId, (f64, f64)> = HashMap::new();
+        let mut latest: HashMap<VenueId, VenueEquity> = HashMap::new();
         let mut out: Vec<EquityPoint> = vec![];
         for row in self
             .rows()
             .into_iter()
             .filter(|r| r.owner == owner && r.t <= to)
         {
-            latest.insert(row.venue, (row.eq, row.upnl));
+            latest.insert(
+                row.venue,
+                VenueEquity {
+                    venue: row.venue,
+                    equity_usd: row.eq,
+                    u_pnl: row.upnl,
+                    at: row.t,
+                },
+            );
             if row.t < from {
                 continue;
             }
-            let mut venues: Vec<VenueEquity> = latest
-                .iter()
-                .map(|(&venue, &(equity_usd, _))| VenueEquity { venue, equity_usd })
-                .collect();
+            let mut venues: Vec<VenueEquity> = latest.values().cloned().collect();
             venues.sort_by_key(|v| v.venue.as_str());
             let point = EquityPoint {
                 time: row.t,
-                total_equity_usd: latest.values().map(|(e, _)| e).sum(),
-                u_pnl: latest.values().map(|(_, u)| u).sum(),
+                total_equity_usd: latest.values().map(|v| v.equity_usd).sum(),
+                u_pnl: latest.values().map(|v| v.u_pnl).sum(),
                 venues,
             };
             // Same minute: keep only the latest sum.
@@ -109,6 +114,19 @@ impl EquityLog {
             }
         }
         out
+    }
+
+    /// Open PnL when the day began: the last row in the 12 hours before `day`, else the first
+    /// one after it (app opened later), with its time. None with neither.
+    pub fn u_pnl_at(&self, owner: &Pubkey, venue: VenueId, day: i64) -> Option<(i64, f64)> {
+        const CARRY_MS: i64 = 12 * 60 * 60 * 1000;
+        let owner = owner.to_string();
+        let rows = self.rows();
+        let mine = || rows.iter().filter(|r| r.owner == owner && r.venue == venue);
+        mine()
+            .rfind(|r| r.t < day && r.t >= day - CARRY_MS)
+            .or_else(|| mine().find(|r| r.t >= day))
+            .map(|r| (r.t, r.upnl))
     }
 
     /// Drop rows older than 30 days. Call at startup.
@@ -155,6 +173,9 @@ mod tests {
             collateral_usd: None,
             available_usd: None,
             margin_used_usd: None,
+            balances: vec![],
+            pools: vec![],
+            twaps: vec![],
         }
     }
 
@@ -181,6 +202,12 @@ mod tests {
         let totals: Vec<f64> = h.iter().map(|p| p.total_equity_usd).collect();
         assert_eq!(totals, [100.0, 150.0, 160.0]);
         assert_eq!(h[2].venues.len(), 2);
+        let at = |v| h[2].venues.iter().find(|x| x.venue == v).unwrap().at;
+        assert_eq!(
+            (at(VenueId::Phoenix), at(VenueId::Pacifica)),
+            (2 * MIN, MIN),
+            "each venue keeps the time it was read"
+        );
     }
 
     #[test]
@@ -196,6 +223,19 @@ mod tests {
             h[0].total_equity_usd, 6.0,
             "phoenix row before `from` still counts"
         );
+    }
+
+    #[test]
+    fn open_pnl_at_the_day_start_says_when_it_was_read() {
+        let log = EquityLog::new(&dir());
+        let (me, day) = (Pubkey([1; 32]), 100 * MIN);
+        assert_eq!(log.u_pnl_at(&me, VenueId::Phoenix, day), None);
+        log.record(&me, &acct(VenueId::Phoenix, 1.0), day + 5 * MIN);
+        let at = |v| log.u_pnl_at(&me, v, day).map(|r| r.0);
+        assert_eq!(at(VenueId::Phoenix), Some(day + 5 * MIN), "opened late");
+        log.record(&me, &acct(VenueId::Pacifica, 1.0), day - MIN);
+        log.record(&me, &acct(VenueId::Pacifica, 1.0), day + 6 * MIN);
+        assert_eq!(at(VenueId::Pacifica), Some(day - MIN));
     }
 
     #[test]

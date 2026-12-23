@@ -1,19 +1,25 @@
-import { IconBuildingBank, IconCash, IconKey, IconPlugConnected, IconTicket, IconWorld } from "@tabler/icons-react";
+import { useEffect, useState } from "react";
+import { IconBuildingBank, IconCash, IconExternalLink, IconKey, IconPlugConnected, IconTicket, IconWorld } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { STATUS_DOT, VenueLogo } from "@/components/market";
+import { HyperliquidKey } from "@/components/HyperliquidKey";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
+import { source } from "@/data/source";
+import type { HyperliquidCheck } from "@/gen";
 import { shortKey } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey, openHyperliquidFunds, refreshHyperliquid, unlinkHyperliquid } from "@/lib/venueSetup";
 import { VENUE_LABEL, type Venue, type VenueAccount } from "@/model";
 import { useAccount, useDesk } from "@/store/account";
 import { useUi } from "@/store/ui";
 import { FundsButtons } from "@/overlays/FundsDialog";
 import { SettingRow } from "@/overlays/settings/SettingRow";
+import { AutoCancelRow, PhoenixFeeRow } from "@/overlays/settings/sections/VenueOrderRows";
 
 const GEO_HINT: Record<Venue, string> = {
   phoenix: "Restricted in your region",
   pacifica: "Restricted in your region",
+  hyperliquid: "Restricted in your region",
   jupiter_predict: "Buying restricted in your region. Selling and claiming still work.",
   solana: "Restricted in your region",
 };
@@ -31,6 +37,9 @@ export function VenuesSection() {
   const wallet = useAccount((s) => s.wallet);
   const gates = useUi((s) => s.venueGates);
   const canSign = wallet.kind === "key";
+  const [renewing, setRenewing] = useState(false);
+  const isSettingUp = !wallet.hyperliquid || Boolean(wallet.hyperliquidPending) || renewing;
+  useEffect(() => setRenewing(false), [wallet.hyperliquid, wallet.hyperliquidPending]);
   const signHint = canSign ? undefined : wallet.kind === "watch_only" ? "Watch-only wallet can't sign" : "Connect a wallet first";
 
   return (
@@ -63,6 +72,52 @@ export function VenuesSection() {
       <SettingRow icon={IconCash} title="Phoenix funds" description="USDC or SOL collateral for Phoenix perps">
         <FundsButtons venue="phoenix" />
       </SettingRow>
+      <PhoenixFeeRow />
+      <SettingRow
+        icon={IconKey}
+        title="Hyperliquid API wallet"
+        description={
+          wallet.hyperliquid ? (
+            <>
+              Linked · {shortKey(wallet.hyperliquid)}
+              <HyperliquidApproval key={`${wallet.hyperliquid} ${wallet.hyperliquidPending}`} />
+            </>
+          ) : (
+            "Trades your Hyperliquid account with a key that can't withdraw"
+          )
+        }
+        isStacked={isSettingUp}
+      >
+        {isSettingUp ? (
+          <HyperliquidKey />
+        ) : (
+          <span className="flex gap-2">
+            <Button variant="secondary" size="sm" onClick={() => setRenewing(true)}>
+              Replace key
+            </Button>
+            <Button variant="secondary" size="sm" onClick={unlinkHyperliquid}>
+              Unlink
+            </Button>
+          </span>
+        )}
+      </SettingRow>
+      {wallet.hyperliquid && (
+        <SettingRow
+          icon={IconCash}
+          title="Hyperliquid funds"
+          description="Deposits and withdrawals need the wallet you use on Hyperliquid, which Desk never holds. Balances update when you come back."
+        >
+          <span className="flex gap-2">
+            <Button variant="secondary" size="sm" onClick={openHyperliquidFunds}>
+              Deposit or withdraw <IconExternalLink aria-hidden />
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => void refreshHyperliquid()}>
+              Refresh
+            </Button>
+          </span>
+        </SettingRow>
+      )}
+      <AutoCancelRow />
       <SettingRow
         icon={IconWorld}
         title="Jupiter Predict region"
@@ -70,6 +125,20 @@ export function VenuesSection() {
       />
     </>
   );
+}
+
+/** Asks once whether the linked API wallet still works, and until when. */
+function HyperliquidApproval() {
+  const [check, setCheck] = useState<HyperliquidCheck>();
+  useEffect(() => {
+    // a key waiting for approval is HyperliquidKey's to check
+    if (useAccount.getState().wallet.hyperliquidPending) return;
+    // unreachable venue: say nothing rather than guess
+    source.hyperliquidCheck().then(setCheck, () => {});
+  }, []);
+  if (check?.state === "linked" && check.expiresAt) return ` · approved until ${new Date(check.expiresAt).toLocaleDateString()}`;
+  if (check?.state === "expired") return <span role="alert" className="text-warn"> · Its approval expired or was removed. Replace the key to keep trading.</span>;
+  return null;
 }
 
 function VenueStatusRow({ account, isGeoBlocked }: { account: VenueAccount; isGeoBlocked: boolean }) {

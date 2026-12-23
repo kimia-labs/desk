@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import type { Candle, Desk, LaunchEvent, Market, StreamEvent, Sub, Venue, VenueAccount } from "@/model";
 import { initSource, source, type DataSourceKind } from "@/data/source";
-import { refreshWalletBalances, setWallet, useAccount } from "@/store/account";
+import { refreshWalletBalances, refreshWalletTokens, setWallet, useAccount } from "@/store/account";
 import { LAUNCHES_KEPT, STALE_AFTER_MS, TRADES_KEPT, VENUES, marketById, putSpotMarket, useMarket, type Feed } from "@/store/market";
 import { putPair } from "@/store/pairs";
 
@@ -11,6 +11,8 @@ const FLUSH_MS = 50;
 const NEWS_POLL_MS = 30_000;
 /** Wallet SOL/USDC: one RPC call each; fund moves refresh it immediately too. */
 const WALLET_POLL_MS = 30_000;
+/** The rest of the wallet: a few calls each. */
+const TOKENS_POLL_MS = 60_000;
 const SUBS_DEBOUNCE_MS = 100;
 /** feed.updatedAt only needs ~1s resolution (staleness is 10s); avoids a re-render per tick */
 const FEED_TOUCH_MS = 1000;
@@ -87,7 +89,7 @@ let flushTimer: ReturnType<typeof setTimeout> | undefined;
 /** Desk that arrived before the wallet was known; applied once load() sets the wallet. */
 let heldDesk: Desk | null = null;
 
-function enqueue(e: StreamEvent) {
+export function enqueue(e: StreamEvent) {
   // candles go straight to the chart; they never touch the store
   if (e.type === "candle") return emitCandle(e.data.marketId, e.data.interval, e.data.candle);
   if (e.type === "pair") return putPair(e.data);
@@ -113,11 +115,13 @@ function flush() {
   const events = queue.drain();
   const now = Date.now();
   const m = useMarket.getState();
-  const tickers = { ...m.tickers };
-  const books = { ...m.books };
-  const trades = { ...m.trades };
-  const liquidations = { ...m.liquidations };
-  const poolStats = { ...m.poolStats };
+  // copied only when this flush holds such events: an unchanged map keeps its identity, so its readers don't re-run
+  const has = (type: StreamEvent["type"]) => events.some((e) => e.type === type);
+  const tickers = has("ticker") ? { ...m.tickers } : m.tickers;
+  const books = has("book") ? { ...m.books } : m.books;
+  const trades = has("trades") ? { ...m.trades } : m.trades;
+  const poolStats = has("pool_stats") ? { ...m.poolStats } : m.poolStats;
+  let liquidations = m.liquidations;
   const launched: LaunchEvent[] = [];
   let feeds = m.feeds;
   let desk = heldDesk ?? useAccount.getState().desk;
@@ -147,7 +151,7 @@ function flush() {
       const newest = [...fresh].reverse();
       trades[marketId] = [...newest, ...(trades[marketId] ?? [])].slice(0, TRADES_KEPT);
       const liqs = newest.filter((t) => t.liquidation);
-      if (liqs.length) liquidations[marketId] = [...liqs, ...(liquidations[marketId] ?? [])].slice(0, TRADES_KEPT);
+      if (liqs.length) liquidations = { ...liquidations, [marketId]: [...liqs, ...(liquidations[marketId] ?? [])].slice(0, TRADES_KEPT) };
       heard(venueOf(marketId), true);
     } else if (e.type === "status") {
       if (e.data.status === "disconnected") touch(e.data.venue, { status: "error" });
@@ -245,6 +249,8 @@ export function loadSpot(mint: string): Promise<Market> {
       .tokenOverview(mint)
       .then(({ market }) => {
         putSpotMarket(market);
+        // solana has no startup snapshot: its first answer is what makes the feed live
+        useMarket.setState((s) => (s.feeds.solana.status === "live" ? s : { feeds: { ...s.feeds, solana: { status: "live", updatedAt: Date.now() } } }));
         return market;
       })
       .finally(() => spotLoads.delete(mint));
@@ -302,12 +308,16 @@ export async function startData(kind: DataSourceKind, serverUrl?: string): Promi
     }
     const now = Date.now();
     useMarket.setState((s) => ({
-      markets: markets.length ? markets : s.markets,
+      // the snapshot covers trading venues only: spot tokens and the solana feed stay as they are
+      markets: markets.length ? [...markets, ...s.markets.filter((m) => m.venue === "solana")] : s.markets,
       events: events.length ? events : s.events,
       tickers: { ...Object.fromEntries(tickerSets.flatMap((t) => t ?? []).map((t) => [t.marketId, t])), ...s.tickers },
-      feeds: Object.fromEntries(
-        VENUES.map((v, i) => [v, s.feeds[v].status === "live" ? s.feeds[v] : { status: tickerSets[i] ? "live" : "error", updatedAt: now }]),
-      ) as typeof s.feeds,
+      feeds: {
+        ...s.feeds,
+        ...Object.fromEntries(
+          VENUES.map((v, i) => [v, s.feeds[v].status === "live" ? s.feeds[v] : { status: tickerSets[i] ? "live" : "error", updatedAt: now }]),
+        ),
+      },
       ready: true,
     }));
     return markets.length > 0 && tickerSets.every(Boolean) && wallet !== null;
@@ -332,9 +342,11 @@ export async function startData(kind: DataSourceKind, serverUrl?: string): Promi
   void loadNews();
   const newsTimer = setInterval(loadNews, NEWS_POLL_MS);
   const walletTimer = setInterval(() => void refreshWalletBalances(), WALLET_POLL_MS);
+  const tokensTimer = setInterval(() => void refreshWalletTokens(), TOKENS_POLL_MS);
   return () => {
     stopped = true;
     clearInterval(walletTimer);
+    clearInterval(tokensTimer);
     clearTimeout(retryTimer);
     clearInterval(watchdog);
     close();

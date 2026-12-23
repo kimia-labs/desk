@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { toast } from "sonner";
-import { IconCopy, IconDownload, IconKey, IconLogout, IconPlugConnected, IconTrash, IconWallet } from "@tabler/icons-react";
+import { IconCopy, IconDownload, IconLogout, IconPlugConnected, IconTrash, IconWallet } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { shortKey } from "@/lib/format";
 import type { WalletStorage } from "@/model";
@@ -9,6 +9,7 @@ import { WalletSetup } from "@/overlays/WalletSetup";
 import { SettingRow } from "@/overlays/settings/SettingRow";
 import { disconnectWallet, exportSecret, reconnectWallet, removeWallet } from "@/overlays/settings/walletActions";
 import { RemoveWalletDialog } from "@/overlays/settings/sections/RemoveWalletDialog";
+import { WalletList } from "@/overlays/settings/sections/WalletList";
 import { SecretDialog } from "@/overlays/settings/sections/SecretDialog";
 
 const STORAGE_LABEL: Record<WalletStorage, string> = {
@@ -16,7 +17,17 @@ const STORAGE_LABEL: Record<WalletStorage, string> = {
   keychain: "Stored in macOS Keychain",
 };
 
+/** The wallet in use, then every wallet on this Mac. */
 export function WalletSection() {
+  return (
+    <>
+      <CurrentWallet />
+      <WalletList />
+    </>
+  );
+}
+
+function CurrentWallet() {
   const wallet = useAccount((s) => s.wallet);
   const walletLoaded = useAccount((s) => s.walletLoaded);
   if (!walletLoaded) {
@@ -87,13 +98,13 @@ function SavedWallet({ pubkey, hasKey }: { pubkey: string; hasKey: boolean }) {
       <SettingRow icon={IconPlugConnected} title="Saved wallet" description={`${shortKey(pubkey)} is still on this Mac. Reconnect to use it again.`}>
         <Button size="sm" onClick={reconnect}>Reconnect {shortKey(pubkey)}</Button>
       </SettingRow>
-      <SettingRow icon={IconKey} title="New wallet" description="To create or import a different wallet, remove the saved one first." />
       <RemoveRow removal={removal} canExport={hasKey} />
     </>
   );
 }
 
 function RemoveRow({ removal, canExport }: { removal: ReturnType<typeof useWalletRemoval>; canExport: boolean }) {
+  const needsBackup = useAccount((s) => s.wallet.wallets.some((w) => w.active && w.needsBackup));
   return (
     <>
       <SettingRow icon={IconTrash} title="Remove wallet" description="Deletes the key from this Mac forever">
@@ -103,6 +114,7 @@ function RemoveRow({ removal, canExport }: { removal: ReturnType<typeof useWalle
         open={removal.isConfirming}
         onOpenChange={removal.setConfirming}
         canExport={canExport}
+        needsBackup={needsBackup}
         onExport={() => void removal.exportKey()}
         onRemove={() => void removal.remove()}
       />

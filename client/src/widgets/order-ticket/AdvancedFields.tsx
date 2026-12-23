@@ -1,12 +1,13 @@
 import type { Shape } from "@/gen";
 import { formatNumber } from "@/lib/format";
 import type { Rung } from "@/lib/trading";
+import type { Venue } from "@/model";
 import { CheckField, NumberField, Segmented } from "./fields";
-import { RANGE_PRESETS_PCT, type AdvancedDraft, type ClickSide, type TicketType } from "./orderTypes";
+import { RANGE_PRESETS_PCT, hasVenueTwap, isVenueTwap, type AdvancedDraft, type ClickSide, type TicketType } from "./orderTypes";
 import { PCT_DECIMALS } from "./TpslSection";
 
 type Patch = (patch: Partial<AdvancedDraft>) => void;
-type Props = { id: string; type: TicketType; draft: AdvancedDraft; onChange: Patch; /** tick decimals */ priceDecimals: number };
+type Props = { id: string; type: TicketType; venue: Venue; draft: AdvancedDraft; onChange: Patch; /** tick decimals */ priceDecimals: number };
 
 const COUNT_DECIMALS = 0;
 const SKEW_DECIMALS = 2;
@@ -24,6 +25,10 @@ const CLICK_SIDES: { value: ClickSide; label: string }[] = [
 const FALLBACKS = [
   { value: "market", label: "Then market" },
   { value: "add_to_next", label: "Add to next" },
+];
+const RUN_BY: { value: AdvancedDraft["runBy"]; label: string }[] = [
+  { value: "desk", label: "Run by Desk" },
+  { value: "venue", label: "Run by Hyperliquid" },
 ];
 const MAX_PREVIEW_RUNGS = 50;
 
@@ -92,9 +97,29 @@ function ChaseFields(p: Props) {
 }
 
 function ScheduleFields(p: Props) {
-  const { id, type, draft, onChange } = p;
+  const { id, type, draft, onChange, venue } = p;
+  const runBy = type === "twap" && hasVenueTwap(venue) && (
+    <>
+      <Segmented label="Who runs the TWAP" value={draft.runBy} onChange={(v) => onChange({ runBy: v as AdvancedDraft["runBy"] })} items={RUN_BY} />
+      <p className="text-[11px] text-muted-foreground">
+        {draft.runBy === "venue" ? "Hyperliquid keeps it running when Desk is closed or locked." : "Desk must stay open and unlocked, or it waits."}
+      </p>
+    </>
+  );
+  if (isVenueTwap(type, draft, venue)) {
+    return (
+      <div className="flex flex-col gap-2">
+        {runBy}
+        <div className="grid grid-cols-2 items-end gap-2">
+          <NumberField id={`${id}-minutes`} label="Duration" decimals={COUNT_DECIMALS} value={draft.minutes} onChange={(minutes) => onChange({ minutes })} suffix="min" />
+          <CheckField id={`${id}-irregular`} label="Uneven timing" checked={draft.irregular} onChange={(irregular) => onChange({ irregular })} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col gap-2">
+      {runBy}
       <div className="grid grid-cols-2 gap-2">
         <NumberField id={`${id}-lots`} label="Slices" decimals={COUNT_DECIMALS} value={draft.lots} onChange={(lots) => onChange({ lots })} />
         <NumberField id={`${id}-minutes`} label="Duration" value={draft.minutes} onChange={(minutes) => onChange({ minutes })} suffix="min" />
@@ -136,7 +161,7 @@ function LadderFields({ id, type, draft, onChange, priceDecimals }: Props) {
                 type="button"
                 tabIndex={-1}
                 onClick={() => onChange({ rangePct: String(pct) })}
-                className="h-7 rounded-md bg-background/40 font-mono text-[11px] text-muted-foreground hover:bg-panel-2 hover:text-foreground"
+                className="h-7 rounded-md bg-fill-strong tabular-nums text-[11px] font-medium text-foreground transition-opacity hover:opacity-80"
               >
                 {pct}%
               </button>
@@ -167,7 +192,7 @@ export function LadderPreview({ rungs, decimals, symbol }: { rungs: Rung[]; deci
   if (rungs.length === 0) return null;
   return (
     <div className="max-h-40 overflow-auto rounded-control bg-background/40 p-2" aria-label="Ladder preview">
-      <table className="w-full font-mono text-[11px] tabular-nums">
+      <table className="w-full tabular-nums text-[11px]">
         <thead className="text-muted-foreground">
           <tr>
             <th className="text-left font-normal">#</th>

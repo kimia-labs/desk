@@ -1,3 +1,6 @@
+import { QuickBuyButton } from "@/components/QuickBuyButton";
+import { QuickBuyRow } from "@/overlays/settings/sections/QuickBuyRow";
+import { TokenIcon } from "@/components/TokenIcon";
 import { useEffect, useReducer, useRef } from "react";
 import { toast } from "sonner";
 import { source } from "@/data/source";
@@ -44,13 +47,14 @@ function View({ id }: { id: string }) {
     <>
       <li className="px-3 pt-2 pb-1 text-[11px] text-muted-foreground">{title}</li>
       {rows.map((r) => (
-        <li key={r.pool.baseMint}>
-          <button type="button" disabled={link === "none"} onClick={() => open(r)} className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-panel-2 disabled:cursor-default">
-            <span className="min-w-0 flex-1 truncate font-medium">{r.pool.baseSymbol}</span>
+        <li key={r.pool.baseMint} className="flex items-center pr-2 hover:bg-panel-2">
+          <button type="button" disabled={link === "none"} onClick={() => open(r)} className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left disabled:cursor-default">
+            <span className="min-w-0 flex-1 truncate font-medium"><TokenIcon mint={r.pool.baseMint} symbol={r.pool.baseSymbol} />{r.pool.baseSymbol}</span>
             <span className="rounded bg-panel-2 px-1.5 text-[10px] text-muted-foreground">{r.pool.dex}</span>
-            <span className="w-[7ch] text-right font-mono text-muted-foreground tabular-nums">{r.pool.fdvUsd === undefined ? "" : formatCompactUsd(r.pool.fdvUsd)}</span>
-            <span className="w-[6ch] text-right font-mono tabular-nums">{right(r)}</span>
+            <span className="w-[7ch] text-right tabular-nums text-muted-foreground">{r.pool.fdvUsd === undefined ? "" : formatCompactUsd(r.pool.fdvUsd)}</span>
+            <span className="w-[6ch] text-right tabular-nums">{right(r)}</span>
           </button>
+          <QuickBuyButton mint={r.pool.baseMint} ticker={r.pool.baseSymbol} />
         </li>
       ))}
     </>
@@ -65,7 +69,12 @@ function View({ id }: { id: string }) {
 }
 
 function Settings(_: { config: Config; onChange: (c: Config) => void }) {
-  return <p className="text-[12px] text-muted-foreground">Launchpad tokens with FDV ≥ $30k. Row click opens the token in the linked group.</p>;
+  return (
+    <>
+      <p className="text-[12px] text-muted-foreground">Launchpad tokens with FDV ≥ $30k. Row click opens the token in the linked group.</p>
+      <QuickBuyRow isStacked />
+    </>
+  );
 }
 
 const graduationRadar: WidgetModule<Config> = {

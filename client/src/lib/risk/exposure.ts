@@ -3,10 +3,11 @@ import type { Desk, LpPosition, MarketRef, PoolInfo, WalletHoldings } from "@/mo
 /** Signed USD delta of one asset; `market` picks the return series (spot and LP legs: `solana` + mint). */
 export type Exposure = { market: MarketRef; usd: number; label?: string };
 
+export const USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 export const SOL_MINT = "So11111111111111111111111111111111111111112";
 /** USDC, USDT, PYUSD: r = 0 on every date. */
 export const STABLE_MINTS = new Set([
-  "EPjFWdd5AufqSSqeM2qACyxTv7AWX2rdbVEjNxZr6TRq",
+  USDC_MINT,
   "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
   "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo",
 ]);

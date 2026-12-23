@@ -3,19 +3,21 @@
 //! - Instructions come from the pinned `phoenix-rise` SDK (`ix` + `events`); prices/sizes are
 //!   converted Decimal -> ticks/lots here, never through the SDK's f64 tickets.
 //! - REST is rate-limited (~2 rps default) and only used for bootstrap/reconcile; live data is WS.
-//! - Txs: v0, compute budget from simulation ×1.2, priority fee from Helius
-//!   `getPriorityFeeEstimate` (fallback `getRecentPrioritizationFees` p75), capped.
+//! - Txs: v0, compute budget from simulation ×1.2, priority fee ([`Priority`]) from Helius
+//!   `getPriorityFeeEstimate` (fallback `getRecentPrioritizationFees`), capped.
 //! - `venue_order_id` = "{price_ticks}:{order_sequence_number}".
-//! - Cross-margin subaccount 0 of trader PDA index 0 only (the only activatable one while gated).
+//! - Trader PDA index 0 only (the only activatable one while gated): subaccount 0 is cross margin,
+//!   1 to 100 hold one isolated position each ([`isolated`]).
 
 pub mod auth;
+mod isolated;
 pub mod journal;
 pub mod rest;
 pub mod tx;
 pub mod units;
 pub mod ws;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,9 +25,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use desk_model::{
-    Book, Candle, Error, Event, Fill, FundingRate, Market, OrderKind, OrderRequest, OrderResult,
-    OrderSide, Pubkey, Result, Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Venue,
-    VenueAccount, VenueId,
+    Book, Candle, Decimal, Error, Event, Fill, FillHistory, FundingPayment, FundingRate,
+    MarginMode, Market, OpenOrder, OrderKind, OrderRequest, OrderResult, OrderSide, Pubkey, Result,
+    Side, SignPurpose, Signer, Subscription, Ticker, TpSl, Transfer, Venue, VenueAccount, VenueId,
 };
 use phoenix_rise::ix::prelude::Direction;
 use serde_json::json;
@@ -34,7 +36,7 @@ use solana_pubkey::Pubkey as SPubkey;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::rest::{ApiBook, ApiCandle, ApiMarket, ExchangeKeys, Http, TraderStateResponse};
-use crate::tx::{Keys, Landed, Rpc};
+use crate::tx::{Keys, Landed, Rpc, Trader};
 use crate::units::{Units, reject};
 
 #[derive(Debug, Clone)]
@@ -45,8 +47,6 @@ pub struct Config {
     pub rpc_url: String,
     /// REST requests per second (anonymous budget is ~2–4 per IP).
     pub rest_rps: f64,
-    /// Max priority fee, µlamports per CU.
-    pub priority_fee_cap: u64,
     /// After this, an unconfirmed order returns `Error::Unknown`.
     pub confirm_timeout: Duration,
     /// Market/IOC orders carry `last_valid_slot = current slot + this` (~60 s at 150).
@@ -62,12 +62,52 @@ impl Default for Config {
             ws_url: "wss://perp-api.phoenix.trade/v1/ws".into(),
             rpc_url: "https://api.mainnet-beta.solana.com".into(),
             rest_rps: 2.0,
-            priority_fee_cap: 200_000,
             confirm_timeout: Duration::from_secs(60),
             order_slot_window: 150,
             state_dir: None,
         }
     }
+}
+
+/// How much an order pays Solana to land sooner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Priority {
+    /// Helius' name for it, and the percentile of recent fees where Helius isn't there.
+    pub(crate) fn level(self) -> (&'static str, usize) {
+        match self {
+            Self::Low => ("Medium", 50),
+            Self::Normal => ("High", 75),
+            Self::High => ("VeryHigh", 95),
+        }
+    }
+
+    /// Most it pays, µlamports per CU.
+    pub fn cap(self) -> u64 {
+        match self {
+            Self::Low => 50_000,
+            Self::Normal => 200_000,
+            Self::High => 1_000_000,
+        }
+    }
+}
+
+/// Older than this, a market order reads the book itself.
+const TOP_FRESH: Duration = Duration::from_secs(2);
+
+/// Best prices in ticks, as of `slot`.
+#[derive(Clone, Copy)]
+pub(crate) struct Top {
+    pub bid: Option<u64>,
+    pub ask: Option<u64>,
+    pub slot: u64,
+    pub at: std::time::Instant,
 }
 
 struct Meta {
@@ -84,10 +124,17 @@ const RECONCILE_SCAN: usize = 50;
 /// Most a first TP/SL may take in SOL beyond fees: conditional-orders account rent (~0.008).
 const MAX_CONDITIONAL_ACCOUNT_LAMPORTS: u64 = 20_000_000;
 
-/// ponytail: cancel_all ixs per tx not measured against CU/account limits; 4 is conservative.
-const MAX_CANCEL_ALL_PER_TX: usize = 4;
+/// ponytail: cancels per tx not measured against CU/account limits; 4 markets and 16 orders are
+/// conservative.
+const MAX_CANCEL_MARKETS_PER_TX: usize = 4;
+const MAX_CANCELS_PER_TX: usize = 16;
 
 const FILLS_PAGE: u32 = 100;
+/// 20 000 fills.
+const FILLS_MAX_PAGES: usize = 200;
+/// Funding and collateral history: rows per page, pages per call.
+const HISTORY_PAGE: u32 = 1_000;
+const HISTORY_MAX_PAGES: usize = 50;
 
 pub struct Phoenix {
     pub cfg: Config,
@@ -96,6 +143,10 @@ pub struct Phoenix {
     pub auth: auth::Auth,
     meta: Mutex<Option<Arc<Meta>>>,
     journal: journal::Journal,
+    isolated: isolated::Isolated,
+    priority: std::sync::RwLock<Priority>,
+    /// Best prices from the stream, so a market order needs no read before it is built.
+    tops: std::sync::Mutex<HashMap<String, Top>>,
     /// Stats feed has no 24h high/low; filled from 1h candles.
     pub(crate) hilo: desk_model::HiLoCache,
 }
@@ -107,7 +158,66 @@ pub struct RegisterTx {
     pub last_valid: u64,
 }
 
+fn has_exits(r: &OrderRequest) -> bool {
+    r.take_profit.is_some() || r.stop_loss.is_some()
+}
+
 impl Phoenix {
+    /// Rows of an account history (newest first) at or after `since`. `parse` gives each row's
+    /// time and what to keep of it.
+    async fn history<R: serde::de::DeserializeOwned, T>(
+        &self,
+        path: &str,
+        since: i64,
+        parse: impl Fn(&R) -> Result<(i64, Option<T>)>,
+    ) -> Result<Vec<T>> {
+        let first = format!("{path}?limit={HISTORY_PAGE}");
+        match self.pages(&first, HISTORY_MAX_PAGES, since, parse).await? {
+            (rows, None) => Ok(rows),
+            // half a history would be a wrong total
+            _ => Err(Error::too_long(path)),
+        }
+    }
+
+    /// Second: the oldest row read, when there was more than `max_pages`.
+    async fn pages<R: serde::de::DeserializeOwned, T>(
+        &self,
+        first: &str,
+        max_pages: usize,
+        since: i64,
+        parse: impl Fn(&R) -> Result<(i64, Option<T>)>,
+    ) -> Result<(Vec<T>, Option<i64>)> {
+        let mut out = vec![];
+        let mut reached = None;
+        let mut cursor = String::new();
+        for _ in 0..max_pages {
+            let url = format!("{first}{cursor}");
+            let page: rest::HistoryPage<R> = match self.http.get(&url).await {
+                Err(Error::Http { status: 404, .. }) => return Err(Error::NotOnboarded),
+                r => r?,
+            };
+            for row in &page.data {
+                let (at, keep) = parse(row)?;
+                if at < since {
+                    return Ok((out, None));
+                }
+                // rows that aren't kept have no time
+                reached = (at != i64::MAX).then_some(at).or(reached);
+                out.extend(keep);
+            }
+            match page.next_cursor {
+                Some(next) if page.has_more => {
+                    // base64: `=`, `+` and `/` mean something else in a query
+                    let next = next.replace('+', "%2B").replace('/', "%2F");
+                    // not `nextCursor`: funding-history ignores that and answers page 1 again
+                    cursor = format!("&cursor={}", next.replace('=', "%3D"));
+                }
+                _ => return Ok((out, None)),
+            }
+        }
+        Ok((out, reached.or(Some(i64::MAX - 1))))
+    }
+
     pub fn new(cfg: Config) -> Self {
         Self {
             http: Http::new(&cfg.api_url, cfg.rest_rps),
@@ -115,9 +225,46 @@ impl Phoenix {
             auth: auth::Auth::default(),
             meta: Mutex::new(None),
             hilo: Default::default(),
+            priority: Default::default(),
+            tops: Default::default(),
             journal: journal::Journal::open(cfg.state_dir.as_deref()),
+            isolated: isolated::Isolated::open(cfg.state_dir.as_deref()),
             cfg,
         }
+    }
+
+    pub fn set_priority(&self, p: Priority) {
+        *self.priority.write().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    fn priority(&self) -> Priority {
+        *self.priority.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn tops(&self) -> std::sync::MutexGuard<'_, HashMap<String, Top>> {
+        self.tops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Best price against `side`, and the slot it was seen at.
+    async fn best_against(
+        &self,
+        symbol: &str,
+        side: OrderSide,
+        u: &Units,
+    ) -> Result<(Option<u64>, u64)> {
+        let top = self.tops().get(symbol).copied();
+        if let Some(t) = top.filter(|t| t.at.elapsed() < TOP_FRESH) {
+            let best = if side == OrderSide::Buy { t.ask } else { t.bid };
+            return Ok((best, t.slot));
+        }
+        let (b, slot) = tokio::try_join!(self.book(symbol), self.rpc.slot())?;
+        let levels = if side == OrderSide::Buy {
+            &b.asks
+        } else {
+            &b.bids
+        };
+        let best = levels.first().and_then(|l| u.f64_to_ticks(l.price));
+        Ok((best, slot))
     }
 
     async fn load_meta(&self) -> Result<Arc<Meta>> {
@@ -200,15 +347,21 @@ impl Phoenix {
         Ok(self.meta().await?.keys.clone())
     }
 
-    pub(crate) async fn fetch_account(&self, owner: &Pubkey) -> Result<VenueAccount> {
-        let st: TraderStateResponse = match self
+    async fn trader_state(&self, owner: &Pubkey) -> Result<TraderStateResponse> {
+        let st = match self
             .http
             .get(&format!("/v1/trader/state/{owner}?traderPdaIndex=0"))
             .await
         {
-            Err(Error::Http { status: 404, .. }) => return Err(Error::NotOnboarded),
-            r => r?,
-        };
+            Err(Error::Http { status: 404, .. }) => Err(Error::NotOnboarded),
+            r => r,
+        }?;
+        self.isolated.note(owner, &st);
+        Ok(st)
+    }
+
+    pub(crate) async fn fetch_account(&self, owner: &Pubkey) -> Result<VenueAccount> {
+        let st = self.trader_state(owner).await?;
         let meta = self.meta().await?;
         let units = meta
             .markets
@@ -230,9 +383,10 @@ impl Phoenix {
     ) -> Result<(String, Landed)> {
         let pk = signer.pubkey();
         let payer = tx::spk(&pk);
-        let (units, fee) = self.simulate(ixs, &pk).await?;
-        // Fresh blockhash after simulation so the signed tx has the full ~60–90 s window.
-        let (bh, last_valid) = self.rpc.latest_blockhash().await?;
+        // Side by side: the blockhash is only the simulation's time old when it is signed.
+        let (simulated, blockhash) =
+            tokio::join!(self.simulate(ixs, &pk), self.rpc.latest_blockhash());
+        let ((units, fee), (bh, last_valid)) = (simulated?, blockhash?);
         let full = tx::with_budget(tx::cu_limit(units), fee, ixs);
         let m = tx::compile(&payer, &full, bh)?;
         let (wire, sig) = tx::sign_message(&m, signer, purpose).await?;
@@ -265,41 +419,24 @@ impl Phoenix {
         self.simulate(&ixs, authority).await.map(|(cu, _)| cu)
     }
 
-    async fn conditional_orders(&self, authority: &SPubkey) -> Result<Option<Vec<u8>>> {
+    async fn conditional_orders(&self, trader: Trader) -> Result<Option<Vec<u8>>> {
         self.rpc
-            .account_data(&tx::conditional_orders_address(authority)?)
+            .account_data(&tx::conditional_orders_address(trader)?)
             .await
     }
 
-    /// Prepends the one-time conditional-orders account (rent) and bounds what the tx may
-    /// take from the wallet before any Touch ID.
-    async fn with_new_conditional_account(
+    /// Bounds what a transaction that opens accounts may take from the wallet, before any
+    /// Touch ID.
+    async fn check_rent(
         &self,
-        mut ixs: Vec<Instruction>,
+        ixs: &[Instruction],
         authority: SPubkey,
-    ) -> Result<Vec<Instruction>> {
-        ixs.insert(0, tx::create_conditional_orders_ix(authority)?);
-        let probe = tx::with_budget(tx::MAX_CU, 0, &ixs);
+        max_lamports: u64,
+    ) -> Result<()> {
+        let probe = tx::with_budget(tx::MAX_CU, 0, ixs);
         let m = tx::compile(&authority, &probe, solana_hash::Hash::default())?;
-        self.check_cost(
-            &m,
-            &authority,
-            MAX_CONDITIONAL_ACCOUNT_LAMPORTS,
-            "tpsl_unsafe",
-        )
-        .await?;
-        Ok(ixs)
-    }
-
-    async fn ensure_conditional_account(
-        &self,
-        ixs: Vec<Instruction>,
-        authority: SPubkey,
-    ) -> Result<Vec<Instruction>> {
-        match self.conditional_orders(&authority).await? {
-            Some(_) => Ok(ixs),
-            None => self.with_new_conditional_account(ixs, authority).await,
-        }
+        self.check_cost(&m, &authority, max_lamports, "rent_unsafe")
+            .await
     }
 
     async fn submit_trade(&self, ixs: &[Instruction], signer: &dyn Signer) -> Result<()> {
@@ -314,41 +451,81 @@ impl Phoenix {
     async fn tpsl_cancel_ixs(
         &self,
         m: &ApiMarket,
-        authority: SPubkey,
+        trader: Trader,
         direction: Direction,
     ) -> Result<Vec<Instruction>> {
         let none = || reject("not_found", format!("no TP/SL on {}", m.symbol));
-        let data = self
-            .conditional_orders(&authority)
-            .await?
-            .ok_or_else(none)?;
-        let ixs = self
-            .leg_cancel_ixs(m, authority, &data, &[direction])
-            .await?;
+        let data = self.conditional_orders(trader).await?.ok_or_else(none)?;
+        let legs = tx::active_legs(&data, tx::asset_id(m)?, &[direction])?;
+        let ixs = self.leg_cancel_ixs(m, trader, &legs).await?;
         if ixs.is_empty() {
             return Err(none());
         }
         Ok(ixs)
     }
 
-    /// Cancel ixs for every active leg on `m` in `directions`. Phoenix builds them from the
+    /// The exits that came with an order hang on it. The SDK shows the venue re-checks them once
+    /// the order is gone, not that they outlive it, so what guards its filled part moves to the
+    /// position in the same tx as the cancel. Empty when there is nothing to keep.
+    async fn kept_exit_ixs(
+        &self,
+        m: &ApiMarket,
+        keys: &Keys,
+        owner: &Pubkey,
+        trader: Trader,
+        venue_order_id: &str,
+    ) -> Result<Vec<Instruction>> {
+        let Some(data) = self.conditional_orders(trader).await? else {
+            return Ok(vec![]);
+        };
+        // no asset id: Desk refused TP/SL on it, so there are none
+        let Ok(asset) = tx::asset_id(m) else {
+            return Ok(vec![]);
+        };
+        let Some(own) = tx::attached_legs(&data, asset, venue_order_id)? else {
+            return Ok(vec![]);
+        };
+        let state = self.trader_state(owner).await?;
+        let known = rest::fill_of(&state, trader.index, &m.symbol, venue_order_id);
+        // closed since
+        let guards_short = own.legs.iter().any(|l| l.buys);
+        if known
+            .is_some_and(|(filled, held)| filled > 0 && (held == 0 || (held < 0) != guards_short))
+        {
+            return Ok(vec![]);
+        }
+        let (filled, held) = known.unwrap_or((own.fillable, i64::MAX));
+        let filled = filled.max(own.fillable);
+        if filled == 0 {
+            return Ok(vec![]);
+        }
+        // all of the position covers fills that land before the cancel, too
+        // shortcut: next to an older position such a late fill stays open; the size is the read one
+        let lots = (held.unsigned_abs() > filled).then_some(filled);
+        let mut ixs = vec![tx::position_tpsl_ix(m, keys, trader, own.pair, lots)?];
+        ixs.extend(self.leg_cancel_ixs(m, trader, &own.legs).await?);
+        Ok(ixs)
+    }
+
+    /// Cancel ixs for `legs` on `m`. Phoenix builds them from the
     /// direction (as its SDK examples do), so we never encode the on-chain leg flags ourselves.
     async fn leg_cancel_ixs(
         &self,
         m: &ApiMarket,
-        authority: SPubkey,
-        conditional_orders: &[u8],
-        directions: &[Direction],
+        trader: Trader,
+        legs: &[tx::ActiveLeg],
     ) -> Result<Vec<Instruction>> {
         let mut ixs = Vec::new();
-        for leg in tx::active_legs(conditional_orders, tx::asset_id(m)?, directions)? {
+        for leg in legs {
             let built: Vec<tx::ApiIx> = self
                 .http
                 .post(
                     "/v1/ix/cancel-conditional-order",
                     &json!({
-                        "authority": authority.to_string(),
+                        "authority": trader.authority.to_string(),
                         "traderPdaIndex": 0,
+                        "traderSubaccountIndex": trader.index,
+                        "isIsolated": trader.index > 0,
                         "symbol": m.symbol,
                         "conditionalOrderIndex": leg.index,
                         "executionDirection": tx::execution_direction(leg.direction),
@@ -367,34 +544,31 @@ impl Phoenix {
     /// `last_valid_slot` so a late-landing tx can't fill at a stale price.
     async fn build_order(&self, req: &OrderRequest, authority: &Pubkey) -> Result<tx::OrderPlan> {
         let (m, keys) = self.market(&req.symbol).await?;
-        let (ref_ticks, taking) = match req.kind {
-            OrderKind::Market { .. } => {
-                let b = self.book(&req.symbol).await?;
-                let side = if req.side == OrderSide::Buy {
-                    &b.asks
-                } else {
-                    &b.bids
-                };
-                (
-                    side.first().and_then(|l| m.units().f64_to_ticks(l.price)),
-                    true,
-                )
-            }
-            OrderKind::Limit { tif, .. } => (None, tif == desk_model::TimeInForce::Ioc),
-            OrderKind::Stop { .. } => (None, false),
+        let window = self.cfg.order_slot_window;
+        let price = async {
+            Ok(match req.kind {
+                OrderKind::Market { .. } => {
+                    let (best, slot) = self.best_against(&req.symbol, req.side, &m.units()).await?;
+                    (best, Some(slot + window))
+                }
+                OrderKind::Limit {
+                    tif: desk_model::TimeInForce::Ioc,
+                    ..
+                } => (None, Some(self.rpc.slot().await? + window)),
+                OrderKind::Limit { .. } | OrderKind::Stop { .. } => (None, None),
+            })
         };
-        let last_valid_slot = match taking {
-            true => Some(self.rpc.slot().await? + self.cfg.order_slot_window),
-            false => None,
+        let ((ref_ticks, last_valid_slot), seat) =
+            tokio::try_join!(price, self.seat(&m, authority))?;
+        let trader = Trader {
+            authority: tx::spk(authority),
+            index: seat.as_ref().map_or(0, |(s, _)| s.index),
         };
-        tx::order_ix(
-            req,
-            &m,
-            &keys,
-            tx::spk(authority),
-            ref_ticks,
-            last_valid_slot,
-        )
+        let mut plan = tx::order_ix(req, &m, &keys, trader, ref_ticks, last_valid_slot)?;
+        if let Some(seat) = seat {
+            self.surround(req, &m, &keys, authority, seat, &mut plan)?;
+        }
+        Ok(plan)
     }
 
     /// Claims the id atomically (a concurrent duplicate is rejected before anything is built),
@@ -412,19 +586,47 @@ impl Phoenix {
         plan
     }
 
-    /// Every built order in one tx. The journal maps each client id to the tx before it's sent.
+    /// Every built order in one tx, all from one account. `data`: its conditional orders account.
+    /// The journal maps each client id to the tx before it's sent.
+    /// `first` runs before them.
     async fn send_packed(
         &self,
+        first: Vec<Instruction>,
         built: &[(&OrderRequest, &tx::OrderPlan)],
+        data: Option<Vec<u8>>,
         signer: &dyn Signer,
     ) -> Result<String> {
-        let mut ixs: Vec<Instruction> = built.iter().flat_map(|(_, p)| p.ixs()).collect();
-        if built
-            .iter()
-            .any(|(r, _)| r.take_profit.is_some() || r.stop_loss.is_some())
+        let mut ixs = first;
+        let mut rent = 0;
+        let mut replaced = BTreeSet::new();
+        for (_, p) in built {
+            ixs.extend(p.before.clone());
+            if p.opens_child {
+                rent += isolated::MAX_CHILD_LAMPORTS;
+            }
+        }
+        if data.is_none()
+            && let Some((_, p)) = built.iter().find(|(r, _)| has_exits(r))
         {
-            ixs = self
-                .ensure_conditional_account(ixs, tx::spk(&signer.pubkey()))
+            ixs.push(tx::create_conditional_orders_ix(p.trader)?);
+            rent += MAX_CONDITIONAL_ACCOUNT_LAMPORTS;
+        }
+        for (r, p) in built {
+            ixs.push(p.ix.clone());
+            // after the fill, so a failed order leaves the old exits in place
+            if p.then.is_some()
+                && let Some(data) = &data
+                && replaced.insert(&r.symbol)
+            {
+                let (m, _) = self.market(&r.symbol).await?;
+                let legs = tx::replaced_legs(r, &m, data)?;
+                ixs.extend(self.leg_cancel_ixs(&m, p.trader, &legs).await?);
+            }
+            ixs.extend(p.then.clone());
+            ixs.extend(p.after.clone());
+        }
+        if rent > 0 {
+            self.check_rent(&ixs, tx::spk(&signer.pubkey()), rent)
                 .await?;
         }
         let (sig, _) = self
@@ -442,6 +644,9 @@ impl Phoenix {
                 },
             )
             .await?;
+        for (r, p) in built.iter().filter(|(_, p)| p.trader.index > 0) {
+            (self.isolated).opened(&signer.pubkey(), &r.symbol, p.trader.index);
+        }
         Ok(sig)
     }
 
@@ -449,13 +654,34 @@ impl Phoenix {
     /// (they land or fail together) is every built order's.
     async fn place_packed(
         &self,
+        first: Vec<Instruction>,
         reqs: &[OrderRequest],
         signer: &dyn Signer,
     ) -> Vec<Result<OrderResult>> {
         let authority = signer.pubkey();
-        let mut plans = Vec::with_capacity(reqs.len());
-        for req in reqs {
-            plans.push(self.claim_and_build(req, &authority).await);
+        let building = async {
+            let mut plans = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                plans.push(self.claim_and_build(req, &authority).await);
+            }
+            plans
+        };
+        let exits = async {
+            match reqs.iter().any(has_exits) {
+                true => self.conditional_orders(tx::spk(&authority).into()).await,
+                false => Ok(None),
+            }
+        };
+        let (plans, mut exits) = tokio::join!(building, exits);
+        // `place_orders` sends isolated orders one by one
+        if let [Ok(p)] = &plans[..]
+            && p.trader.index > 0
+            && has_exits(&reqs[0])
+        {
+            exits = match p.opens_child {
+                true => Ok(None),
+                false => self.conditional_orders(p.trader).await,
+            };
         }
         let built: Vec<(&OrderRequest, &tx::OrderPlan)> = reqs
             .iter()
@@ -464,7 +690,10 @@ impl Phoenix {
             .collect();
         let sent = match built.is_empty() {
             true => Err(Error::Other("no order could be built".into())),
-            false => self.send_packed(&built, signer).await,
+            false => match exits {
+                Ok(data) => self.send_packed(first, &built, data, signer).await,
+                Err(e) => Err(e),
+            },
         };
         let mut out = Vec::with_capacity(reqs.len());
         for (req, plan) in reqs.iter().zip(&plans) {
@@ -485,10 +714,27 @@ impl Phoenix {
 
     /// (units consumed, priority fee) for `ixs` paid by `payer`, unsigned. Read-only.
     pub async fn simulate(&self, ixs: &[Instruction], payer: &Pubkey) -> Result<(u64, u64)> {
-        let fee = self
-            .rpc
-            .priority_fee(&tx::writable_accounts(ixs), self.cfg.priority_fee_cap)
-            .await;
+        let level = self.priority();
+        let writable = tx::writable_accounts(ixs);
+        // The fee changes nothing but what the wallet must hold: try with the most it can be
+        // while the real one is read, and again with the real one if that was too much.
+        let (fee, probed) = tokio::join!(
+            self.rpc.priority_fee(&writable, level),
+            self.probe(ixs, payer, level.cap()),
+        );
+        match probed {
+            Err(Error::Rejected { code, .. })
+                if fee < level.cap()
+                    && (code.starts_with("InsufficientFundsFor")
+                        || code == tx::INSUFFICIENT_SOL) =>
+            {
+                Ok((self.probe(ixs, payer, fee).await?, fee))
+            }
+            r => Ok((r?, fee)),
+        }
+    }
+
+    async fn probe(&self, ixs: &[Instruction], payer: &Pubkey, fee: u64) -> Result<u64> {
         let probe = tx::with_budget(tx::MAX_CU, fee, ixs);
         // Blockhash is replaced by the RPC (replaceRecentBlockhash).
         let m = tx::compile(&tx::spk(payer), &probe, solana_hash::Hash::default())?;
@@ -500,7 +746,7 @@ impl Phoenix {
         if let Some(err) = err {
             return Err(tx::map_sim_error(&err, &logs, &probe));
         }
-        Ok((units.unwrap_or(tx::MAX_CU as u64), fee))
+        Ok(units.unwrap_or(tx::MAX_CU as u64))
     }
 
     /// Fill/rest outcome from the confirmed tx's Phoenix events. getTransaction can lag
@@ -514,12 +760,12 @@ impl Phoenix {
         lots: Option<u64>,
         client_id: &str,
     ) -> Result<OrderResult> {
-        for _ in 0..5 {
+        for wait in [200, 200, 400, 800, 1000, 1000, 1400] {
             match self.rpc.transaction(sig).await {
                 Ok(v) if !v.is_null() => {
                     return self.result_from_tx(&v, sig, symbol, lots, client_id).await;
                 }
-                _ => tokio::time::sleep(Duration::from_secs(1)).await,
+                _ => tokio::time::sleep(Duration::from_millis(wait)).await,
             }
         }
         Err(Error::Unknown(format!(
@@ -761,6 +1007,26 @@ impl Phoenix {
     }
 }
 
+/// Order ids by market, split into txs.
+fn cancel_packs(orders: &[OpenOrder]) -> Vec<BTreeMap<&str, Vec<String>>> {
+    let mut sorted: Vec<_> = orders.iter().collect();
+    sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    let mut packs: Vec<BTreeMap<&str, Vec<String>>> = vec![];
+    for o in sorted {
+        let has_room = packs.last().is_some_and(|p| {
+            p.values().map(Vec::len).sum::<usize>() < MAX_CANCELS_PER_TX
+                && (p.contains_key(o.symbol.as_str()) || p.len() < MAX_CANCEL_MARKETS_PER_TX)
+        });
+        if !has_room {
+            packs.push(BTreeMap::new());
+        }
+        let pack = packs.last_mut().expect("just added");
+        let ids = pack.entry(o.symbol.as_str()).or_default();
+        ids.push(o.venue_order_id.clone());
+    }
+    packs
+}
+
 fn rejected(client_id: &str, sig: &str, msg: &str) -> OrderResult {
     OrderResult {
         client_id: client_id.into(),
@@ -773,16 +1039,20 @@ fn rejected(client_id: &str, sig: &str, msg: &str) -> OrderResult {
     }
 }
 
-/// Places `reqs` in packs of `MAX_ORDERS_PER_TX`. Once the user declines Touch ID no later pack
+/// Places `reqs` in packs of `size`. Once the user declines Touch ID no later pack
 /// is offered: they all fail with that error, so approving a later prompt can't leave a partial
 /// batch.
-async fn in_packs<'a, F, Fut>(reqs: &'a [OrderRequest], mut place: F) -> Vec<Result<OrderResult>>
+async fn in_packs<'a, F, Fut>(
+    reqs: &'a [OrderRequest],
+    size: usize,
+    mut place: F,
+) -> Vec<Result<OrderResult>>
 where
     F: FnMut(&'a [OrderRequest]) -> Fut,
     Fut: std::future::Future<Output = Vec<Result<OrderResult>>>,
 {
     let mut out = Vec::with_capacity(reqs.len());
-    for chunk in reqs.chunks(tx::MAX_ORDERS_PER_TX) {
+    for chunk in reqs.chunks(size) {
         let results = place(chunk).await;
         let declined = results.iter().find_map(|r| match r {
             Err(e @ Error::Signer(_)) => Some(e.clone()),
@@ -801,6 +1071,10 @@ where
 impl Venue for Phoenix {
     fn id(&self) -> VenueId {
         VenueId::Phoenix
+    }
+
+    fn set_rpc(&self, url: &str) {
+        self.rpc.set_url(url);
     }
 
     async fn markets(&self) -> Result<Vec<Market>> {
@@ -919,7 +1193,7 @@ impl Venue for Phoenix {
     }
 
     async fn place_order(&self, req: &OrderRequest, signer: &dyn Signer) -> Result<OrderResult> {
-        self.place_packed(std::slice::from_ref(req), signer)
+        self.place_packed(vec![], std::slice::from_ref(req), signer)
             .await
             .remove(0)
     }
@@ -930,7 +1204,15 @@ impl Venue for Phoenix {
         reqs: &[OrderRequest],
         signer: &dyn Signer,
     ) -> Vec<Result<OrderResult>> {
-        in_packs(reqs, |chunk| self.place_packed(chunk, signer)).await
+        let owner = signer.pubkey();
+        let mut size = tx::MAX_ORDERS_PER_TX;
+        for r in reqs {
+            // each brings its own account and margin
+            if self.may_be_isolated(&r.symbol, &owner).await {
+                size = 1;
+            }
+        }
+        in_packs(reqs, size, |chunk| self.place_packed(vec![], chunk, signer)).await
     }
 
     async fn cancel_order(
@@ -940,12 +1222,74 @@ impl Venue for Phoenix {
         signer: &dyn Signer,
     ) -> Result<()> {
         let (m, keys) = self.market(symbol).await?;
-        let authority = tx::spk(&signer.pubkey());
-        let ixs = match tx::parse_conditional_order_id(venue_order_id)? {
-            Some(direction) => self.tpsl_cancel_ixs(&m, authority, direction).await?,
-            None => vec![tx::cancel_ix(&m, &keys, authority, venue_order_id)?],
+        let owner = signer.pubkey();
+        let leg = tx::parse_conditional_order_id(venue_order_id)?;
+        let id = leg.is_none().then_some(venue_order_id);
+        let trader = self.trader_of(&m, &owner, id).await?;
+        let ixs = match leg {
+            Some(direction) => self.tpsl_cancel_ixs(&m, trader, direction).await?,
+            None => {
+                let kept = self
+                    .kept_exit_ixs(&m, &keys, &owner, trader, venue_order_id)
+                    .await?;
+                let keeps = !kept.is_empty();
+                let mut ixs = kept;
+                ixs.push(tx::cancel_ix(
+                    &m,
+                    &keys,
+                    trader,
+                    &[venue_order_id.to_owned()],
+                )?);
+                if trader.index > 0 {
+                    ixs.push(isolated::sweep_ix(&keys, trader)?);
+                }
+                return (self.submit_trade(&ixs, signer).await).map_err(|e| match e {
+                    Error::Rejected { code, message } if keeps => Error::Rejected {
+                        code,
+                        message: format!(
+                            "not cancelled: the take-profit / stop-loss of its filled part couldn't be kept. Remove those first to cancel it anyway ({message})"
+                        ),
+                    },
+                    e => e,
+                });
+            }
         };
         self.submit_trade(&ixs, signer).await
+    }
+
+    /// The cancel and the new order in one tx: both happen or neither does.
+    async fn move_order(
+        &self,
+        venue_order_id: &str,
+        req: &OrderRequest,
+        signer: &dyn Signer,
+    ) -> Result<Option<OrderResult>> {
+        if !matches!(req.kind, OrderKind::Limit { .. }) {
+            return Ok(None);
+        }
+        let (m, keys) = self.market(&req.symbol).await?;
+        let owner = signer.pubkey();
+        let trader = self.trader_of(&m, &owner, Some(venue_order_id)).await?;
+        // the new one would need its margin on top of the old one's, which may not be there
+        if trader.index > 0 || self.may_be_isolated(&req.symbol, &owner).await {
+            return Err(reject(
+                "isolated_move",
+                "an order on isolated margin can't be moved on Phoenix. Cancel it and place a new one",
+            ));
+        }
+        let mut first = self
+            .kept_exit_ixs(&m, &keys, &owner, trader, venue_order_id)
+            .await?;
+        first.push(tx::cancel_ix(
+            &m,
+            &keys,
+            trader,
+            &[venue_order_id.to_owned()],
+        )?);
+        self.place_packed(first, std::slice::from_ref(req), signer)
+            .await
+            .remove(0)
+            .map(Some)
     }
 
     /// Cancels the existing leg in each given direction, then places the new pair: one tx.
@@ -968,61 +1312,164 @@ impl Venue for Phoenix {
             }
         };
         let (m, keys) = self.market(symbol).await?;
-        let authority = tx::spk(&signer.pubkey());
+        let trader = self.trader_of(&m, &signer.pubkey(), None).await?;
         let pair = tx::trigger_pair(take_profit, stop_loss, long, &m.units())?
             .ok_or_else(|| reject("local_tpsl", "no TP or SL given"))?;
-        let place = tx::position_tpsl_ix(&m, &keys, authority, pair)?;
-        let ixs = match self.conditional_orders(&authority).await? {
+        let place = tx::position_tpsl_ix(&m, &keys, trader, pair, None)?;
+        let ixs = match self.conditional_orders(trader).await? {
             Some(data) => {
-                let replaced = [
-                    pair.greater.map(|_| Direction::GreaterThan),
-                    pair.less.map(|_| Direction::LessThan),
-                ];
-                let directions: Vec<Direction> = replaced.into_iter().flatten().collect();
-                let mut ixs = self
-                    .leg_cancel_ixs(&m, authority, &data, &directions)
-                    .await?;
+                let legs = tx::active_legs(&data, tx::asset_id(&m)?, &pair.directions())?;
+                let mut ixs = self.leg_cancel_ixs(&m, trader, &legs).await?;
                 ixs.push(place);
                 ixs
             }
             None => {
-                self.with_new_conditional_account(vec![place], authority)
-                    .await?
+                let ixs = vec![tx::create_conditional_orders_ix(trader)?, place];
+                self.check_rent(&ixs, trader.authority, MAX_CONDITIONAL_ACCOUNT_LAMPORTS)
+                    .await?;
+                ixs
             }
         };
         self.submit_trade(&ixs, signer).await
     }
 
-    /// One `cancel_all` per market with resting orders; TP/SL legs are left alone.
+    /// Order by order: the venue's own cancel-all also drops the TP/SL that came with an order,
+    /// even when it already guards a position.
     async fn cancel_all(&self, symbol: Option<&str>, signer: &dyn Signer) -> Result<u32> {
         let acct = self.fetch_account(&signer.pubkey()).await?;
-        let mut per_market: BTreeMap<String, u32> = BTreeMap::new();
-        for o in &acct.open_orders {
-            if o.order_type.is_trigger() || symbol.is_some_and(|s| s != o.symbol) {
+        let mut orders = acct.open_orders;
+        orders.retain(|o| !o.is_protective() && symbol.is_none_or(|s| s == o.symbol));
+        let authority = tx::spk(&signer.pubkey());
+        let mut done = 0;
+        let total = orders.len();
+        let stopped = |done: usize, e: Error| match done {
+            0 => e,
+            n => Error::Other(format!("cancelled {n} of {total} orders: {e}")),
+        };
+        let owner = signer.pubkey();
+        let mut cross = vec![];
+        for o in orders {
+            let (m, _) = self.market(&o.symbol).await?;
+            let id = Some(o.venue_order_id.as_str());
+            if self.trader_of(&m, &owner, id).await?.index == 0 {
+                cross.push(o);
                 continue;
             }
-            *per_market.entry(o.symbol.clone()).or_default() += 1;
+            (self
+                .cancel_order(&o.symbol, &o.venue_order_id, signer)
+                .await)
+                .map_err(|e| stopped(done, e))?;
+            done += 1;
         }
-        let authority = tx::spk(&signer.pubkey());
-        let mut ixs = Vec::with_capacity(per_market.len());
-        for sym in per_market.keys() {
-            let (m, keys) = self.market(sym).await?;
-            ixs.push(tx::cancel_all_ix(&m, &keys, authority)?);
+        orders = cross;
+        // one by one where a part fill may need its exits kept
+        if !orders.is_empty()
+            && let Some(data) = self.conditional_orders(authority.into()).await?
+        {
+            let mut plain = vec![];
+            for o in orders {
+                let (m, _) = self.market(&o.symbol).await?;
+                let own = match tx::asset_id(&m) {
+                    Ok(asset) => tx::attached_legs(&data, asset, &o.venue_order_id)?,
+                    Err(_) => None,
+                };
+                if own.is_none() {
+                    plain.push(o);
+                    continue;
+                }
+                (self
+                    .cancel_order(&o.symbol, &o.venue_order_id, signer)
+                    .await)
+                    .map_err(|e| stopped(done, e))?;
+                done += 1;
+            }
+            orders = plain;
         }
-        for chunk in ixs.chunks(MAX_CANCEL_ALL_PER_TX) {
-            self.submit_trade(chunk, signer).await?;
+        for pack in cancel_packs(&orders) {
+            let sending = async {
+                let mut ixs = Vec::with_capacity(pack.len());
+                for (sym, ids) in &pack {
+                    let (m, keys) = self.market(sym).await?;
+                    ixs.push(tx::cancel_ix(&m, &keys, authority, ids)?);
+                }
+                self.submit_trade(&ixs, signer).await
+            };
+            sending.await.map_err(|e| stopped(done, e))?;
+            done += pack.values().map(Vec::len).sum::<usize>();
         }
-        Ok(per_market.values().sum())
+        Ok(done as u32)
+    }
+
+    async fn margin_mode(&self, owner: &Pubkey, symbol: &str) -> Result<Option<MarginMode>> {
+        self.mode_of(owner, symbol).await.map(Some)
+    }
+
+    async fn set_margin_mode(
+        &self,
+        symbol: &str,
+        mode: MarginMode,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        self.change_mode(symbol, mode, &signer.pubkey()).await
+    }
+
+    async fn move_margin(
+        &self,
+        symbol: &str,
+        position_side: Side,
+        usd: Decimal,
+        signer: &dyn Signer,
+    ) -> Result<()> {
+        let ixs = self
+            .margin_ixs(symbol, position_side, usd, &signer.pubkey())
+            .await?;
+        self.submit_trade(&ixs, signer).await
     }
 
     async fn fills(&self, owner: &Pubkey) -> Result<Vec<Fill>> {
-        let page: rest::TradeHistoryPage = self
+        let page: rest::TradeHistoryPage = match self
             .http
             .get(&format!(
                 "/v1/users/{owner}/trades_v2?traderPdaIndex=0&limit={FILLS_PAGE}"
             ))
-            .await?;
+            .await
+        {
+            Err(Error::Http { status: 404, .. }) => return Err(Error::NotOnboarded),
+            r => r?,
+        };
         Ok(rest::trades_to_fills(&page))
+    }
+
+    async fn fills_since(&self, owner: &Pubkey, since: i64) -> Result<FillHistory> {
+        let first = format!("/v1/users/{owner}/trades_v2?traderPdaIndex=0&limit={FILLS_PAGE}");
+        let (fills, cut) = self
+            .pages(&first, FILLS_MAX_PAGES, since, |t| {
+                let fill = rest::trade_to_fill(t).ok_or_else(|| {
+                    Error::Decode(format!("trade history row at {}", t.timestamp))
+                })?;
+                Ok((fill.at, Some(fill)))
+            })
+            .await?;
+        Ok(FillHistory {
+            fills,
+            // more fills may share the oldest one's time
+            complete_from: cut.map_or(since, |t| t + 1),
+        })
+    }
+
+    async fn funding_payments(&self, owner: &Pubkey, since: i64) -> Result<Vec<FundingPayment>> {
+        self.history(&format!("/trader/{owner}/funding-history"), since, |r| {
+            rest::funding_payment(r).map(|f| (f.at, Some(f)))
+        })
+        .await
+    }
+
+    async fn transfers(&self, owner: &Pubkey, since: i64) -> Result<Vec<Transfer>> {
+        let path = format!("/v1/users/{owner}/collateral-history-v2");
+        self.history(&path, since, |r| {
+            rest::transfer(r).map(|t| (t.as_ref().map_or(i64::MAX, |t| t.at), t))
+        })
+        .await
     }
 
     /// Journal (persisted before send) -> signature status; ids missing from the journal are
@@ -1042,7 +1489,7 @@ impl Venue for Phoenix {
 mod tests {
     use super::*;
     use crate::tx::tests::FakeSigner;
-    use desk_model::{Decimal, Size, TimeInForce};
+    use desk_model::{Size, TimeInForce};
 
     /// Nothing reachable: every check must come back Unknown, never Ok(None).
     fn offline() -> Phoenix {
@@ -1080,6 +1527,55 @@ mod tests {
             "{e:?}"
         );
     }
+
+    #[test]
+    fn cancels_are_split_into_txs() {
+        let order = |symbol: &str, n: u64| OpenOrder {
+            venue: VenueId::Phoenix,
+            symbol: symbol.into(),
+            side: OrderSide::Buy,
+            outcome: None,
+            price: Some(1.0),
+            size: 1.0,
+            status: desk_model::OrderStatus::Open,
+            order_type: Default::default(),
+            trigger_price: None,
+            reduce_only: false,
+            terms: None,
+            venue_order_id: format!("6107:{n}"),
+            client_id: None,
+            created_at: None,
+        };
+        assert!(cancel_packs(&[]).is_empty());
+        let one_market: Vec<_> = (0..20).map(|n| order("SOL", n)).collect();
+        let sizes = |packs: &[BTreeMap<&str, Vec<String>>]| -> Vec<Vec<usize>> {
+            packs
+                .iter()
+                .map(|p| p.values().map(Vec::len).collect())
+                .collect()
+        };
+        let packs = cancel_packs(&one_market);
+        assert_eq!(sizes(&packs), [vec![16], vec![4]]);
+        let many: Vec<_> = (0..25)
+            .map(|n| order(["A", "B", "C", "D", "E"][n % 5], n as u64))
+            .collect();
+        assert_eq!(sizes(&cancel_packs(&many)), [vec![5, 5, 5, 1], vec![4, 5]]);
+        // the widest pack fits one packet, each market with its own accounts
+        let ixs: Vec<_> = (cancel_packs(&many)[0].values().enumerate())
+            .map(|(i, ids)| {
+                let mut m = tx::tests::sol_market();
+                m.market_pubkey = Pubkey([i as u8 + 1; 32]).to_string();
+                m.spline_pubkey = Pubkey([i as u8 + 9; 32]).to_string();
+                tx::cancel_ix(&m, &tx::tests::keys(), tx::spk(&ME), ids).unwrap()
+            })
+            .collect();
+        let full = tx::with_budget(tx::MAX_CU, 1, &ixs);
+        let m = tx::compile(&tx::spk(&ME), &full, solana_hash::Hash::default()).unwrap();
+        let size = tx::wire(&[[0u8; 64]], &tx::message_bytes(&m)).len();
+        assert!(size <= tx::MAX_TX_BYTES, "{size} bytes");
+    }
+
+    const ME: Pubkey = Pubkey([7; 32]);
 
     #[tokio::test]
     async fn hilo_cache_fills_and_goes_stale() {
@@ -1119,8 +1615,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn fills_page_back_to_since_and_say_what_was_not_reached() {
+        // the stub sees no path, so every page has the same rows and never ends
+        let row = |id: &str, at: &str| {
+            json!({"fillId": id, "marketSymbol": "SOL", "timestamp": at, "slot": 1,
+                "eventIndex": 0, "baseLotsDelta": "1", "price": "140", "fees": "0.1",
+                "realizedPnl": "1"})
+        };
+        let page =
+            |rows: serde_json::Value| json!({"data": rows, "nextCursor": "c", "hasMore": true});
+        let rows = json!([
+            row("b", "1970-01-01T00:00:02Z"),
+            row("a", "1970-01-01T00:00:01Z")
+        ]);
+        let at = async |body: serde_json::Value| {
+            Phoenix::new(Config {
+                api_url: fake_http(move |_| body.clone()).await,
+                rest_rps: 100_000.0,
+                ..Config::default()
+            })
+        };
+        let owner = Pubkey([1; 32]);
+        let p = at(page(rows)).await;
+        let h = p.fills_since(&owner, 1500).await.unwrap();
+        assert_eq!((h.fills.len(), h.complete_from), (1, 1500));
+        let h = p.fills_since(&owner, 0).await.unwrap();
+        assert_eq!(h.complete_from, 1001, "more than Desk reads");
+        let mut bad = row("a", "1970-01-01T00:00:01Z");
+        bad["price"] = json!("?");
+        let p = at(page(json!([bad]))).await;
+        assert!(
+            p.fills_since(&owner, 0).await.is_err(),
+            "never a silent hole"
+        );
+    }
+
     /// JSON-RPC stub: getBalance = 1 SOL; simulateTransaction = `sim` result value.
     async fn fake_rpc(sim: serde_json::Value) -> String {
+        fake_http(move |body| {
+            let value = match body.contains("getBalance") {
+                true => json!(1_000_000_000u64),
+                false => sim.clone(),
+            };
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"value": value}})
+        })
+        .await
+    }
+
+    async fn fake_http(answer: impl Fn(&str) -> serde_json::Value + Send + 'static) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
@@ -1146,13 +1689,7 @@ mod tests {
                         }
                     }
                 };
-                let value = if body.contains("getBalance") {
-                    json!(1_000_000_000u64)
-                } else {
-                    sim.clone()
-                };
-                let out =
-                    json!({"jsonrpc": "2.0", "id": 1, "result": {"value": value}}).to_string();
+                let out = answer(&body).to_string();
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}",
                     out.len()
@@ -1189,6 +1726,139 @@ mod tests {
         p
     }
 
+    /// Adding to a position with a new stop must not leave the old stop behind it.
+    #[tokio::test]
+    async fn an_entry_with_a_stop_replaces_the_old_one_after_the_fill() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let m = tx::tests::sol_market();
+        let held = tx::tests::conditional_account(&[(1, tx::asset_id(&m).unwrap(), true, true)]);
+        let held = b64.encode(held);
+        let simulated: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (log, program) = (
+            simulated.clone(),
+            tx::tests::keys().perp_asset_map.to_string(),
+        );
+        let url = fake_http(move |body| {
+            if body.contains("executionDirection") {
+                assert!(body.contains("less_than"), "only the stop: {body}");
+                return json!([{"programId": program, "keys": [], "data": [42]}]);
+            }
+            let result = if body.contains("getAccountInfo") {
+                json!({"value": {"data": [held]}})
+            } else if body.contains("simulateTransaction") {
+                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                let sent = v["params"][0].as_str().unwrap().to_owned();
+                log.lock().unwrap().push(sent);
+                json!({"value": {"err": "stop here"}})
+            } else {
+                json!(1)
+            };
+            json!({"jsonrpc": "2.0", "id": 1, "result": result})
+        })
+        .await;
+        let p = Phoenix::new(Config {
+            api_url: url.clone(),
+            rpc_url: url,
+            rest_rps: 100.0,
+            ..Default::default()
+        });
+        *p.meta.lock().await = Some(Arc::new(Meta {
+            markets: HashMap::from([(m.symbol.clone(), m)]),
+            keys: tx::tests::keys(),
+        }));
+        let mut r = req("0189a3b2-7c4d-7e8f-9a0b-1c2d3e4f5a6b");
+        r.kind = OrderKind::Limit {
+            price: Decimal::from(61),
+            tif: TimeInForce::Ioc,
+        };
+        r.stop_loss = Some(TpSl {
+            trigger_price: Decimal::from(40),
+            limit_price: None,
+        });
+        p.place_order(&r, &FakeSigner::new()).await.unwrap_err();
+        let sent = simulated.lock().unwrap()[0].clone();
+        let sent: solana_transaction::versioned::VersionedTransaction =
+            wincode::deserialize(&b64.decode(sent).unwrap()).unwrap();
+        let ixs = sent.message.instructions();
+        let coid = tx::client_order_id(&r.client_id).to_le_bytes();
+        let fill = ixs
+            .iter()
+            .position(|i| i.data.windows(16).any(|w| w == coid));
+        let cancel = ixs.iter().position(|i| i.data == [42]);
+        assert!(fill.is_some() && fill < cancel && cancel < Some(ixs.len() - 1));
+    }
+
+    /// Part-filled limit with its own stop: the filled part's stop moves to the position in the
+    /// cancel's tx. One that hasn't filled is only cancelled.
+    #[tokio::test]
+    async fn cancelling_a_part_filled_limit_keeps_its_stop() {
+        for (left, is_kept) in [("60", true), ("100", false)] {
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let m = tx::tests::sol_market();
+            let asset = tx::asset_id(&m).unwrap();
+            let mut data = tx::tests::conditional_account(&[(1, asset, false, true)]);
+            tx::tests::attach(&mut data, 1, (6107, 9), 5500);
+            let own = tx::attached_legs(&data, asset, "6107:9").unwrap().unwrap();
+            assert!(tx::attached_legs(&data, asset, "6107:8").unwrap().is_none());
+            let held = b64.encode(data);
+            let state = json!({"snapshot":{"capabilities":{"state":"active"},"subaccounts":[{
+                "subaccountIndex":0,"collateral":"0",
+                "positions":[{"symbol":m.symbol,"basePositionLots":"140","entryPriceUsd":"1","virtualQuotePositionLots":"0"}],
+                "orders":[{"symbol":m.symbol,"orders":[{"orderSequenceNumber":"9","side":"bid","priceTicks":"6107",
+                    "sizeRemainingLots":left,"initialSizeLots":"100"}]}]}]}});
+            let simulated: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let (log, program) = (
+                simulated.clone(),
+                tx::tests::keys().perp_asset_map.to_string(),
+            );
+            let url = fake_http(move |body| {
+                if body.is_empty() {
+                    return state.clone();
+                }
+                if body.contains("executionDirection") {
+                    return json!([{"programId": program, "keys": [], "data": [42]}]);
+                }
+                let result = if body.contains("getAccountInfo") {
+                    json!({"value": {"data": [held]}})
+                } else if body.contains("simulateTransaction") {
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let sent = v["params"][0].as_str().unwrap().to_owned();
+                    log.lock().unwrap().push(sent);
+                    json!({"value": {"err": "stop here"}})
+                } else {
+                    json!(1)
+                };
+                json!({"jsonrpc": "2.0", "id": 1, "result": result})
+            })
+            .await;
+            let p = Phoenix::new(Config {
+                api_url: url.clone(),
+                rpc_url: url,
+                rest_rps: 100.0,
+                ..Default::default()
+            });
+            let signer = FakeSigner::new();
+            let authority = tx::spk(&signer.pubkey());
+            let stop = tx::position_tpsl_ix(&m, &tx::tests::keys(), authority, own.pair, Some(40));
+            *p.meta.lock().await = Some(Arc::new(Meta {
+                markets: HashMap::from([(m.symbol.clone(), m.clone())]),
+                keys: tx::tests::keys(),
+            }));
+            let e = p.cancel_order(&m.symbol, "6107:9", &signer).await;
+            assert_eq!(e.unwrap_err().to_string().contains("Remove those"), is_kept);
+            let sent = simulated.lock().unwrap()[0].clone();
+            let sent: solana_transaction::versioned::VersionedTransaction =
+                wincode::deserialize(&b64.decode(sent).unwrap()).unwrap();
+            let ixs = sent.message.instructions();
+            let at = |data: &[u8]| ixs.iter().position(|i| i.data == data);
+            let (stop, old) = (at(&stop.unwrap().data), at(&[42]));
+            assert_eq!((stop.is_some(), old.is_some()), (is_kept, is_kept));
+            if is_kept {
+                assert!(stop < old && old < Some(ixs.len() - 1));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn funds_guards_fail_before_touch_id() {
         let s = CountingSigner(FakeSigner::new(), Default::default());
@@ -1215,6 +1885,34 @@ mod tests {
             "bad_amount"
         );
         assert_eq!(s.1.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The check runs with the most the fee can be, so a wallet that can pay the real one must
+    /// not be refused for it.
+    #[tokio::test]
+    async fn a_wallet_short_of_the_highest_fee_is_checked_with_the_real_one() {
+        let tries: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+        let seen = tries.clone();
+        let url = fake_http(move |body| {
+            let result = match body {
+                b if b.contains("getPriorityFeeEstimate") => json!({"priorityFeeEstimate": 5e3}),
+                b if b.contains("simulateTransaction") => {
+                    match seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => json!({"value": {"err": "InsufficientFundsForFee"}}),
+                        _ => json!({"value": {"err": null, "unitsConsumed": 7}}),
+                    }
+                }
+                _ => json!(null),
+            };
+            json!({"jsonrpc": "2.0", "id": 1, "result": result})
+        })
+        .await;
+        let p = Phoenix::new(Config {
+            rpc_url: url,
+            ..Default::default()
+        });
+        assert_eq!(p.simulate(&[], &ME).await.unwrap(), (7, 5_000));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// Live 2026-12-08: deposit from a never-activated wallet fails as InvalidAccountData; the
@@ -1274,7 +1972,7 @@ mod tests {
     async fn declined_touch_id_stops_the_remaining_packs() {
         let reqs: Vec<OrderRequest> = (0..6).map(|i| req(&format!("r{i}"))).collect();
         let mut packs = 0;
-        let out = in_packs(&reqs, |chunk| {
+        let out = in_packs(&reqs, tx::MAX_ORDERS_PER_TX, |chunk| {
             packs += 1;
             let n = packs;
             async move {

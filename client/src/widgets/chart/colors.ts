@@ -1,6 +1,6 @@
-// Vela needs hex/rgba: index.css trading tokens (pos, neg, warn, up) and Tailwind neutral greys.
-export const POS = "#5cc08f";
-export const NEG = "#e5534b";
-export const WARN = "#e0a43a";
-export const UP = "#4c9be8";
-export const NEUTRAL_400 = "#a3a3a3";
+// Vela needs hex/rgba: index.css trading tokens (pos, neg, warn, up) and craft-ui greys.
+export const POS = "#42d95a";
+export const NEG = "#ff6b6b";
+export const WARN = "#f5a524";
+export const UP = "#fdfdfd";
+export const MUTED = "#b0b4ba";

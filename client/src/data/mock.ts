@@ -19,29 +19,43 @@ import type {
   Trade,
   Venue,
   VenueAccount,
+  WalletInfo,
   WalletStatus,
 } from "@/model";
 import { VENUE_LABEL } from "@/model";
 import { BREAKING_HEADLINES, COLLATERAL, EVENTS, MARKETS, NEWS_SEED, POSITION_SEEDS, seedPrice } from "@/mock/catalog";
-import { TAKER_FEE, estLiq, findReducible, marginFor, sideLadder } from "@/lib/trading";
+import { walkBook } from "@/widgets/order-ticket/preTrade/check";
+import { TAKER_FEE, estLiq, findReducible, groupOf, maintMarginOf, marginFor, sideLadder } from "@/lib/trading";
 import type { OrderKind, TpSl } from "@/model";
-import type { AlgoKind, AlgoState, EquityPoint, FundingRate, OrderOutcome, PairLeg, PairState } from "@/gen";
+import type { AlgoKind, AlgoState, EquityPoint, FundingRate, LossLimit, OrderOutcome, PairLeg, PairState, SwapCheck, Transfer, VenueFlows } from "@/gen";
 import { mockBacktests } from "./mockBacktest";
+import { mockStrategies, pauseMockLive } from "./mockStrategies";
+import { SOL_RESERVE } from "@/lib/spotTrade";
+import { swapSide } from "@/store/journal";
+import { mockSpotPro } from "./mockSpotPro";
 import { mockCg, setCgState } from "./mockCg";
+import { orderLog } from "./mockOrderLog";
+import { sends } from "./mockSend";
+import { transfers } from "./mockTransfers";
+import { heldTokens, quoteOf, quotedMoney } from "./mockCg/spot";
+import { mockVenue, type MockHeld } from "./mockVenue";
+import { overview } from "./mockCg/tokens";
 import { toErrorDto, type DataSource, type DevOrderState, type DevVenueState, type Interval } from "./source";
 
 // In-browser stand-in for the Rust backend: same commands, same stream events, fake venues.
 
-const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+const VENUES: Venue[] = ["pacifica", "phoenix", "hyperliquid", "jupiter_predict"];
 const TICK_MS = 1000;
 const FIRST_DATA_MS = 900;
 const NEWS_EVERY_TICKS = 45;
 const BOOK_LEVELS = 50;
 const HISTORY_BARS = 500;
-const INTERVAL_S: Record<Interval, number> = { "1s": 1, "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14_400, "1d": 86_400 };
+const INTERVAL_S: Record<Interval, number> = { "1s": 1, "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14_400, "1d": 86_400 };
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
+/** Perp fills of orders sent this session, newest first. */
+const sentFills: Fill[] = [];
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const fail = (kind: ErrorKind, message: string): never => {
   throw { kind, message } satisfies ErrorDto;
@@ -61,13 +75,24 @@ const load = <T>(key: string, fallback: T): T => {
     return fallback;
   }
 };
-type MockWallet = Omit<WalletStatus, "storage" | "passwordSet" | "touchId">;
+type MockWallet = Omit<WalletStatus, "storage" | "passwordSet" | "touchId" | "wallets">;
 let wallet = load<MockWallet>("mock:wallet", { kind: "none" });
+type MockEntry = Pick<WalletInfo, "id" | "name" | "needsBackup"> & { wallet: MockWallet };
+/** Every wallet; the active one is `wallet`. Before several existed only `mock:wallet` was saved. */
+let entries = load<MockEntry[]>("mock:wallets", []);
+if (entries.length === 0 && (wallet.pubkey || wallet.saved)) entries = [{ id: "main", name: "Wallet 1", needsBackup: false, wallet }];
+let activeId = load("mock:active", "main");
 // mock only: the "encrypted file". Rust never stores the password.
 let vault = load<{ password: string | null; touchId: boolean }>("mock:vault", { password: null, touchId: false });
 const EMPTY_PASSWORD = "password can't be empty";
 const statusOf = (w: MockWallet): WalletStatus => ({
   ...w,
+  wallets: entries.map(({ wallet: e, ...info }) => ({
+    ...info,
+    pubkey: e.pubkey ?? e.saved ?? "",
+    kind: e.savedKind ?? e.kind,
+    active: info.id === activeId,
+  })),
   storage: "file",
   passwordSet: vault.password !== null,
   touchId: vault.touchId,
@@ -113,29 +138,97 @@ function lockMockSession() {
   const was = session.unlocked;
   session = { unlocked: false, lastActive: 0 };
   if (was) sessionLockListeners.forEach((cb) => cb());
+  if (was) pauseMockLive();
 }
 const setMockWallet = (w: MockWallet): WalletStatus => {
   wallet = w;
+  entries = entries.map((e) => (e.id === activeId ? { ...e, wallet: w } : e));
   localStorage.setItem("mock:wallet", JSON.stringify(w));
+  localStorage.setItem("mock:wallets", JSON.stringify(entries));
+  localStorage.setItem("mock:active", JSON.stringify(activeId));
   return statusOf(w);
 };
 
+/** Like Rust: a name adds a wallet beside the others, without one it is the first. */
+function addMockWallet(w: MockWallet, needsBackup: boolean, name?: string): WalletStatus {
+  if (name !== undefined && !name.trim()) fail("rejected", "a wallet name has 1 to 32 characters");
+  const twin = entries.find((e) => (e.wallet.pubkey ?? e.wallet.saved) === w.pubkey);
+  if (twin) throw { kind: "rejected", code: "wallet_exists", message: `This wallet is already here as "${twin.name}"` } satisfies ErrorDto;
+  requirePausedAlgos();
+  const last = Math.max(1, ...entries.map((e) => Number(e.id.slice(1)) || 1));
+  const id = entries.some((e) => e.id === "main") ? `w${last + 1}` : "main";
+  entries = [...entries, { id, name: name?.trim() ?? "Wallet 1", needsBackup, wallet: w }];
+  return activateMockWallet(id);
+}
+function activateMockWallet(id: string): WalletStatus {
+  const next = entries.find((e) => e.id === id) ?? fail("rejected", "That wallet is no longer on this Mac");
+  const { pubkey, saved, kind, savedKind, ...links } = next.wallet;
+  if (id !== activeId) swapMockDesk(activeId, id);
+  activeId = id;
+  lockMockSession();
+  return setMockWallet({ ...links, kind: savedKind ?? kind, pubkey: pubkey ?? saved });
+}
+function requirePausedAlgos() {
+  const running = [...algos.values()].filter(isRunning).length;
+  if (running) throw { kind: "rejected", code: "algos_running", message: `${running} running algo(s) trade with this wallet. Pause or cancel them first` } satisfies ErrorDto;
+}
+
 // ---- market state ----
 
-type OpenPosition = Omit<Position, "mark" | "uPnl" | "equityUsd">;
+type OpenPosition = Omit<Position, "mark" | "uPnl" | "equityUsd" | "liqPx">;
 
-const venueState: Record<Venue, DevVenueState> = { pacifica: "live", phoenix: "live", jupiter_predict: "live", solana: "live" };
+const venueState: Record<Venue, DevVenueState> = { pacifica: "live", phoenix: "live", hyperliquid: "live", jupiter_predict: "live", solana: "live" };
 const tickers = new Map<string, Ticker>(MARKETS.map((m) => [m.id, initialTicker(m)]));
 const books = new Map<string, Book>(MARKETS.map((m) => [m.id, buildBook(m, seedPrice(m))]));
 let news: NewsItem[] = NEWS_SEED;
 let positions: OpenPosition[] = POSITION_SEEDS.map((p) => ({ ...p }));
 const collateral: Record<Venue, number> = { ...COLLATERAL };
+/** What the linked mock account holds. */
+const MOCK_HYPERLIQUID_USD = 2_500;
+const MOCK_UPDATE = "0.2.0";
+let mockVersion = "0.1.0";
+const MOCK_APPROVAL_MS = 12_000;
+let hyperliquidAskedAt = 0;
+function linkMockHyperliquid() {
+  collateral.hyperliquid = MOCK_HYPERLIQUID_USD;
+  return setMockWallet({ ...wallet, hyperliquid: "0x7a3f0000000000000000000000000000000c91e4", hyperliquidPending: undefined });
+}
 /** The wallet's own SOL/USDC; deposits and withdrawals move funds between it and `collateral`. */
+let unconfirmedSwaps: SwapCheck[] = [];
+/** In the equity history: must not show as profit. */
+const MOCK_DEPOSIT: Transfer = { kind: "deposit", usd: 400, asset: "USDC", amount: 400, at: Date.now() - 20 * 3_600_000, tx: null };
 const walletFunds = { sol: 1.2345, usdc: 250.5 };
 const results = new Map<string, OrderResult>();
 let openOrders: OpenOrder[] = [];
+/** What the wallets not in use hold. The first starts with the sample desk, added ones empty. */
+type MockDesk = { positions: OpenPosition[]; orders: OpenOrder[]; collateral: Record<Venue, number>; funds: typeof walletFunds; algos: [string, MockAlgo][]; pairs: [string, PairState][]; fills: Fill[] };
+const mockDesks = new Map<string, MockDesk>();
+const NO_COLLATERAL: Record<Venue, number> = { pacifica: 0, phoenix: 0, hyperliquid: 0, jupiter_predict: 0, solana: 0 };
+const sampleDesk = (id: string): MockDesk =>
+  id === "main"
+    ? { positions: POSITION_SEEDS.map((p) => ({ ...p })), orders: [], collateral: { ...COLLATERAL }, funds: { sol: 1.2345, usdc: 250.5 }, algos: [], pairs: [], fills: [] }
+    : { positions: [], orders: [], collateral: { ...NO_COLLATERAL }, funds: { sol: 0.05, usdc: 40 }, algos: [], pairs: [], fills: [] };
+function openMockDesk(id: string) {
+  const d = mockDesks.get(id) ?? sampleDesk(id);
+  positions = d.positions;
+  openOrders = d.orders;
+  Object.assign(collateral, d.collateral);
+  Object.assign(walletFunds, d.funds);
+  extras.open(id);
+  algos.clear();
+  d.algos.forEach(([k, a]) => algos.set(k, a));
+  pairs.clear();
+  d.pairs.forEach(([k, p]) => pairs.set(k, p));
+  sentFills.splice(0, sentFills.length, ...d.fills);
+}
+function swapMockDesk(from: string, to: string) {
+  mockDesks.set(from, { positions, orders: openOrders, collateral: { ...collateral }, funds: { ...walletFunds }, algos: [...algos], pairs: [...pairs], fills: [...sentFills] });
+  openMockDesk(to);
+}
 /** Dev: every order ends in this state until set back to "none". */
 let forcedOrder: DevOrderState = "none";
+/** "every_other_rejected": flips per order, so one leg of a split fails and the other fills */
+let rejectNext = false;
 /** clientId → time until which orderStatus still answers "unknown" */
 const unknownUntil = new Map<string, number>();
 const UNKNOWN_FOR_MS = 12_000;
@@ -164,15 +257,30 @@ function initialTicker(market: Market): Ticker {
     // Jupiter sends no 24h volume (crates/model); OI is perps-only
     high24h: last * 1.021,
     low24h: last * 0.976,
-    volume24h: isPerp ? last * 1_000_000 * (1 + Math.random()) : undefined,
+    volume24h: market.kind !== "prediction" ? last * 1_000_000 * (1 + Math.random()) : undefined,
     openInterestUsd: isPerp ? last * 400_000 * (1 + Math.random()) : undefined,
-    fundingLong: isPerp ? 0.0000125 : undefined,
-    fundingShort: isPerp ? -0.0000125 : undefined,
+    fundingLong: isPerp ? 0.0000125 * venueShape(market).funding : undefined,
+    fundingShort: isPerp ? -0.0000125 * venueShape(market).funding : undefined,
     indexPrice: isPerp ? last : undefined,
     // like Rust: Pacifica settles hourly on the hour; Phoenix publishes no schedule
     nextFundingAt: market.venue === "pacifica" ? nextHour() : undefined,
     updatedAt: Date.now(),
   };
+}
+
+/** One coin on several venues: price against the first venue, resting size and funding, so the best venue changes with size and side. Hoisted: used at module init. */
+function venueShape(market: Market) {
+  if (market.venue === "phoenix") return { skewBps: 1, depth: 0.5, funding: -1 };
+  if (market.venue === "hyperliquid") return { skewBps: -1, depth: 2, funding: 2 };
+  return { skewBps: 0, depth: 1, funding: 1 };
+}
+
+/** A coin's venues follow its first venue, or their prices would walk apart for good. */
+function followPrice(market: Market): number | undefined {
+  const lead = market.kind === "perp" ? MARKETS.find((m) => m.kind === "perp" && m.symbol === market.symbol) : undefined;
+  if (!lead || lead === market || venueState[lead.venue] !== "live") return undefined;
+  const bps = venueShape(market).skewBps + (Math.random() - 0.5) * 2;
+  return Math.round((lastOf(lead) * (1 + bps / 10_000)) / market.tick) * market.tick;
 }
 
 // hoisted: initialTicker runs at module init, above this line
@@ -181,7 +289,7 @@ function nextHour() {
 }
 
 function nextTicker(prev: Ticker, market: Market): Ticker {
-  const last = randomWalk(prev.last, market);
+  const last = followPrice(market) ?? randomWalk(prev.last, market);
   const open = prev.last / (1 + prev.change24h);
   return {
     ...prev,
@@ -205,7 +313,7 @@ function buildBook(market: Market, mid: number): Book {
   const level = (i: number, isAsk: boolean): Level => {
     const raw = isAsk ? mid + step * (i + 1) : mid - step * (i + 1);
     const price = isPrediction ? Math.round(raw * 100) / 100 : Math.round(raw / market.tick) * market.tick;
-    const baseSize = isPrediction ? 400 : 5000 / mid;
+    const baseSize = isPrediction ? 400 : (5000 * venueShape(market).depth) / mid;
     return { price, size: baseSize * (0.3 + Math.random() * 2) * (1 + i * 0.08), venue: market.venue };
   };
   const levels = Array.from({ length: BOOK_LEVELS }, (_, i) => i);
@@ -290,7 +398,7 @@ function valuePosition(p: OpenPosition): Position {
   const direction = p.side === "short" ? -1 : 1;
   const uPnl = (mark - p.entry) * p.size * direction;
   const equityUsd = p.kind === "prediction" ? mark * p.size : p.margin + uPnl;
-  return { ...p, mark, uPnl, equityUsd, takeProfit: legPrice(p, "take_profit"), stopLoss: legPrice(p, "stop") };
+  return { ...p, marginMode: p.marginMode ?? (p.kind === "perp" ? "cross" : undefined), mark, uPnl, equityUsd, takeProfit: legPrice(p, "take_profit"), stopLoss: legPrice(p, "stop") };
 }
 
 const STATUS: Record<DevVenueState, VenueAccount["status"]> = { live: "ok", frozen: "stale", error: "disconnected" };
@@ -301,10 +409,13 @@ function buildAccount(venue: Venue): VenueAccount {
   const marginUsedUsd = valued.reduce((sum, p) => sum + p.margin, 0);
   const predictionValue = valued.filter((p) => p.kind === "prediction").reduce((sum, p) => sum + p.equityUsd, 0);
   const collateralUsd = collateral[venue];
-  const equityUsd = venue === "jupiter_predict" ? collateralUsd + predictionValue : collateralUsd + marginUsedUsd + uPnl;
-  return {
+  const isLinked = venue === "hyperliquid" && !!wallet.hyperliquid;
+  const inPool = valued.filter((p) => groupOf(p.symbol) !== "").reduce((sum, p) => sum + p.equityUsd, 0);
+  const pools = isLinked ? [{ group: "xyz", equityUsd: extras.poolCash() + inPool, availableUsd: extras.poolCash() }] : undefined;
+  const equityUsd = venue === "jupiter_predict" ? collateralUsd + predictionValue : collateralUsd + marginUsedUsd + uPnl + (pools ? extras.poolCash() : 0);
+  const account: VenueAccount = {
     venue,
-    status: STATUS[venueState[venue]],
+    status: venue === "hyperliquid" && !wallet.hyperliquid ? "needs_key" : STATUS[venueState[venue]],
     equityUsd,
     uPnl,
     positions: valued,
@@ -312,7 +423,14 @@ function buildAccount(venue: Venue): VenueAccount {
     collateralUsd,
     availableUsd: collateralUsd,
     marginUsedUsd,
+    pools,
+    balances: isLinked ? extras.balances((symbol) => lastOf(marketOf(venue, symbol)!), { HYPE: "@107" }) : undefined,
+    twaps: extras.twaps(venue),
   };
+  // like the venues: a cross position's liquidation price hangs on the whole account, an isolated one's on its own margin
+  const maintOf = (symbol: string) => maintMarginOf(marketOf(venue, symbol));
+  const liqPx = (p: Position) => (p.kind === "perp" ? (estLiq({ account: { ...account, status: "ok" }, maintOf, symbol: p.symbol, side: "long", size: 0, price: p.mark }) ?? undefined) : undefined);
+  return { ...account, positions: valued.map((p) => ({ ...p, liqPx: liqPx(p) })) };
 }
 
 function buildDesk(): Desk {
@@ -331,12 +449,21 @@ const requireSigner = () => {
 
 // ---- orders ----
 
+/** Leverage set per market on the account; Phoenix has no such setting and uses the market's max. */
+const leverages = new Map<string, number>();
+// like Phoenix: an isolated order with no leverage puts up its full value
+const leverageOn = (market: Market) => leverages.get(market.id) ?? (market.venue === "phoenix" ? (extras.modeOf(market) === "isolated" ? 1 : market.maxLeverage) : undefined) ?? Math.min(10, market.maxLeverage ?? 10);
+/** Each builder exchange has its own money. */
+const cashOf = (market: Market) => (extras.isPool(market) ? extras.poolCash() : collateral[market.venue]);
+const addCash = (market: Market, usd: number) => (extras.isPool(market) ? extras.addPoolCash(usd) : void (collateral[market.venue] += usd));
+
 function fillPerp(market: Market, req: OrderRequest, result: OrderResult): OrderResult {
   const buy = req.side === "buy";
   const book = books.get(market.id);
-  const price = (buy ? book?.asks[0]?.price : book?.bids[0]?.price) ?? lastOf(market);
+  const top = (buy ? book?.asks[0]?.price : book?.bids[0]?.price) ?? lastOf(market);
   const value = Number(req.size.value);
-  const size = req.size.unit === "base" ? value : value / price;
+  const size = req.size.unit === "base" ? value : value / top;
+  const price = walkBook((buy ? book?.asks : book?.bids) ?? [], size) ?? top;
   const side = buy ? "long" : "short";
   if (req.reduceOnly) {
     const index = findReducible(positions.map(valuePosition), market, side);
@@ -346,17 +473,19 @@ function fillPerp(market: Market, req: OrderRequest, result: OrderResult): Order
     const direction = p.side === "short" ? -1 : 1;
     const realized = (price - p.entry) * closed * direction - price * closed * TAKER_FEE;
     const releasedMargin = (p.margin * closed) / p.size;
-    collateral[market.venue] += releasedMargin + realized;
+    addCash(market, releasedMargin + realized);
     if (p.size - closed <= 0) dropLegs(p);
     positions =p.size - closed <= 0 ? positions.filter((_, i) => i !== index) : positions.map((q, i) => (i === index ? { ...q, size: q.size - closed, margin: q.margin - releasedMargin } : q));
     return { ...result, filledSize: closed, avgPrice: price };
   }
-  const leverage = req.leverage ?? 5;
+  if (req.leverage && market.venue !== "phoenix") leverages.set(market.id, req.leverage);
+  const marginMode = extras.modeOf(market);
+  const leverage = (marginMode === "isolated" && req.leverage) || leverageOn(market);
   const margin = marginFor(price * size, leverage);
   const cost = margin + price * size * TAKER_FEE;
-  if (cost > collateral[market.venue]) fail("rejected", "Insufficient margin");
-  collateral[market.venue] -= cost;
-  addPosition({ venue: market.venue, kind: "perp", symbol: market.symbol, side, size, entry: price, margin, liqPx: estLiq(price, side, leverage) });
+  if (cost > cashOf(market)) fail("rejected", "Insufficient margin");
+  addCash(market, -cost);
+  addPosition({ venue: market.venue, kind: "perp", symbol: market.symbol, side, size, entry: price, margin, marginMode });
   return { ...result, filledSize: size, avgPrice: price };
 }
 
@@ -398,7 +527,7 @@ function addPosition(fill: OpenPosition) {
   }
   const size = held.size + fill.size;
   const entry = (held.entry * held.size + fill.entry * fill.size) / size;
-  positions = positions.map((p) => (same(p) ? { ...p, size, entry, margin: p.margin + fill.margin, liqPx: fill.liqPx } : p));
+  positions = positions.map((p) => (same(p) ? { ...p, size, entry, margin: p.margin + fill.margin } : p));
 }
 
 // ---- TP/SL legs: trigger rows in openOrders, mirrored onto the position ----
@@ -406,6 +535,7 @@ function addPosition(fill: OpenPosition) {
 type Leg = "take_profit" | "stop";
 
 const legOf = (o: OpenOrder): Leg | undefined => {
+  if (!o.reduceOnly) return;
   if (o.orderType.startsWith("take_profit")) return "take_profit";
   if (o.orderType.startsWith("stop")) return "stop";
 };
@@ -424,6 +554,7 @@ function legRow(p: OpenPosition, leg: Leg, tpsl: TpSl): OpenOrder {
     status: "open",
     orderType: limit === undefined ? `${leg}_market` : `${leg}_limit`,
     triggerPrice: Number(tpsl.triggerPrice),
+    reduceOnly: true,
     venueOrderId: randomBase58(10),
     createdAt: Date.now(),
   };
@@ -449,7 +580,7 @@ function attachLegs(market: Market, req: OrderRequest) {
 }
 
 const fill = (market: Market, req: OrderRequest, base: OrderResult) =>
-  market.kind === "prediction" ? fillPrediction(market, req, base) : fillPerp(market, req, base);
+  market.kind === "prediction" ? fillPrediction(market, req, base) : market.kind === "spot" ? extras.fillSpot(market, req, base, lastOf(market)) : fillPerp(market, req, base);
 
 function restingShape(kind: OrderKind): Pick<OpenOrder, "orderType" | "price" | "triggerPrice"> {
   if (kind.type === "limit") return { orderType: "limit", price: Number(kind.price) };
@@ -469,11 +600,28 @@ function toOpenOrder(market: Market, req: OrderRequest, result: OrderResult): Op
     // remaining in base units / shares
     size: req.size.unit === "base" ? value : value / lastOf(market),
     status: result.status,
+    reduceOnly: req.reduceOnly,
+    terms: { postOnly: req.kind.type === "limit" && req.kind.tif === "post_only", takeProfit: req.takeProfit, stopLoss: req.stopLoss },
     venueOrderId: result.venueOrderId ?? randomBase58(10),
     clientId: req.clientId,
     createdAt: Date.now(),
   };
 }
+
+const extras = mockVenue({
+  market: (venue, symbol) => marketOf(venue, symbol) ?? fail("rejected", "Unknown market"),
+  last: (market) => lastOf(market),
+  held: (market) => positions.find((p) => p.venue === market.venue && p.symbol === market.symbol) as MockHeld | undefined,
+  addMargin(held, usd) {
+    addCash(marketOf(held.venue, held.symbol)!, -usd);
+    positions = positions.map((p) => (p === (held as OpenPosition) ? { ...p, margin: p.margin + usd } : p));
+  },
+  cash: (market) => cashOf(market),
+  fill: (market, req) => fill(market, req, { clientId: req.clientId, venueOrderId: randomBase58(10), status: "filled", filledSize: 0, avgPrice: null, txSignature: null, message: null }),
+  requireSigner: () => requireSigner(),
+  requireUnderLossLimit: () => requireUnderLossLimit(),
+});
+extras.open(activeId);
 
 // ---- algos: stepped by the stream tick; each child fills at the top of the book ----
 
@@ -557,6 +705,7 @@ function stepAlgo(a: MockAlgo, now: number) {
   const market = marketOf(a.state.spec.venue, a.state.spec.symbol);
   if (!market) return updateAlgo(a, { status: "failed", message: "Unknown market" });
   if (a.state.spec.kind.type === "scale_side") return restLadder(a, market);
+  if (a.state.spec.kind.type === "trail") return stepTrail(a, market, a.state.spec.kind.distanceBps);
   try {
     fillChild(a, market, sliceSize(a));
   } catch (e) {
@@ -565,6 +714,68 @@ function stepAlgo(a: MockAlgo, now: number) {
   const finished = a.state.slicesDone >= slicesOf(a.state.spec.kind) || Number(a.state.filled) >= a.total;
   if (finished) updateAlgo(a, { status: "done" });
   else a.nextAt = now + nextGapMs(a.state.spec.kind);
+}
+
+// ---- daily loss limit and alerts ----
+
+/** shortcut: the mock always lost this much today; a real day comes from Rust. */
+const MOCK_DAY_PNL = -240;
+const DAY_MS = 86_400_000;
+let lossLimitUsd: number | null = null;
+let flattenAtLimit = false;
+let telegramChat: string | null = null;
+let telegramCommands = false;
+
+const mockLossLimit = (): LossLimit => ({
+  limitUsd: lossLimitUsd,
+  pnlUsd: lossLimitUsd === null ? 0 : MOCK_DAY_PNL,
+  locked: lossLimitUsd !== null && MOCK_DAY_PNL <= -lossLimitUsd,
+  resetsAt: (Math.floor(Date.now() / DAY_MS) + 1) * DAY_MS,
+  unread: [],
+  flatten: flattenAtLimit,
+  unreadable: false,
+});
+
+function requireUnderLossLimit() {
+  if (mockLossLimit().locked) throw { kind: "rejected", code: "loss_limit", message: `daily loss limit of $${lossLimitUsd} reached: only closing trades until 00:00 UTC` } satisfies ErrorDto;
+}
+
+const trailedPosition = ({ venue, symbol, side }: AlgoState["spec"]) =>
+  positions.find((p) => p.venue === venue && p.symbol === symbol && p.side === (side === "sell" ? "long" : "short"));
+
+/** Trail: the position's stop follows the best price, only ever tighter; done when the position is gone. */
+function stepTrail(a: MockAlgo, market: Market, distanceBps: number) {
+  const isLong = a.state.spec.side === "sell";
+  const held = trailedPosition(a.state.spec);
+  if (!held) return updateAlgo(a, { status: "done", message: "position closed" });
+  const last = lastOf(market);
+  const stopFor = (best: number) => best * (1 + ((isLong ? -1 : 1) * distanceBps) / 10_000);
+  const beyond = (x: number, y: number) => (isLong ? x > y : x < y);
+  const anchor = Number(a.state.anchor ?? last);
+  // like Rust: a price that already passed the stop starts the trail over
+  const best = beyond(anchor, last) && beyond(last, stopFor(anchor)) ? anchor : last;
+  const want = stopFor(best);
+  const stop = legPrice(held, "stop");
+  updateAlgo(a, { anchor: String(best) });
+  if (stop !== undefined && !beyond(want, stop)) return updateAlgo(a, { message: `stop at ${stop}` });
+  const triggerPrice = want.toFixed(market.decimals);
+  setLegs(held, undefined, { triggerPrice, limitPrice: null });
+  updateAlgo(a, { stop: triggerPrice, message: `stop at ${triggerPrice}` });
+}
+
+const LOCKED_NOTE = "Desk is locked: waiting for you to unlock";
+
+/** Like Rust: a locked Desk signs nothing, so algos wait and stops stay where they are. */
+function stepAlgos(now: number) {
+  const isLocked = security.mode === "session" && !session.unlocked;
+  for (const a of algos.values()) {
+    if (!isRunning(a)) continue;
+    if (isLocked) updateAlgo(a, { message: LOCKED_NOTE });
+    else {
+      if (a.state.message === LOCKED_NOTE) updateAlgo(a, { message: null });
+      stepAlgo(a, now);
+    }
+  }
 }
 
 const algoOf = (id: string) => algos.get(id) ?? fail("rejected", "No such algo");
@@ -604,7 +815,7 @@ function tick() {
     books.set(market.id, book);
     emit?.({ type: "ticker", data: ticker });
     emit?.({ type: "book", data: { marketId: market.id, book } });
-    if (market.kind === "perp") emit?.({ type: "trades", data: { marketId: market.id, trades: mockTrades(market, ticker.last) } });
+    if (market.kind !== "prediction") emit?.({ type: "trades", data: { marketId: market.id, trades: mockTrades(market, ticker.last) } });
   }
   for (const symbol of new Set(MARKETS.filter((m) => m.kind === "perp").map((m) => m.symbol))) {
     emit?.({ type: "book", data: { marketId: `merged:${symbol}`, book: mergedBook(symbol) } });
@@ -620,7 +831,8 @@ function tick() {
     news = [{ ...pick, id: `live-${Date.now()}`, publishedAt: Date.now() }, ...news];
   }
   const now = Date.now();
-  for (const a of algos.values()) stepAlgo(a, now);
+  stepAlgos(now);
+  extras.step(now);
   if (wallet.kind !== "none") emit?.({ type: "desk", data: buildDesk() });
 }
 
@@ -650,10 +862,22 @@ const live = async (venue: Venue) => {
   if (venueState[venue] === "error") fail("network", "Venue unreachable");
 };
 
+// a reload on an added wallet: the sample desk above is the first one's
+if (activeId !== "main") openMockDesk(activeId);
+if (wallet.hyperliquid) collateral.hyperliquid = MOCK_HYPERLIQUID_USD;
+
 export const mockSource: DataSource = {
   kind: "mock",
   ...mockBacktests,
+  ...mockStrategies,
+  async strategyGoLive(paperId, limits) {
+    requireSigner();
+    requireUnderLossLimit();
+    return mockStrategies.strategyGoLive(paperId, limits);
+  },
   ...mockCg,
+  ...mockSpotPro,
+  ...extras.api,
 
   async markets(venue) {
     await live(venue);
@@ -671,23 +895,65 @@ export const mockSource: DataSource = {
     return books.get(m.id)!;
   },
   async candles(venue, symbol, interval, from, to) {
+    if (venue === "solana") return mockCg.poolCandles(overview(symbol).market.pool ?? "", interval, from, to);
     const m = marketOf(venue, symbol) ?? fail("rejected", "Unknown market");
     return getSeries(m, interval)
       .filter((b) => b.time >= from && b.time <= to)
       .map((b) => ({ ...b }));
   },
+  async spotSwap(quoteId, fee, refuseFreezable) {
+    requireSigner();
+    const { usdc, sol } = quotedMoney(quoteId);
+    const quote = quoteOf(quoteId);
+    if (quote && swapSide(quote).side === "buy") requireUnderLossLimit();
+    if (usdc > walletFunds.usdc) fail("rejected", "Not enough USDC in the wallet");
+    if (sol > walletFunds.sol - SOL_RESERVE) fail("rejected", `Not enough SOL: Desk keeps ${SOL_RESERVE} SOL back for fees`);
+    const result = await mockCg.spotSwap(quoteId, fee, refuseFreezable);
+    walletFunds.usdc -= usdc;
+    walletFunds.sol -= sol;
+    if (forcedOrder === "unknown") {
+      const sig = randomBase58(88);
+      unconfirmedSwaps.push({ quote: quote!, sentAt: Date.now(), txSignature: sig, outcome: "filled", result: { ...result, txSignature: sig, latencyMs: null }, auto: false });
+      fail("unknown", `${sig}: not confirmed in 90s`);
+    }
+    return result;
+  },
+  async spotUnconfirmed(recorded) {
+    unconfirmedSwaps = unconfirmedSwaps.filter((s) => !recorded.includes(s.quote.quoteId));
+    // the first minute it still waits
+    return unconfirmedSwaps.map((s) => (Date.now() - s.sentAt < 60_000 ? { ...s, outcome: "pending", result: null } : s));
+  },
+  async walletTokens() {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    return heldTokens();
+  },
   async fundingHistory(venue, symbol, from, to) {
-    if (venue !== "pacifica") fail("rejected", "funding history not available on this venue");
+    if (venue === "phoenix") fail("rejected", "funding history not available on this venue");
     if (!marketOf(venue, symbol)) fail("rejected", "Unknown market");
     const hour = 3_600_000;
     const out: FundingRate[] = [];
     for (let t = Math.ceil(from / hour) * hour; t <= Math.min(to, Date.now()); t += hour) {
-      out.push({ time: t, rate: 0.0000125 + Math.sin(t / (7 * hour)) * 0.00001 });
+      // Like real funding: mostly the base rate, with uneven stretches above and below it.
+      const h = t / hour + symbol.length * 31;
+      const drift = Math.sin(h / 19) + Math.sin(h / 7.3) * 0.7 + Math.sin(h / 41) * 0.8 + Math.sin(h * h) * 0.35;
+      out.push({ time: t, rate: 0.0000125 + Math.sign(drift) * Math.max(0, Math.abs(drift) - 0.8) * 0.000018 });
     }
     return out;
   },
   async news() {
     return news;
+  },
+  async impliedVol(coin) {
+    if (coin !== "BTC" && coin !== "ETH") fail("rejected", "Options data covers BTC and ETH only");
+    const forward = coin === "BTC" ? 97_000 : 3_640;
+    return [7, 30, 90, 180, 270].flatMap((days) => {
+      const [, day, month, year] = new Date(Date.now() + days * 86_400_000).toUTCString().split(" ");
+      return Array.from({ length: 17 }, (_, i) => {
+        const x = 0.6 + i * 0.05;
+        const smile = ((x - 1.05) ** 2 * 12) / Math.sqrt(days / 7);
+        return { expiry: `${Number(day)}${month.toUpperCase()}${year.slice(2)}`, strike: x * forward, isCall: x >= 1, iv: 0.55 + smile, forward };
+      });
+    });
   },
   async calendar(from, to) {
     return EVENTS.filter((e) => e.endsAt >= from && e.endsAt <= to)
@@ -712,23 +978,48 @@ export const mockSource: DataSource = {
     const out: EquityPoint[] = [];
     let k = 1;
     for (let t = Math.min(to, Date.now()); t >= start; t -= step) {
-      out.push({
-        time: t,
-        totalEquityUsd: now.totalEquityUsd * k,
-        uPnl: now.uPnl * k,
-        venues: now.venues.map((v) => ({ venue: v.venue, equityUsd: v.equityUsd * k })),
-      });
       k *= 1 + (Math.random() - 0.5) * 0.004;
+      // Desk was closed for a while two days ago
+      if (Date.now() - t > 40 * 3_600_000 && Date.now() - t < 50 * 3_600_000) continue;
+      const venues = now.venues.map((v) => ({ venue: v.venue, equityUsd: v.equityUsd * k - (t < MOCK_DEPOSIT.at && v.venue === "pacifica" ? MOCK_DEPOSIT.usd : 0), uPnl: v.uPnl * k, at: t }));
+      out.push({ time: t, totalEquityUsd: venues.reduce((s, v) => s + v.equityUsd, 0), uPnl: now.uPnl * k, venues });
     }
     return out.reverse();
   },
+  async venueFlows(since) {
+    const hour = 3_600_000;
+    const funding = Array.from({ length: 72 }, (_, i) => ({ symbol: "SOL", payoutUsd: -0.03, positionSize: 1, at: Date.now() - i * hour })).filter((f) => f.at >= since);
+    return VENUES.map((venue): VenueFlows => {
+      if (venue === "jupiter_predict") return { venue, transfers: null, funding: null };
+      return { venue, transfers: venue === "pacifica" && MOCK_DEPOSIT.at >= since ? [MOCK_DEPOSIT] : [], funding: venue === "pacifica" ? funding : [] };
+    });
+  },
+  async tradeHistory() {
+    if (wallet.kind === "none") fail("auth", "No wallet connected");
+    const flows = await mockSource.venueFlows(0);
+    const day = 86_400_000;
+    return Promise.all(
+      (["phoenix", "pacifica", "hyperliquid"] as const).map(async (venue) => {
+        // a few closed trades over the last months, so the months and filters have something to show
+        const old = Array.from({ length: venue === "hyperliquid" ? 0 : 40 }, (_, i): Fill => {
+          const [size, price, isClose] = [1 + (i % 4), 140 + ((i * 7) % 23), i % 2 === 0];
+          const pnlUsd = isClose ? ((i * 13) % 37) - 15 : 0;
+          return { id: `old-${i}`, venue, symbol: i % 3 ? "SOL" : "BTC", side: isClose ? "sell" : "buy", price, size, feeUsd: price * size * TAKER_FEE, pnlUsd, at: Date.now() - (i + 1) * 3 * day };
+        });
+        const fills = [...(await mockSource.fills(venue)), ...old].sort((a, b) => b.at - a.at);
+        const from = venue === "phoenix" ? Date.now() - 100 * day : 0;
+        return { venue, fills, from, funding: flows.find((f) => f.venue === venue)?.funding ?? [], fundingFrom: from, problem: null };
+      }),
+    );
+  },
   async fills(venue) {
     if (wallet.kind === "none") fail("auth", "No wallet connected");
-    // mirrors Rust: only Pacifica has a history source
-    if (venue !== "pacifica") fail("other", "fills not supported on this venue");
+    // mirrors Rust: these have a history source
+    if (venue === "jupiter_predict" || venue === "solana") fail("other", "fills not supported on this venue");
     const now = Date.now();
-    return positions
-      .filter((p) => p.venue === venue)
+    const own = sentFills.filter((f) => f.venue === venue);
+    const seeded = positions
+      .filter((p) => p.venue === venue && !own.some((f) => f.symbol === p.symbol))
       .map((p, i): Fill => ({
         id: `mock-fill-${i}`,
         venue,
@@ -739,16 +1030,32 @@ export const mockSource: DataSource = {
         feeUsd: p.entry * p.size * TAKER_FEE,
         pnlUsd: 0,
         at: now - (i + 1) * 3_600_000,
+        txSig: venue === "phoenix" ? randomBase58(88) : undefined,
       }));
+    return [...own, ...seeded];
   },
 
+  // the real ones wrap the methods they record: see the end of the file
+  orderLog: async () => [],
+  ownTransfers: async () => [],
+  venueTransfers: async () => [],
+  sendPrepare: async () => unsupported("send"),
+  sendApprove: async () => unsupported("send"),
+  sendFunds: async () => unsupported("send"),
+  async tradesCsvOpen() {
+    fail("other", "Exporting trades needs the desktop app");
+  },
   async placeOrder(venue, req) {
+    const started = performance.now();
     await sleep(600 + Math.random() * 600);
     requireSigner();
     if (venueState[venue] === "error") fail("network", "Venue unreachable");
     const market = marketOf(venue, req.symbol) ?? fail("rejected", "Unknown market");
+    if (!req.reduceOnly && !(req.outcome && req.side === "sell")) requireUnderLossLimit();
+    if (venue === "hyperliquid" && !wallet.hyperliquid) fail("not_onboarded", "Link a Hyperliquid API wallet first");
     const forced = forcedOrder;
-    if (forced === "rejected") fail("rejected", "Price moved past your slippage limit");
+    if (forced === "every_other_rejected") rejectNext = !rejectNext;
+    if (forced === "rejected" || (forced === "every_other_rejected" && rejectNext)) fail("rejected", "Price moved past your slippage limit");
     if (forced === "geo_blocked") fail("geo_blocked", "Not available in your region");
     if (forced === "not_onboarded") {
       fail("not_onboarded", venue === "phoenix" ? "Activate your Phoenix account first" : `Deposit to ${VENUE_LABEL[venue]} first`);
@@ -764,6 +1071,8 @@ export const mockSource: DataSource = {
       txSignature: venue === "pacifica" ? null : randomBase58(88),
       message: null,
     };
+    // a reduce-only order realizes PnL against the position it closes
+    const closing = req.reduceOnly ? positions.find((p) => p.venue === venue && p.symbol === req.symbol && p.side === (req.side === "sell" ? "long" : "short")) : undefined;
     let result: OrderResult;
     if (forced === "pending") {
       result = { ...base, status: "pending" };
@@ -778,17 +1087,36 @@ export const mockSource: DataSource = {
       result = { ...fill(market, half, base), status: "partially_filled" };
       openOrders = [...openOrders, toOpenOrder(market, half, { ...result, status: "open" })];
     }
-    // ponytail: mock fills at top of book; slippageBps isn't simulated
+    // ponytail: mock walks the book; slippageBps isn't simulated
     else result = fill(market, req, base);
     // ponytail: a resting limit's TP/SL never attaches (mock never fills limits)
     if (result.filledSize > 0) attachLegs(market, req);
     results.set(req.clientId, result);
+    if (result.filledSize > 0 && market.kind === "perp") {
+      const price = result.avgPrice ?? 0;
+      const feeUsd = price * result.filledSize * TAKER_FEE;
+      const gross = closing ? (closing.side === "long" ? 1 : -1) * (price - closing.entry) * result.filledSize : 0;
+      sentFills.unshift({
+        id: crypto.randomUUID(),
+        venue,
+        symbol: req.symbol,
+        side: req.side,
+        price,
+        size: result.filledSize,
+        feeUsd,
+        // like the venue: Pacifica's PnL is after the fee
+        pnlUsd: closing && venue === "pacifica" ? gross - feeUsd : gross,
+        at: Date.now(),
+        orderId: result.venueOrderId ?? undefined,
+        txSig: result.txSignature ?? undefined,
+      });
+    }
     // landed, but the confirmation "timed out": the UI must reconcile via orderStatus
     if (forced === "unknown") {
       unknownUntil.set(req.clientId, Date.now() + UNKNOWN_FOR_MS);
       fail("unknown", "No confirmation from the venue yet");
     }
-    return result;
+    return { ...result, latencyMs: Math.round(performance.now() - started), feeUsd: null };
   },
   async cancelOrder(_venue, _symbol, venueOrderId) {
     await sleep(400);
@@ -796,12 +1124,25 @@ export const mockSource: DataSource = {
     if (order.status === "pending") fail("rejected", "Pending orders can't be cancelled");
     openOrders = openOrders.filter((o) => o !== order);
   },
+  async moveOrder(venue, venueOrderId, _sizeLeft, req, from) {
+    requireSigner();
+    await mockSource.cancelOrder(venue, req.symbol, venueOrderId, from);
+    try {
+      return { result: await mockSource.placeOrder(venue, req, from) };
+    } catch (e) {
+      return { error: toErrorDto(e) };
+    }
+  },
   async setPositionTpsl(venue, symbol, side, takeProfit, stopLoss) {
     await sleep(400);
     requireSigner();
     if (venue === "jupiter_predict") unsupported("TP/SL");
     const held = positions.find((p) => p.venue === venue && p.symbol === symbol && p.side === side) ?? fail("rejected", "No open position");
     setLegs(held, takeProfit, stopLoss);
+  },
+  async leverage(venue, symbol) {
+    const market = marketOf(venue, symbol);
+    return venue === "phoenix" || !market ? null : leverageOn(market);
   },
   async cancelAll(venue, symbol) {
     await sleep(400);
@@ -811,18 +1152,18 @@ export const mockSource: DataSource = {
     const cancels = (o: OpenOrder) => o.venue === venue && (!symbol || o.symbol === symbol) && o.status !== "pending" && !legOf(o);
     const count = openOrders.filter(cancels).length;
     openOrders = openOrders.filter((o) => !cancels(o));
-    return count;
+    return count + extras.dropTwaps(venue, symbol);
   },
   async orderStatus(_venue, clientId) {
     await sleep(500);
     if ((unknownUntil.get(clientId) ?? 0) > Date.now()) fail("unknown", "Still waiting for the venue");
     return results.get(clientId) ?? null;
   },
-  async placeOrders(venue, reqs) {
+  async placeOrders(venue, reqs, from) {
     const outcomes: OrderOutcome[] = [];
     for (const req of reqs) {
       try {
-        outcomes.push({ result: await mockSource.placeOrder(venue, req) });
+        outcomes.push({ result: await mockSource.placeOrder(venue, req, from) });
       } catch (e) {
         outcomes.push({ error: toErrorDto(e) });
       }
@@ -834,8 +1175,10 @@ export const mockSource: DataSource = {
     await sleep(400);
     requireSigner();
     if (spec.venue === "jupiter_predict") fail("rejected", "algos run on perp venues only");
+    if (!spec.reduceOnly) requireUnderLossLimit();
     const total = Number(spec.size);
     if (!(total > 0)) fail("rejected", "size must be positive");
+    if (spec.kind.type === "trail" && !trailedPosition(spec)) fail("rejected", `no open ${spec.symbol} position to protect`);
     const now = Date.now();
     const state: AlgoState = { id: crypto.randomUUID(), spec, status: "running", filled: "0", avgPrice: null, childOrders: 0, slicesDone: 0, ladder: [], startedAt: now, updatedAt: now };
     const a: MockAlgo = { state, total, nextAt: now + firstFireMs(spec.kind) };
@@ -855,6 +1198,8 @@ export const mockSource: DataSource = {
     if (a.state.status !== "paused") fail("rejected", "algo isn't paused");
     updateAlgo(a, { status: "running", message: null });
     a.nextAt = Date.now();
+    // like Rust: the stop rests before the trail counts as running
+    if (a.state.spec.kind.type === "trail") stepAlgo(a, a.nextAt);
     return a.state;
   },
   async algoCancel(id) {
@@ -862,12 +1207,56 @@ export const mockSource: DataSource = {
     if (a.state.status !== "running" && a.state.status !== "paused") fail("rejected", "algo already ended");
     updateAlgo(a, { status: "cancelled" });
   },
+  async algoStopAll() {
+    for (const a of algos.values()) {
+      if (a.state.spec.kind.type !== "trail" && ["running", "paused"].includes(a.state.status)) updateAlgo(a, { status: "cancelled" });
+    }
+    return [];
+  },
   async algoList() {
     return [...algos.values()].map((a) => a.state);
   },
 
+  async lossLimitGet() {
+    return mockLossLimit();
+  },
+  async lossLimitSet(limitUsd, flatten) {
+    if (mockLossLimit().locked) fail("rejected", "today's limit was reached; change it after 00:00 UTC");
+    lossLimitUsd = limitUsd;
+    flattenAtLimit = flatten;
+    return mockLossLimit();
+  },
+  async noticesTake() {
+    return [];
+  },
+  onNotice: () => () => {},
+  async alertSend() {},
+  async telegramGet() {
+    return { chat: telegramChat, commands: telegramCommands };
+  },
+  async telegramConnect(token) {
+    await sleep(400);
+    if (!token.includes(":")) fail("rejected", "that doesn't look like a bot token");
+    telegramChat = "@you";
+    return { chat: telegramChat, commands: telegramCommands };
+  },
+  async telegramDisconnect() {
+    [telegramChat, telegramCommands] = [null, false];
+    return { chat: null, commands: false };
+  },
+  async telegramCommandsSet(on) {
+    if (telegramChat === null) fail("rejected", "connect your bot first");
+    telegramCommands = on;
+    return { chat: telegramChat, commands: on };
+  },
+  onQuitRequested: () => () => {},
+  async quit() {
+    return [];
+  },
+
   async pairOpen(spec) {
     requireSigner();
+    requireUnderLossLimit();
     const [long, short] = [spec.long, spec.short].map((l) => marketOf(l.venue, l.symbol) ?? fail("rejected", `${l.venue} has no ${l.symbol}`));
     if (long.venue === short.venue) fail("rejected", "long and short must be on different venues");
     for (const m of [long, short]) {
@@ -907,36 +1296,52 @@ export const mockSource: DataSource = {
     return [...pairs.values()].sort((a, b) => b.openedAt - a.openedAt);
   },
 
+  async updateCheck() {
+    await sleep(500);
+    const notes = "Several wallets, each with its own keys and algos.\nEasier Hyperliquid setup.";
+    return { configured: true, current: mockVersion, available: mockVersion === MOCK_UPDATE ? null : { version: MOCK_UPDATE, notes } };
+  },
+  // the real app restarts here; the mock carries on as the new version
+  async updateInstall(version) {
+    requirePausedAlgos();
+    await sleep(1500);
+    lockMockSession();
+    mockVersion = version;
+  },
+
   async walletStatus() {
     return statusOf(wallet);
   },
-  async walletCreate(password, touchId) {
+  async walletCreate(password, touchId, name) {
     // like Rust: a disconnected wallet is reconnected, never replaced
-    if (wallet.kind === "none" && wallet.saved) {
-      return { status: setMockWallet({ kind: wallet.savedKind ?? "key", pubkey: wallet.saved }) };
+    if (name === undefined && wallet.kind === "none" && wallet.saved) {
+      return { status: activateMockWallet(activeId) };
     }
-    if (wallet.kind !== "none") return { status: statusOf(wallet) };
+    if (name === undefined && wallet.kind !== "none") return { status: statusOf(wallet) };
     readyVault(password, touchId);
     const phrase = PHRASE_WORDS.map(() => PHRASE_WORDS[Math.floor(Math.random() * PHRASE_WORDS.length)]).join(" ");
-    return { status: setMockWallet({ kind: "key", pubkey: randomBase58(44) }), phrase };
+    return { status: addMockWallet({ kind: "key", pubkey: randomBase58(44) }, true, name), phrase };
   },
   async walletDisconnect() {
     if (wallet.kind === "none") return statusOf(wallet);
-    return setMockWallet({ kind: "none", saved: wallet.pubkey, savedKind: wallet.kind });
+    requirePausedAlgos();
+    lockMockSession();
+    return setMockWallet({ ...wallet, kind: "none", pubkey: undefined, saved: wallet.pubkey, savedKind: wallet.kind });
   },
-  async walletImport(secret, password, touchId) {
+  async walletImport(secret, password, touchId, name) {
     const s = secret.trim();
     const words = s.split(/\s+/);
     if (words.length !== 12 && words.length !== 24 && !/^[1-9A-HJ-NP-Za-km-z]{43,88}$/.test(s)) {
       fail("rejected", "Enter a 12 or 24 word seed phrase, or a base58 private key.");
     }
-    if (wallet.kind !== "none") fail("signer", 'key "main" exists; delete it first');
+    if (name === undefined && entries.length > 0) fail("signer", 'key "main" exists; delete it first');
     readyVault(password, touchId);
-    return setMockWallet({ kind: "key", pubkey: randomBase58(44) });
+    return addMockWallet({ kind: "key", pubkey: randomBase58(44) }, false, name);
   },
-  async walletWatch(pubkey) {
+  async walletWatch(pubkey, name) {
     if (!PUBKEY_RE.test(pubkey.trim())) fail("rejected", "That isn't a valid Solana public key.");
-    return setMockWallet({ kind: "watch_only", pubkey: pubkey.trim() });
+    if (name === undefined && entries.length > 0) fail("signer", 'key "main" exists; delete it first');
+    return addMockWallet({ kind: "watch_only", pubkey: pubkey.trim() }, false, name);
   },
   async walletExport(password) {
     // like Rust: a disconnected key is still stored, so it exports
@@ -944,10 +1349,35 @@ export const mockSource: DataSource = {
     checkAuth(password);
     return randomBase58(88);
   },
+  async walletSwitch(id, pause) {
+    await sleep(300);
+    if (pause) [...algos.values()].filter(isRunning).forEach((a) => updateAlgo(a, { status: "paused" }));
+    requirePausedAlgos();
+    return activateMockWallet(id);
+  },
+  async walletRename(id, name) {
+    if (!name.trim()) fail("rejected", "a wallet name has 1 to 32 characters");
+    entries = entries.map((e) => (e.id === id ? { ...e, name: name.trim() } : e));
+    return setMockWallet(wallet);
+  },
+  async walletPhraseConfirmed() {
+    entries = entries.map((e) => (e.id === activeId ? { ...e, needsBackup: false } : e));
+    return setMockWallet(wallet);
+  },
   async walletDelete(password) {
-    if (wallet.kind === "key") checkAuth(password);
+    if ((wallet.savedKind ?? wallet.kind) === "key") checkAuth(password);
+    requirePausedAlgos();
+    const removed = activeId;
+    entries = entries.filter((e) => e.id !== removed);
+    if (entries.length > 0) {
+      const status = activateMockWallet(entries[0].id);
+      mockDesks.delete(removed);
+      return status;
+    }
     saveVault({ password: null, touchId: false });
     lockMockSession();
+    activeId = "main";
+    openMockDesk(activeId);
     return setMockWallet({ kind: "none" });
   },
   async walletBalances() {
@@ -987,6 +1417,10 @@ export const mockSource: DataSource = {
     requireSigner();
     checkAuth(password);
     approvalUntil = Date.now() + 60_000;
+  },
+  async confirmOrders(_orders, password) {
+    requireSigner();
+    checkAuth(password);
   },
   async lockSession() {
     lockMockSession();
@@ -1028,6 +1462,35 @@ export const mockSource: DataSource = {
     requireApproval();
     await sleep(800);
     setMockWallet({ ...wallet, pacificaAgent: randomBase58(44) });
+  },
+  async hyperliquidStart() {
+    requireSigner();
+    const hex = Array.from(crypto.getRandomValues(new Uint8Array(20)), (b) => b.toString(16).padStart(2, "0")).join("");
+    hyperliquidAskedAt = 0;
+    return setMockWallet({ ...wallet, hyperliquidPending: `0x${hex}` });
+  },
+  // the mock user approves the address MOCK_APPROVAL_MS after the first check
+  async hyperliquidCheck() {
+    requireSigner();
+    await sleep(300);
+    if (!wallet.hyperliquidPending) {
+      if (!wallet.hyperliquid) fail("not_onboarded", "Link a Hyperliquid API wallet first");
+    } else {
+      hyperliquidAskedAt ||= Date.now();
+      if (Date.now() - hyperliquidAskedAt < MOCK_APPROVAL_MS) return { state: "waiting" };
+      linkMockHyperliquid();
+    }
+    return { state: "linked", wallet: statusOf(wallet), expiresAt: Date.now() + 90 * 86_400_000 };
+  },
+  async hyperliquidLink(secret) {
+    requireSigner();
+    await sleep(800);
+    if (!/^(0x)?[0-9a-f]{64}$/i.test(secret.trim())) fail("signer", "want a private key: 0x and 64 hex characters");
+    return linkMockHyperliquid();
+  },
+  async hyperliquidUnlink() {
+    collateral.hyperliquid = 0;
+    return setMockWallet({ ...wallet, hyperliquid: undefined, hyperliquidPending: undefined });
   },
   async pacificaClaimAccess(code) {
     requireSigner();
@@ -1120,3 +1583,7 @@ export const mockSource: DataSource = {
     setCg: setCgState,
   },
 };
+
+Object.assign(mockSource, transfers(mockSource, () => wallet.pubkey ?? null, [MOCK_DEPOSIT]));
+Object.assign(mockSource, orderLog(mockSource, () => wallet.pubkey ?? null));
+Object.assign(mockSource, sends(mockSource, { wallet: () => wallet.pubkey ?? null, funds: walletFunds, checkAuth, fail, newSignature: () => randomBase58(88) }));

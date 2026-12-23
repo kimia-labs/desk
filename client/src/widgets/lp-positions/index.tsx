@@ -14,7 +14,7 @@ const POLL_MS = 60_000;
 export const NOT_READ = "Orca only. Raydium CLMM and Meteora DLMM are not read.";
 
 const th = "px-3 py-1 font-normal";
-const num = "px-3 py-1 text-right font-mono tabular-nums";
+const num = "px-3 py-1 text-right tabular-nums";
 const MASK = "••••";
 
 /** Orca positions of the connected wallet; shared with the portfolio LP section. */

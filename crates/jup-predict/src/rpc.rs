@@ -1,6 +1,7 @@
 //! Minimal Solana JSON-RPC (user's Helius URL): balances, simulate guard, block height,
 //! send + confirm. Separate budget from the Jupiter API limiter.
 
+use std::sync::RwLock;
 use std::time::Duration;
 
 use desk_model::{Error, Result};
@@ -11,7 +12,7 @@ use crate::http::net_err;
 
 pub(crate) struct Rpc {
     client: reqwest::Client,
-    url: String,
+    url: RwLock<String>,
 }
 
 impl Rpc {
@@ -22,15 +23,20 @@ impl Rpc {
             .expect("reqwest client");
         Self {
             client,
-            url: url.to_string(),
+            url: RwLock::new(url.to_string()),
         }
+    }
+
+    pub fn set_url(&self, url: &str) {
+        *self.url.write().unwrap_or_else(|e| e.into_inner()) = url.to_string();
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let url = self.url.read().unwrap_or_else(|e| e.into_inner()).clone();
         let resp = self
             .client
-            .post(&self.url)
+            .post(url)
             .json(&body)
             .send()
             .await

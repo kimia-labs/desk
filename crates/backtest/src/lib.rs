@@ -17,6 +17,7 @@ pub mod cohort;
 pub mod data;
 pub mod lsp;
 pub mod run;
+pub mod signal;
 pub mod store;
 #[cfg(test)]
 mod tests;

@@ -1,22 +1,24 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { IconSearch } from "@tabler/icons-react";
 import { toast } from "sonner";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { loadSpot, tickerSub, useSubs } from "@/data/connect";
-import { source, toErrorDto } from "@/data/source";
-import type { Market, MarketKind, MarketRef, SpotHit, Venue } from "@/model";
+import { toErrorDto } from "@/data/source";
+import type { Market, MarketKind, MarketRef, Venue } from "@/model";
 import { useMarket } from "@/store/market";
 import { useSampledTickers } from "@/store/useSampledTickers";
 import { PickerTable, rowSupport, type PickerView, type Support } from "./PickerTable";
-import { ROWS_PER_PAGE, pickerRows, type Category, type PickerRow, type Sort, type SortKey, type VenueFilter } from "./pickerRows";
+import { ROWS_PER_PAGE, fitsKind, pickerRows, type Category, type PickerRow, type Sort, type SortKey, type VenueFilter } from "./pickerRows";
 import { useFavorites } from "./useFavorites";
+import { useSpotHits } from "./useSpotHits";
 
 const VENUE_OPTIONS: { value: VenueFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "pacifica", label: "Pacifica" },
   { value: "phoenix", label: "Phoenix" },
+  { value: "hyperliquid", label: "Hyperliquid" },
   { value: "jupiter_predict", label: "Jupiter" },
   { value: "solana", label: "Solana" },
 ];
@@ -48,8 +50,6 @@ type Props = {
 };
 
 const KIND_CATEGORY: Record<MarketKind, Category> = { perp: "perps", prediction: "predictions", spot: "spot" };
-const SEARCH_MIN_CHARS = 2;
-const SEARCH_DEBOUNCE_MS = 300;
 
 /** Market search table: venues of a coin side by side, live stats, favorites, keyboard driven. */
 export function MarketPicker({ value, onSelect, supports, allowsMerged, onlyKind, children }: Props) {
@@ -75,7 +75,7 @@ type BodyProps = Pick<Props, "value" | "supports" | "allowsMerged" | "onlyKind">
 /** Tabs and venue chips that make sense for the widget: all of them, or just its kind's. */
 function scopeOptions(markets: Market[], onlyKind?: MarketKind) {
   if (!onlyKind) return { categories: CATEGORIES, venues: VENUE_OPTIONS };
-  const kindVenues = new Set(markets.filter((m) => m.kind === onlyKind).map((m) => m.venue));
+  const kindVenues = new Set(markets.filter((m) => fitsKind(m, onlyKind)).map((m) => m.venue));
   const categories = CATEGORIES.filter((c) => c.value === KIND_CATEGORY[onlyKind] || c.value === "favorites");
   // a single venue needs no switch
   const venues = kindVenues.size > 1 ? VENUE_OPTIONS.filter((o) => o.value === "all" || kindVenues.has(o.value as Venue)) : [];
@@ -203,27 +203,6 @@ function PickerBody({ value, onPick, supports, allowsMerged, onlyKind }: BodyPro
   );
 }
 
-/** Server token search, debounced; spot tokens aren't listed until picked. */
-function useSpotHits(query: string): SpotHit[] {
-  const [hits, setHits] = useState<SpotHit[]>([]);
-  useEffect(() => {
-    const q = query.trim();
-    if (q.length < SEARCH_MIN_CHARS) return setHits([]);
-    let alive = true;
-    const timer = setTimeout(() => {
-      source.spotSearch(q).then(
-        (next) => alive && setHits(next),
-        () => alive && setHits([]),
-      );
-    }, SEARCH_DEBOUNCE_MS);
-    return () => {
-      alive = false;
-      clearTimeout(timer);
-    };
-  }, [query]);
-  return hits;
-}
-
 /** Clicks on tabs, headers and rows act without taking focus, so typing and arrow keys stay in the search box. */
 const keepSearchFocus = (e: MouseEvent) => e.preventDefault();
 
@@ -242,7 +221,7 @@ function KeyHints() {
     <div className="flex shrink-0 items-center gap-3 border-t border-line px-3 py-1.5 text-[11px] text-muted-foreground">
       {KEY_HINTS.map(([key, label]) => (
         <span key={key} className="inline-flex items-center gap-1">
-          <kbd className="rounded bg-panel-2 px-1 font-mono text-[10px] text-foreground">{key}</kbd>
+          <kbd className="rounded bg-panel-2 px-1 tabular-nums text-[10px] text-foreground">{key}</kbd>
           {label}
         </span>
       ))}

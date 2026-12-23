@@ -10,17 +10,21 @@
 //! - `Approve` / `Deposit` / `Withdraw` and `export` always prompt and never unlock a session.
 //!   With a password-only wallet the UI calls `Keystore::confirm` first: one single-use
 //!   approval for the next such signature, valid `APPROVAL_TTL`.
+//! - `Keystore::confirm_orders` (every-trade mode): one prompt for a listed set of orders, each
+//!   signed once through `KeySigner::with_order_approval`, valid `APPROVAL_TTL`.
+//! - `Send` (funds to another address): only with `confirm_send` for that very send, in every mode.
 //! - `Keystore::lock()` wipes every unlocked key. The app calls it on sleep, screen lock and quit.
 //!
 //! Storage: `FileVault` (encrypted `wallet.vault`, password or Touch ID) for new wallets;
 //! `KeychainVault` for wallets made before it, until the user moves them (`migrate_into`).
 
+mod evm;
 mod import;
 #[cfg(target_os = "macos")]
 mod macos;
 mod vault_file;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,10 +35,11 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
+pub use evm::{HYPERLIQUID_AGENT, HYPERLIQUID_PENDING, evm_address, parse_evm_secret};
 pub use import::{SOLANA_PATH, parse_secret, seed_from_base58, seed_from_mnemonic, slip10_ed25519};
 #[cfg(target_os = "macos")]
 pub use macos::{KeychainVault, Protection};
-pub use vault_file::{FileVault, PASSWORD_REQUIRED, check_password};
+pub use vault_file::{FileVault, PASSWORD_REQUIRED, Slot, check_password};
 
 /// Keychain service name for every item this crate writes.
 pub const SERVICE: &str = "Desk";
@@ -43,7 +48,7 @@ pub const MAIN: &str = "main";
 /// Pacifica agent key name. Same protection as `MAIN` (agent keys can likely withdraw).
 pub const PACIFICA_AGENT: &str = "pacifica_agent";
 /// Trade keys a session unlock loads together, under one prompt.
-pub const SESSION_KEYS: [&str; 2] = [MAIN, PACIFICA_AGENT];
+pub const SESSION_KEYS: [&str; 3] = [MAIN, PACIFICA_AGENT, HYPERLIQUID_AGENT];
 /// Default idle auto-lock.
 pub const DEFAULT_SESSION_MINUTES: u32 = 30;
 /// How long a `confirm` approval waits for its sensitive signature.
@@ -196,6 +201,16 @@ struct State {
     epoch: u64,
     /// `confirm`: keys for the next sensitive signature, until the deadline. Single use.
     approval: Option<(Instant, HashMap<String, SigningKey>)>,
+    /// `confirm_orders`: orders one prompt covers, each good for one use.
+    orders: Option<OrderApproval>,
+    /// `confirm_send`: the one send it was given for. Single use.
+    send: Option<OrderApproval>,
+}
+
+struct OrderApproval {
+    deadline: Instant,
+    keys: HashMap<String, SigningKey>,
+    ids: HashSet<String>,
 }
 
 impl State {
@@ -218,6 +233,8 @@ impl State {
 
     /// Wipes keys whose idle timer ran out. True if this call locked the session.
     fn purge(&mut self, (now, wall): (Instant, SystemTime)) -> bool {
+        self.orders.take_if(|o| now >= o.deadline);
+        self.send.take_if(|o| now >= o.deadline);
         let expired = self
             .deadline()
             .is_some_and(|(at, at_wall)| now >= at || wall >= at_wall);
@@ -233,6 +250,8 @@ impl State {
         let had = !self.keys.is_empty();
         self.keys.clear();
         self.approval = None;
+        self.orders = None;
+        self.send = None;
         self.active = None;
         self.epoch += 1;
         had
@@ -265,6 +284,7 @@ fn reason(purpose: SignPurpose, name: &str) -> String {
         SignPurpose::Approve => "approve a venue setup",
         SignPurpose::Deposit => "sign a deposit",
         SignPurpose::Withdraw => "sign a WITHDRAWAL",
+        SignPurpose::Send => "SEND FUNDS",
     };
     format!("{what} with your {name} key")
 }
@@ -385,6 +405,83 @@ impl Keystore {
         Ok(())
     }
 
+    /// One prompt for exactly the orders in `ids` (the caller's full description of each), each
+    /// usable once within `APPROVAL_TTL`. Replaces any earlier list. Every-trade mode only: a
+    /// session already covers its trades.
+    pub fn confirm_orders(&self, password: Option<&str>, ids: HashSet<String>) -> Result<()> {
+        let _p = guard(&self.0.prompt);
+        let epoch = {
+            let s = guard(&self.0.state);
+            if s.mode != TouchIdMode::EveryTrade {
+                return Err(Error::Signer("only for every-trade approval".into()));
+            }
+            s.epoch
+        };
+        let names = self.signable(SESSION_KEYS)?;
+        if names.is_empty() {
+            return Err(Error::Signer("no signing key stored".into()));
+        }
+        let why = format!("sign {} orders", ids.len());
+        let keys = self.open_keys(&names, &why, password)?;
+        let deadline = self.0.clock.now().0 + APPROVAL_TTL;
+        let mut s = guard(&self.0.state);
+        if s.epoch != epoch {
+            return Err(Error::Signer("locked while confirming".into()));
+        }
+        s.orders = Some(OrderApproval {
+            deadline,
+            keys: keys.into_iter().collect(),
+            ids,
+        });
+        Ok(())
+    }
+
+    /// Proves the user is present for one send of funds and nothing else, in every mode. `what`
+    /// is shown in the Touch ID prompt: amount and full address. Replaces an earlier one.
+    pub fn confirm_send(&self, password: Option<&str>, id: &str, what: &str) -> Result<()> {
+        let _p = guard(&self.0.prompt);
+        let epoch = {
+            let mut s = guard(&self.0.state);
+            s.send = None;
+            s.epoch
+        };
+        let keys = self.open_keys(&[MAIN], what, password)?;
+        let deadline = self.0.clock.now().0 + APPROVAL_TTL;
+        let mut s = guard(&self.0.state);
+        if s.epoch != epoch {
+            return Err(Error::Signer("locked while confirming".into()));
+        }
+        s.send = Some(OrderApproval {
+            deadline,
+            keys: keys.into_iter().collect(),
+            ids: HashSet::from([id.to_owned()]),
+        });
+        Ok(())
+    }
+
+    /// Takes the approval of the send `id`. One given for another send is gone too.
+    fn take_send(&self, name: &str, id: &str) -> Option<SigningKey> {
+        let now = self.0.clock.now().0;
+        let o = guard(&self.0.state).send.take()?;
+        (now < o.deadline && o.ids.contains(id))
+            .then(|| o.keys.get(name).cloned())
+            .flatten()
+    }
+
+    /// Uses up `id`'s place in `confirm_orders`. `None` if it isn't listed, was used or expired.
+    fn take_order(&self, name: &str, id: &str) -> Option<SigningKey> {
+        let now = self.0.clock.now().0;
+        let mut s = guard(&self.0.state);
+        s.orders.take_if(|o| now >= o.deadline);
+        let o = s.orders.as_mut()?;
+        if !o.ids.remove(id) {
+            return None;
+        }
+        let key = o.keys.get(name).cloned();
+        s.orders.take_if(|o| o.ids.is_empty());
+        key
+    }
+
     /// Takes the pending approval (single use). `None` if missing, expired or not for `name`.
     fn take_approval(&self, name: &str) -> Option<SigningKey> {
         let now = self.0.clock.now().0;
@@ -500,6 +597,33 @@ impl Keystore {
         self.store(name, &parse_secret(secret)?)
     }
 
+    /// Hyperliquid API wallet key (0x + 64 hex). Kept under `HYPERLIQUID_AGENT`; the `pub:` item
+    /// only identifies it, the EVM address comes from `evm_address`.
+    pub fn import_evm(&self, seed: &Seed) -> Result<Pubkey> {
+        self.store(HYPERLIQUID_AGENT, seed)
+    }
+
+    /// New Hyperliquid API wallet key under `HYPERLIQUID_PENDING`; returns only its 0x address.
+    pub fn create_evm(&self) -> Result<String> {
+        let seed = evm::random_evm_secret()?;
+        self.store(HYPERLIQUID_PENDING, &seed)?;
+        evm_address(&seed)
+    }
+
+    /// Moves a stored key to another name without opening it (the sealed bytes don't depend on
+    /// the name). `from` goes last, so an interrupted move can be run again.
+    pub fn promote(&self, from: &str, to: &str) -> Result<()> {
+        check_name(to)?;
+        let v = &self.0.vault;
+        let missing = || Error::Signer(format!("no key {from:?}"));
+        let key = v.get(&format!("key:{from}"))?.ok_or_else(missing)?;
+        let public = v.get(&format!("pub:{from}"))?.ok_or_else(missing)?;
+        self.delete(to)?;
+        v.set(&format!("key:{to}"), key.expose())?;
+        v.set(&format!("pub:{to}"), public.expose())?;
+        self.delete(from)
+    }
+
     /// Watch-only: balances/positions, no signing.
     pub fn import_watch_only(&self, name: &str, pubkey: &str) -> Result<Pubkey> {
         check_name(name)?;
@@ -569,6 +693,9 @@ impl Keystore {
     pub fn export(&self, name: &str, password: Option<&str>) -> Result<Secret<String>> {
         let _p = guard(&self.0.prompt);
         let why = format!("EXPORT your {name} private key");
+        if name == HYPERLIQUID_AGENT || name == HYPERLIQUID_PENDING {
+            return Err(Error::Signer("API wallet keys can't be exported".into()));
+        }
         let seed = self.open_many(&[name], &why, password)?.remove(0);
         let s = import::to_base58_keypair(&seed);
         Ok(Secret::new(s.as_str().to_owned()))
@@ -596,6 +723,9 @@ impl Keystore {
             ks: self.clone(),
             name: name.to_owned(),
             pubkey,
+            approved: None,
+            send: None,
+            _held: None,
         })
     }
 
@@ -612,11 +742,26 @@ impl Keystore {
         purpose: SignPurpose,
         expect: Option<Pubkey>,
     ) -> Result<Vec<Signature>> {
-        let sign_all = |k: &SigningKey| {
+        self.with_key(name, purpose, expect, |k| {
             msgs.iter()
                 .map(|m| Signature(k.sign(m).to_bytes()))
                 .collect()
-        };
+        })
+    }
+
+    /// Runs `use_key` with the unlocked key, prompting when the policy says so.
+    fn with_key<T>(
+        &self,
+        name: &str,
+        purpose: SignPurpose,
+        expect: Option<Pubkey>,
+        use_key: impl Fn(&SigningKey) -> T,
+    ) -> Result<T> {
+        if purpose == SignPurpose::Send {
+            return Err(Error::Signer(
+                "sending funds needs its own confirmation".into(),
+            ));
+        }
         let _p = guard(&self.0.prompt);
         let session = {
             let mut s = guard(&self.0.state);
@@ -625,9 +770,9 @@ impl Keystore {
             let locked = session && s.purge(now);
             if let (true, Some(key)) = (session, s.keys.get(name)) {
                 check_expected(key, expect)?;
-                let sigs = sign_all(key);
+                let out = use_key(key);
                 s.active = Some(now);
-                return Ok(sigs);
+                return Ok(out);
             }
             drop(s);
             self.notify_locked(locked);
@@ -644,7 +789,7 @@ impl Keystore {
             SigningKey::from_bytes(self.open_many(&[name], &why, None)?.remove(0).expose())
         };
         check_expected(&key, expect)?;
-        Ok(sign_all(&key))
+        Ok(use_key(&key))
     }
 
     /// Locks when the idle timer runs out, not just at the next sign. Re-checks after activity
@@ -777,6 +922,67 @@ pub struct KeySigner {
     ks: Keystore,
     name: String,
     pubkey: Pubkey,
+    /// Set by `with_order_approval`; wiped when the order is done and this signer drops.
+    approved: Option<SigningKey>,
+    /// Set by `for_send`.
+    send: Option<SigningKey>,
+    /// Kept alive as long as this signer is (see `holding`).
+    _held: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl KeySigner {
+    /// For the one order `id`: if `confirm_orders` listed it, this signer signs it without a prompt.
+    pub fn with_order_approval(mut self, id: &str) -> Self {
+        self.approved = self.ks.take_order(&self.name, id);
+        self
+    }
+
+    /// For the one send `id`, if `confirm_send` was given for it. Without that it signs no send.
+    pub fn for_send(mut self, id: &str) -> Self {
+        self.send = self.ks.take_send(&self.name, id);
+        self
+    }
+
+    /// For one user action that signs more than once (place a stop, then cancel the old one): a
+    /// `confirm` given for it covers all of them. It would only cover the first otherwise.
+    pub fn for_one_action(mut self) -> Self {
+        if self.approved.is_none() && self.ks.mode() == TouchIdMode::EveryTrade {
+            self.approved = self.ks.take_approval(&self.name);
+        }
+        self
+    }
+
+    /// For upkeep nobody just asked for: signs from the unlocked session without restarting its
+    /// idle timer. None when that would take a prompt.
+    pub fn quiet(mut self) -> Option<Self> {
+        if self.is_locked() {
+            return None;
+        }
+        self.approved = guard(&self.ks.0.state).keys.get(&self.name).cloned();
+        self.approved.is_some().then_some(self)
+    }
+
+    /// The key approved for this purpose: trades or one send.
+    fn approved(&self, purpose: SignPurpose) -> Result<Option<&SigningKey>> {
+        let key = match purpose {
+            SignPurpose::Trade | SignPurpose::Login => &self.approved,
+            SignPurpose::Send => &self.send,
+            _ => &None,
+        };
+        let Some(key) = key else {
+            return Ok(None);
+        };
+        check_expected(key, Some(self.pubkey))?;
+        Ok(Some(key))
+    }
+
+    /// Ties `guard` to this signer's life: the app uses it to know when nothing can sign.
+    pub fn holding(self, guard: impl std::any::Any + Send + Sync) -> Self {
+        Self {
+            _held: Some(Arc::new(guard)),
+            ..self
+        }
+    }
 }
 
 impl fmt::Debug for KeySigner {
@@ -795,6 +1001,9 @@ impl Signer for KeySigner {
     }
 
     async fn sign(&self, message: &[u8], purpose: SignPurpose) -> Result<Signature> {
+        if let Some(key) = self.approved(purpose)? {
+            return Ok(Signature(key.sign(message).to_bytes()));
+        }
         let (ks, name, msg, pk) = (
             self.ks.clone(),
             self.name.clone(),
@@ -812,6 +1021,10 @@ impl Signer for KeySigner {
         messages: &[Vec<u8>],
         purpose: SignPurpose,
     ) -> Result<Vec<Signature>> {
+        if let Some(key) = self.approved(purpose)? {
+            let sign = |m: &Vec<u8>| Signature(key.sign(m).to_bytes());
+            return Ok(messages.iter().map(sign).collect());
+        }
         let (ks, name, msgs, pk) = (
             self.ks.clone(),
             self.name.clone(),
@@ -821,6 +1034,27 @@ impl Signer for KeySigner {
         tokio::task::spawn_blocking(move || {
             let refs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
             ks.sign_inner(&name, &refs, purpose, Some(pk))
+        })
+        .await
+        .map_err(|e| Error::Signer(format!("sign task: {e}")))?
+    }
+
+    fn is_locked(&self) -> bool {
+        session_covers(self.ks.mode(), SignPurpose::Trade) && !self.ks.status().unlocked
+    }
+
+    async fn sign_evm(&self, digest: [u8; 32], purpose: SignPurpose) -> Result<[u8; 65]> {
+        if self.name != HYPERLIQUID_AGENT {
+            return Err(Error::Signer("this key can't sign for Hyperliquid".into()));
+        }
+        if let Some(key) = self.approved(purpose)? {
+            return evm::sign_digest(&key.to_bytes(), &digest);
+        }
+        let (ks, name, pk) = (self.ks.clone(), self.name.clone(), self.pubkey);
+        tokio::task::spawn_blocking(move || {
+            ks.with_key(&name, purpose, Some(pk), |k| {
+                evm::sign_digest(&k.to_bytes(), &digest)
+            })?
         })
         .await
         .map_err(|e| Error::Signer(format!("sign task: {e}")))?

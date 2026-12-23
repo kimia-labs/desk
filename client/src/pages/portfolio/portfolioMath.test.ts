@@ -33,6 +33,15 @@ describe("equityPaths", () => {
     expect(paths?.max).toBe(20);
   });
 
+  test("only a bridge through the time Desk was closed", () => {
+    const m = 60_000;
+    const paths = equityPaths([point(0, 10), point(5 * m, 20), point(95 * m, 10), point(100 * m, 20)], 100, 50);
+    expect(paths?.line).toBe("M0,50L5,0M95,50L100,0");
+    expect(paths?.area).toBe("M0,50L5,0L95,50L100,0L100,50L0,50Z");
+    expect(paths?.bridge).toBe("M5,0L95,50");
+    expect(paths?.gaps).toBe(1);
+  });
+
   test("flat equity draws a centred line", () => {
     expect(equityPaths([point(0, 7), point(1, 7)], 100, 50)?.line).toBe("M0,25L100,25");
   });

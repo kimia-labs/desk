@@ -67,3 +67,13 @@ test("report: totals, medians, excluded count", () => {
   expect(r.medianBps.byVenue).toEqual({ pacifica: 200, solana: 1000 });
   expect(r.medianBps.bySize).toEqual({ "< $1k": 550, "$1k–10k": 300 });
 });
+
+test("median time per venue: untimed (older) trades are left out, unpriced ones count", () => {
+  const r = executionReport([entry({ latencyMs: 100 }), entry({ latencyMs: 300 }), entry({ latencyMs: 900, preMid: 100 }), entry({}), entry({ venue: "phoenix" })], () => []);
+  expect(r.medianMs).toEqual({ pacifica: 300 });
+});
+
+test("spot without a swap time is priced against its quote", () => {
+  const r = executionReport([entry({ venue: "solana", preMark: 100, fillPx: 101 })], () => []);
+  expect(r.rows[0]).toMatchObject({ basis: "mark", bps: 100 });
+});

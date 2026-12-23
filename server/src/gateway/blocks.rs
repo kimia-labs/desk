@@ -22,6 +22,7 @@ pub fn block_bars(venue: VenueId) -> i64 {
     match venue {
         VenueId::Pacifica => 4_000,
         VenueId::Phoenix => 2_500,
+        VenueId::Hyperliquid => 5_000,
         VenueId::JupiterPredict | VenueId::Solana => 1_000,
     }
 }

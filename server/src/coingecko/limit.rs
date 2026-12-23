@@ -4,6 +4,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use chrono::{DateTime, Datelike, Months, NaiveDate};
 use desk_model::{Error, Result};
 use tokio::time::Instant;
 
@@ -14,8 +15,6 @@ const BACKGROUND_RESERVE: f64 = 15.0;
 const MAX_WAIT: Duration = Duration::from_secs(20);
 
 const DAY_SECS: i64 = 86_400;
-/// 2026-12-31T23:59Z: the CoinGecko plan's remaining credits must last until then.
-const END: i64 = 1_798_761_540;
 const WS_MESSAGE_CREDITS: f64 = 0.1;
 /// Day-budget shares, indexed by `Class`.
 const SHARES: [f64; 3] = [0.40, 0.35, 0.25];
@@ -33,7 +32,7 @@ pub const BUDGET: &[(&str, f64)] = &[
     ("Launch recorder", 2.0),
     ("Derivatives", 3.2),
     ("Token research", 3.0),
-    ("Graduation radar", 2.0),
+    ("Graduation radar", 3.0),
     ("Launch enrichment", 6.0),
     ("Whale + smart money", 4.0),
     ("RWA", 1.0),
@@ -149,7 +148,8 @@ fn rate_limited(wait: Duration) -> Error {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum MeterState {
     Open,
-    /// Every route serves stale cache only until UTC midnight.
+    /// Every route serves stale cache only until then: UTC midnight, or the 1st of next month
+    /// once the plan's credits are gone.
     Exhausted {
         retry_after_ms: u64,
     },
@@ -158,22 +158,30 @@ pub enum MeterState {
 /// Credits spent per UTC day; times are unix seconds from the caller.
 /// ponytail: no "degraded" tier (class shares + hidden-pause carry load); add if `/health` hits cap.
 pub struct Meter {
+    /// `CG_DAILY_CREDITS`; the whole budget until `/key` has answered once.
+    cap: f64,
     budget: f64,
     spent: [f64; 3],
     /// Spend `/key` reports for today; covers other keys, probes and restarts.
     remote_spent: f64,
     /// `/key` monthly use at today's first sync.
     used_at_day_start: Option<u64>,
+    /// The plan's credits per calendar month, and what is left of them this month.
+    plan: Option<f64>,
+    month_left: Option<f64>,
     day: i64,
 }
 
 impl Meter {
-    pub fn new(budget: f64) -> Self {
+    pub fn new(cap: f64) -> Self {
         Self {
-            budget,
+            cap,
+            budget: cap,
             spent: [0.0; 3],
             remote_spent: 0.0,
             used_at_day_start: None,
+            plan: None,
+            month_left: None,
             day: 0,
         }
     }
@@ -181,6 +189,7 @@ impl Meter {
     pub fn spend(&mut self, class: Class, credits: f64, now: i64) {
         self.roll_to(now);
         self.spent[class as usize] += credits;
+        self.month_left = self.month_left.map(|left| (left - credits).max(0.0));
     }
 
     pub fn ws_message(&mut self, now: i64) {
@@ -188,80 +197,100 @@ impl Meter {
     }
 
     /// Re-seeds from `/key`: today's spend is the larger of the local count and the account's;
-    /// the budget spreads the month's remaining credits (today's included) to `END`.
-    pub fn sync(&mut self, monthly_used: u64, remaining: u64, cap: u32, now: i64) {
+    /// the budget spreads the month's remaining credits (today's included) to the month's end.
+    pub fn sync(&mut self, monthly_used: u64, remaining: u64, now: i64) {
         self.roll_to(now);
-        let day_start = *self.used_at_day_start.get_or_insert(monthly_used);
-        let today = monthly_used.saturating_sub(day_start);
+        let mut day_start = *self.used_at_day_start.get_or_insert(monthly_used);
+        if monthly_used < day_start {
+            // CoinGecko's month turned over during our day
+            day_start = 0;
+            self.used_at_day_start = Some(0);
+        }
+        let today = monthly_used - day_start;
         self.remote_spent = today as f64;
-        self.budget = daily_budget(remaining + today, cap, now);
+        self.plan = Some((monthly_used + remaining) as f64);
+        self.month_left = Some(remaining as f64);
+        self.budget = daily_budget((remaining + today) as f64, self.cap, now);
     }
 
     pub fn budget(&self) -> f64 {
         self.budget
     }
 
-    pub fn spent_today(&self, now: i64) -> f64 {
-        if !self.is_today(now) {
-            return 0.0;
-        }
+    pub fn spent_today(&mut self, now: i64) -> f64 {
+        self.roll_to(now);
         self.spent.iter().sum::<f64>().max(self.remote_spent)
     }
 
-    pub fn state(&self, now: i64) -> MeterState {
+    pub fn state(&mut self, now: i64) -> MeterState {
         if self.spent_today(now) < self.budget {
             return MeterState::Open;
         }
-        let next_midnight = (utc_day(now) + 1) * DAY_SECS;
         MeterState::Exhausted {
-            retry_after_ms: ((next_midnight - now) * 1000) as u64,
+            retry_after_ms: self.wait(now).as_millis() as u64,
         }
     }
 
-    /// `RateLimited` until UTC midnight once `class` is over its share.
-    pub fn check(&self, class: Class, now: i64) -> Result<()> {
+    /// `RateLimited` until credits are back once `class` is over its share.
+    pub fn check(&mut self, class: Class, now: i64) -> Result<()> {
         if self.allows(class, now) {
             return Ok(());
         }
-        let next_midnight = (utc_day(now) + 1) * DAY_SECS;
-        Err(rate_limited(Duration::from_secs(
-            (next_midnight - now) as u64,
-        )))
+        Err(rate_limited(self.wait(now)))
     }
 
     /// False once `class` used its share of the day, or the whole budget is gone.
-    pub fn allows(&self, class: Class, now: i64) -> bool {
-        let class_spent = if self.is_today(now) {
-            self.spent[class as usize]
-        } else {
-            0.0
+    pub fn allows(&mut self, class: Class, now: i64) -> bool {
+        self.state(now) == MeterState::Open
+            && self.spent[class as usize] < self.budget * SHARES[class as usize]
+    }
+
+    /// Until UTC midnight, or the 1st when the month has no credits left.
+    fn wait(&self, now: i64) -> Duration {
+        let until = match self.month_left {
+            Some(left) if left < 1.0 => month_end(now),
+            _ => (utc_day(now) + 1) * DAY_SECS,
         };
-        self.state(now) == MeterState::Open && class_spent < self.budget * SHARES[class as usize]
+        Duration::from_secs((until - now) as u64)
     }
 
-    /// Spend from an earlier day counts as zero until the next `spend` resets it.
-    fn is_today(&self, now: i64) -> bool {
-        utc_day(now) == self.day
-    }
-
+    /// A new day re-spreads what is left, so a failed `/key` sync can't stretch an old budget.
     fn roll_to(&mut self, now: i64) {
-        if !self.is_today(now) {
-            *self = Self {
-                day: utc_day(now),
-                ..Self::new(self.budget)
-            };
+        let day = utc_day(now);
+        if day == self.day {
+            return;
         }
+        let is_same_month = month_end(self.day * DAY_SECS) == month_end(now);
+        let left = if is_same_month {
+            self.month_left
+        } else {
+            self.plan
+        };
+        *self = Self {
+            budget: left.map_or(self.cap, |left| daily_budget(left, self.cap, now)),
+            plan: self.plan,
+            month_left: left,
+            day,
+            ..Self::new(self.cap)
+        };
     }
 }
 
-/// The day's budget: the month's remaining credits spread to `END`, capped at `cap`.
-pub fn daily_budget(remaining: u64, cap: u32, now: i64) -> f64 {
-    (remaining as f64 / days_until(END, now)).min(f64::from(cap))
+/// The day's budget: the month's remaining credits spread to its end, capped at `cap`.
+pub fn daily_budget(remaining: f64, cap: f64, now: i64) -> f64 {
+    let days = (month_end(now) - utc_day(now) * DAY_SECS) / DAY_SECS;
+    (remaining / days as f64).min(cap)
 }
 
-/// Whole days left, counting today; at least 1.
-fn days_until(end: i64, now: i64) -> f64 {
-    ((end - now) as f64 / DAY_SECS as f64).ceil().max(1.0)
+/// 00:00 UTC on the 1st of next month. `/key` has no reset time; CoinGecko's pricing page says
+/// credits reset on the 1st of each calendar month, whatever the billing date.
+fn month_end(now: i64) -> i64 {
+    let today = DateTime::from_timestamp(now, 0).unwrap_or_default();
+    let first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or_default();
+    (first + Months::new(1))
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc()
+        .timestamp()
 }
 
 fn utc_day(now: i64) -> i64 {
@@ -358,26 +387,83 @@ mod tests {
     fn key_seeding_takes_max_of_local_and_remote() {
         let mut meter = Meter::new(1_000.0);
         meter.spend(Class::Interactive, 300.0, NOON);
-        meter.sync(1_000, 1_000_000, 1_000, NOON);
-        meter.sync(1_500, 999_500, 1_000, NOON);
+        meter.sync(1_000, 1_000_000, NOON);
+        meter.sync(1_500, 999_500, NOON);
         assert_eq!(meter.spent_today(NOON), 500.0);
         meter.spend(Class::Poll, 500.0, NOON);
         assert_eq!(meter.spent_today(NOON), 800.0);
     }
 
-    #[test]
-    fn key_sync_sets_budget_from_remaining() {
-        let mut meter = Meter::new(20_000.0);
-        let ten_days_left = END - 10 * DAY_SECS + 60;
-        meter.sync(450_000, 50_000, 20_000, ten_days_left);
-        assert_eq!(meter.budget(), 5_000.0);
+    fn at(date: &str) -> i64 {
+        DateTime::parse_from_rfc3339(date).unwrap().timestamp()
     }
 
     #[test]
-    fn daily_budget_from_remaining() {
-        let ten_days_left = END - 10 * DAY_SECS + 60;
-        assert_eq!(daily_budget(200_000, 20_000, ten_days_left), 20_000.0);
-        assert_eq!(daily_budget(50_000, 20_000, ten_days_left), 5_000.0);
+    fn budget_spreads_to_the_end_of_the_month_we_are_in() {
+        let mut meter = Meter::new(20_000.0);
+        meter.sync(450_000, 50_000, at("2026-12-22T09:00:00Z"));
+        assert_eq!(meter.budget(), 5_000.0, "10 days left, today included");
+        for (day, days) in [
+            ("2026-12-31T23:59:00Z", 1.0),
+            ("2027-01-01T00:00:00Z", 31.0),
+            ("2027-01-31T00:00:00Z", 1.0),
+            ("2027-02-01T12:00:00Z", 28.0),
+            ("2028-02-01T12:00:00Z", 29.0),
+        ] {
+            assert_eq!(
+                daily_budget(500_000.0, 1e9, at(day)),
+                500_000.0 / days,
+                "{day}"
+            );
+        }
+    }
+
+    /// Spends all it is allowed to, hour by hour, with no `/key` answer after the first.
+    #[test]
+    fn never_past_the_plan_across_month_and_year_ends() {
+        let mut meter = Meter::new(20_000.0);
+        let start = at("2026-12-20T00:00:00Z");
+        meter.sync(400_000, 100_000, start);
+        let mut spent = std::collections::BTreeMap::<i64, f64>::new();
+        for hour in 0..24 * 60 {
+            let now = start + hour * 3_600;
+            while meter.state(now) == MeterState::Open {
+                meter.spend(Class::System, 50.0, now);
+                *spent.entry(month_end(now)).or_default() += 50.0;
+            }
+        }
+        let months: Vec<f64> = spent.into_values().collect();
+        // a budget is checked before a call, so each day may end one call over its share
+        assert!((95_000.0..=101_000.0).contains(&months[0]), "{months:?}");
+        assert!((495_000.0..=502_000.0).contains(&months[1]), "{months:?}");
+        assert!(months[2] > 0.0, "February opened: {months:?}");
+    }
+
+    #[test]
+    fn a_used_up_month_opens_again_on_the_first() {
+        let mut meter = Meter::new(20_000.0);
+        let now = at("2026-12-30T12:00:00Z");
+        meter.sync(500_000, 0, now);
+        let wait = (at("2027-01-01T00:00:00Z") - now) as u64 * 1000;
+        assert_eq!(
+            meter.state(now),
+            MeterState::Exhausted {
+                retry_after_ms: wait
+            }
+        );
+        assert_ne!(meter.state(at("2026-12-31T12:00:00Z")), MeterState::Open);
+        assert_eq!(meter.state(at("2027-01-01T00:00:01Z")), MeterState::Open);
+        assert!((meter.budget() - 500_000.0 / 31.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn use_that_drops_during_the_day_is_the_new_month() {
+        let mut meter = Meter::new(20_000.0);
+        let now = at("2026-12-31T20:00:00Z");
+        meter.sync(499_000, 1_000, now);
+        meter.sync(5, 499_995, now);
+        assert_eq!(meter.spent_today(now), 5.0);
+        assert_eq!(meter.state(now), MeterState::Open);
     }
 
     #[test]

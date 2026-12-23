@@ -111,8 +111,8 @@ test("labels and ranges", () => {
 });
 
 test("pickable: perps and spot tokens, minus the chosen ones", () => {
-  const m = (id: string, kind: Market["kind"]) => ({ id, kind }) as Market;
-  const markets = [m("pacifica:BTC", "perp"), m("solana:M1", "spot"), m("jupiter_predict:X", "prediction"), m("pacifica:SOL", "perp")];
+  const m = (id: string, kind: Market["kind"]) => ({ id, kind, venue: id.split(":")[0] }) as Market;
+  const markets = [m("pacifica:BTC", "perp"), m("solana:M1", "spot"), m("hyperliquid:@107", "spot"), m("jupiter_predict:X", "prediction"), m("pacifica:SOL", "perp")];
   expect(pickable(markets, ["pacifica:SOL"]).map((x) => x.id)).toEqual(["pacifica:BTC", "solana:M1"]);
 });
 

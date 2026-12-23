@@ -12,28 +12,58 @@ use tokio::time::Instant;
 const ERROR_TTL: Duration = Duration::from_secs(5);
 const NOT_FOUND_TTL: Duration = Duration::from_secs(10 * 60);
 
-enum Entry<V> {
-    Fresh { value: V, fetched_at: Instant },
-    Failed { error: Error, until: Instant },
+/// A value from before its source was rate limited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Old {
+    pub age: Duration,
+    /// How long until the source answers again.
+    pub retry_after: Duration,
 }
 
-impl<V: Clone> Entry<V> {
-    fn of(result: &Result<V>) -> Self {
-        match result {
-            Ok(value) => Self::Fresh {
-                value: value.clone(),
-                fetched_at: Instant::now(),
-            },
-            Err(error) => Self::Failed {
-                error: error.clone(),
-                until: Instant::now() + negative_ttl(error),
-            },
+enum Entry<V> {
+    Fresh {
+        value: V,
+        fetched_at: Instant,
+    },
+    Failed {
+        error: Error,
+        until: Instant,
+        /// What the key held before it failed (caches that `keep_old`).
+        old: Option<(V, Instant)>,
+    },
+}
+
+impl<V> Entry<V> {
+    fn into_old(self) -> Option<(V, Instant)> {
+        match self {
+            Self::Fresh { value, fetched_at } => Some((value, fetched_at)),
+            Self::Failed { old, .. } => old,
         }
     }
 
-    fn to_result(&self) -> Result<V> {
+    fn old_at(&self) -> Option<Instant> {
         match self {
-            Self::Fresh { value, .. } => Ok(value.clone()),
+            Self::Fresh { fetched_at, .. } => Some(*fetched_at),
+            Self::Failed { old, .. } => old.as_ref().map(|(_, at)| *at),
+        }
+    }
+}
+
+impl<V: Clone> Entry<V> {
+    fn to_result(&self) -> Result<(V, Option<Old>)> {
+        match self {
+            Self::Fresh { value, .. } => Ok((value.clone(), None)),
+            Self::Failed {
+                error: Error::RateLimited { retry_after_ms },
+                old: Some((value, at)),
+                ..
+            } => {
+                let old = Old {
+                    age: at.elapsed(),
+                    retry_after: Duration::from_millis(*retry_after_ms),
+                };
+                Ok((value.clone(), Some(old)))
+            }
             Self::Failed { error, .. } => Err(error.clone()),
         }
     }
@@ -54,6 +84,8 @@ fn negative_ttl(error: &Error) -> Duration {
 
 pub struct TtlCache<K, V> {
     ttl: Duration,
+    /// Expired values kept, newest first, to stand in while the source is rate limited.
+    keep_old: usize,
     slots: Mutex<HashMap<K, Slot<V>>>,
 }
 
@@ -61,13 +93,29 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
+            keep_old: 0,
             slots: Mutex::default(),
         }
+    }
+
+    /// Keeps up to `n` expired values and answers with them while `fetch` is rate limited.
+    pub fn keep_old(mut self, n: usize) -> Self {
+        self.keep_old = n;
+        self
     }
 
     /// One `fetch` per key, shared by waiters; errors cached `negative_ttl` (one upstream call per key).
     /// ponytail: evicted only by `sweep`; CoinGecko caches (user-supplied keys) must sweep.
     pub async fn get_or_fetch<F, Fut>(&self, key: K, fetch: F) -> Result<V>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<V>>,
+    {
+        Ok(self.get_or_old(key, fetch).await?.0)
+    }
+
+    /// `get_or_fetch` that says so when an old value stands in for a rate-limited fetch.
+    pub async fn get_or_old<F, Fut>(&self, key: K, fetch: F) -> Result<(V, Option<Old>)>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<V>>,
@@ -83,27 +131,64 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         if let Some(entry) = held.as_ref().filter(|e| self.is_live(e)) {
             return entry.to_result();
         }
-        let result = fetch().await;
-        *held = Some(Entry::of(&result));
+        let now = Instant::now;
+        let entry = match fetch().await {
+            Ok(value) => Entry::Fresh {
+                value,
+                fetched_at: now(),
+            },
+            Err(error) => Entry::Failed {
+                until: now() + negative_ttl(&error),
+                error,
+                old: held
+                    .take()
+                    .filter(|_| self.keep_old > 0)
+                    .and_then(Entry::into_old),
+            },
+        };
+        let result = entry.to_result();
+        *held = Some(entry);
         result
     }
 
-    /// Drops expired entries (values and errors), keeping those being fetched. Caches with many
-    /// keys (history blocks) call this periodically so memory stays bounded.
+    /// Drops expired entries (values and errors), keeping those being fetched and the newest
+    /// `keep_old`. Caches with many keys (history blocks) call this periodically so memory
+    /// stays bounded.
     pub fn sweep(&self) {
-        self.slots
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, slot| match slot.try_lock() {
-                Ok(held) => held.as_ref().is_some_and(|e| self.is_live(e)),
-                Err(_) => true,
-            });
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut old: Vec<Instant> = slots
+            .values()
+            .filter_map(|slot| slot.try_lock().ok()?.as_ref()?.old_at())
+            .collect();
+        old.sort_unstable_by(|a, b| b.cmp(a));
+        old.truncate(self.keep_old);
+        let oldest_kept = old.last().copied();
+        slots.retain(|_, slot| match slot.try_lock() {
+            Ok(held) => held.as_ref().is_some_and(|e| {
+                self.is_live(e) || oldest_kept.is_some_and(|t| e.old_at().is_some_and(|at| at >= t))
+            }),
+            Err(_) => true,
+        });
     }
 
     fn is_live(&self, entry: &Entry<V>) -> bool {
         match entry {
             Entry::Fresh { fetched_at, .. } => fetched_at.elapsed() < self.ttl,
             Entry::Failed { until, .. } => Instant::now() < *until,
+        }
+    }
+
+    /// Ends every entry's life now, as if its time had passed.
+    #[cfg(test)]
+    pub fn expire_all(&self) {
+        for slot in self.slots.lock().unwrap().values() {
+            let mut held = slot.try_lock().unwrap();
+            let old = held.take().and_then(Entry::into_old);
+            *held = Some(Entry::Failed {
+                error: Error::Timeout,
+                until: Instant::now(),
+                old,
+            });
         }
     }
 
@@ -245,5 +330,38 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         cache.sweep();
         assert_eq!(cache.len(), 1, "1 expired, 3 still fresh");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_value_stands_in_while_rate_limited_only() {
+        let cache = TtlCache::new(Duration::from_secs(1)).keep_old(1);
+        let get = |r: Result<u32>| cache.get_or_old(1, || async { r });
+        let limited = || {
+            Err(Error::RateLimited {
+                retry_after_ms: 60_000,
+            })
+        };
+        assert_eq!(get(Ok(7)).await.unwrap(), (7, None));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        cache.sweep();
+        let age = |s| {
+            Some(Old {
+                age: Duration::from_secs(s),
+                retry_after: Duration::from_secs(60),
+            })
+        };
+        assert_eq!(get(limited()).await.unwrap(), (7, age(60)));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        cache.sweep();
+        assert_eq!(get(limited()).await.unwrap(), (7, age(120)));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(get(Err(Error::Timeout)).await.is_err(), "only rate limits");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(get(Ok(8)).await.unwrap(), (8, None));
+        cache.get_or_fetch(2, || async { Ok(9) }).await.unwrap();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        cache.get_or_fetch(3, || async { Ok(9) }).await.unwrap();
+        cache.sweep();
+        assert_eq!(cache.len(), 1, "only the newest is kept");
     }
 }

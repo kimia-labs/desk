@@ -1,13 +1,14 @@
 import { useEffect, useRef } from "react";
 import type { SerializedDrawing, Vela } from "@luxalgo/vela";
 import { hostDrawingIds } from "./drawings";
+import { placeLabels, priceViews, slotText, type LabelSlot } from "./labelSlots";
 
 /** `lineStyle` defaults to dashed when draggable, solid when locked. */
 export type ChartLine = { id: string; price: number; color: string; label: string; draggable: boolean; lineStyle?: LineStyle };
 type LineStyle = "solid" | "dashed" | "dotted";
 
 /** `line` mirrors what the chart shows (a drag moves it before the host answers). */
-type Placed = { drawingId: string; line: ChartLine };
+type Placed = { drawingId: string; line: ChartLine; slot: LabelSlot };
 
 const LINE_WIDTH = 1;
 
@@ -39,22 +40,26 @@ export function useChartLines(
     if (!chart?.drawings.supported) return;
     const drawings = chart.drawings;
     const host = hostDrawingIds(chart);
+    const views = priceViews(chart);
     const lineIdOf = (drawingId: string) => [...placed.current].find(([, p]) => p.drawingId === drawingId)?.[0];
     let adding = false;
 
-    const add = (line: ChartLine) => {
+    const add = (line: ChartLine, slot: LabelSlot) => {
       adding = true;
-      const drawing = drawings.add("hline", { anchors: [anchor(line)], ...look(line) });
+      const drawing = drawings.add("hline", { anchors: [anchor(line)], ...look(line, slot) });
       adding = false;
       if (!drawing) return;
       host.add(drawing.id);
-      placed.current.set(line.id, { drawingId: drawing.id, line });
+      placed.current.set(line.id, { drawingId: drawing.id, line, slot });
       drawings.lock(drawing.id, !line.draggable);
     };
 
-    const move = (p: Placed, line: ChartLine) => {
+    const move = (p: Placed, line: ChartLine, slot: LabelSlot) => {
+      // a label-only change keeps the anchor: the line may be mid-drag
+      const anchors = p.line.price === line.price ? {} : { anchors: [anchor(line)] };
       p.line = line;
-      drawings.update(p.drawingId, { anchors: [anchor(line)], ...look(line) });
+      p.slot = slot;
+      drawings.update(p.drawingId, { ...anchors, ...look(line, slot) });
       drawings.lock(p.drawingId, !line.draggable);
     };
 
@@ -66,10 +71,12 @@ export function useChartLines(
         host.delete(p.drawingId);
         drawings.remove(p.drawingId);
       }
+      const slots = placeLabels(latest.current.lines, views.view);
       for (const line of wanted.values()) {
+        const slot = slots.get(line.id)!;
         const p = placed.current.get(line.id);
-        if (!p) add(line);
-        else if (!sameLine(p.line, line)) move(p, line);
+        if (!p) add(line, slot);
+        else if (!sameLine(p.line, line) || p.slot.side !== slot.side || p.slot.lift !== slot.lift) move(p, line, slot);
       }
     };
 
@@ -101,6 +108,16 @@ export function useChartLines(
       if (lineId) latest.current.onClick?.(lineId);
     };
 
+    // Vela publishes the scale while it paints: touch the drawings on the next frame
+    let frame = 0;
+    const onView = () => {
+      frame ||= requestAnimationFrame(() => {
+        frame = 0;
+        reconcile();
+      });
+    };
+    views.listeners.add(onView);
+
     chart.renderer.set("historyChords", false);
     const offs = [
       chart.on("drawing:edited", onEdited),
@@ -112,6 +129,8 @@ export function useChartLines(
     reconcile();
     return () => {
       offs.forEach((off) => off());
+      views.listeners.delete(onView);
+      cancelAnimationFrame(frame);
       sync.current = null;
       drawings.removeMany([...placed.current.values()].map((p) => p.drawingId));
       placed.current.clear();
@@ -122,17 +141,17 @@ export function useChartLines(
 
 /** A ⌘-drag copy of an order line: an hline carrying one of the host's labels. */
 export function isLineClone(drawing: Pick<SerializedDrawing, "type" | "text">, labels: string[]) {
-  return drawing.type === "hline" && labels.includes(drawing.text?.value ?? "");
+  return drawing.type === "hline" && labels.includes(drawing.text?.value?.trim() ?? "");
 }
 
 function anchor(line: ChartLine) {
   return { time: Date.now(), price: line.price };
 }
 
-function look(line: ChartLine) {
+function look(line: ChartLine, slot: LabelSlot) {
   return {
     style: { lineColor: line.color, lineWidth: LINE_WIDTH, lineStyle: line.lineStyle ?? (line.draggable ? ("dashed" as const) : ("solid" as const)) },
-    text: { value: line.label, color: line.color, size: "small" as const, hAlign: "right" as const, vAlign: "center" as const, place: "end" as const },
+    text: { value: slotText(line.label, slot), side: slot.side, color: line.color, size: "small" as const, hAlign: "right" as const, vAlign: "center" as const, place: "end" as const },
   };
 }
 

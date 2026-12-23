@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Market, MarketRef, OrderSide, Size, VenueId};
+use crate::{Decimal, Market, MarketRef, OrderSide, Size, VenueId};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -551,6 +551,23 @@ pub struct SpotQuoteRequest {
     pub side: OrderSide,
     pub size: Size,
     pub slippage_bps: u32,
+    /// What a buy pays with and a sell pays out. Absent: USDC.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<SpotMoney>"))]
+    pub money: SpotMoney,
+    /// A buy that spends exactly this much of `money`; `size` is not used then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "string"))]
+    pub spend: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub enum SpotMoney {
+    #[default]
+    Usdc,
+    Sol,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -612,23 +629,32 @@ pub struct LpPosition {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct JournalEntry {
     pub id: String,
+    /// Public key of the wallet that sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<String>,
     pub at: i64,
     pub venue: VenueId,
     pub market: MarketRef,
     pub side: OrderSide,
     pub size: f64,
     pub fill_px: f64,
+    /// 0 = not known.
     pub fee: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_mid: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_mark: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_sig: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_time: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<SpotQuote>,
+    /// Submit to the venue's answer (see `SentOrder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -836,7 +862,8 @@ mod tests {
                 "SpotQuoteRequest",
                 round_trip::<SpotQuoteRequest>,
                 json!({"mint": MINT,
-                "side": "buy", "size": {"unit": "usd", "value": "100"}, "slippageBps": 50}),
+                "side": "buy", "size": {"unit": "usd", "value": "100"}, "slippageBps": 50,
+                "money": "sol", "spend": "0.5"}),
             ),
             ("SpotQuote", round_trip::<SpotQuote>, spot_quote()),
             (
@@ -850,7 +877,7 @@ mod tests {
             (
                 "JournalEntry",
                 round_trip::<JournalEntry>,
-                json!({"id": "j1", "at": 1_765_000_000,
+                json!({"id": "j1", "wallet": "pk1", "at": 1_765_000_000,
                 "venue": "solana", "market": {"venue": "solana", "symbol": MINT}, "side": "buy",
                 "size": 0.7, "fillPx": 142.75, "fee": 0.05, "preMid": 142.5, "preMark": 142.6,
                 "txSig": "sig1", "blockTime": 1_765_000_001, "quote": spot_quote(),
@@ -878,6 +905,14 @@ mod tests {
         let out = round_trip::<PoolInfo>(required.clone());
         assert!(out.get("fdvUsd").is_none(), "{out}");
         assert_eq!(out, required);
+    }
+
+    #[test]
+    fn a_quote_request_without_money_is_in_usdc() {
+        let old = json!({"mint": MINT, "side": "buy",
+            "size": {"unit": "usd", "value": "100"}, "slippageBps": 50});
+        let req: SpotQuoteRequest = serde_json::from_value(old).unwrap();
+        assert_eq!((req.money, req.spend), (SpotMoney::Usdc, None));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { isVenueSpot } from "@/lib/venueSpot";
 import type { ReactNode } from "react";
 import { FlashNumber } from "@/components/market";
 import { formatCents, formatCompactUsd, formatCountdown, formatNumber, formatPct, formatUsd } from "@/lib/format";
@@ -9,7 +10,7 @@ import { spotStats, useTokenOverview } from "./spot";
 
 const HOURS_PER_YEAR = 24 * 365;
 /** fixed-width slot for short live stats ("$1.23B", "3h 12m") so neighbours don't shift */
-const SHORT_STAT = "inline-block min-w-[7ch] font-mono";
+const SHORT_STAT = "inline-block min-w-[7ch] tabular-nums";
 
 export function formatTickerPrice(market: Market, value: number) {
   return market.kind === "prediction" ? formatCents(value) : formatUsd(value, market.decimals);
@@ -38,7 +39,7 @@ export function MarketStats({ market, ticker }: { market: Market; ticker: Ticker
         <ChangeWithArrow value={ticker.change24h} className="min-w-[9ch] justify-start" />
       </Stat>
       <Stat label="24H High / Low">
-        <span className="inline-block min-w-[19ch] font-mono">
+        <span className="inline-block min-w-[19ch] tabular-nums">
           {price(ticker.high24h)} / {price(ticker.low24h)}
         </span>
       </Stat>
@@ -52,12 +53,12 @@ export function MarketStats({ market, ticker }: { market: Market; ticker: Ticker
       )}
       {market.kind === "prediction" ? (
         <EndsIn market={market} />
-      ) : market.kind === "spot" ? (
+      ) : isVenueSpot(market) ? null : market.kind === "spot" ? (
         <SpotStats mint={market.symbol} />
       ) : (
         <>
           <Stat label="Est. Funding APR (L/S)">
-            <span className="inline-block min-w-[17ch] font-mono">
+            <span className="inline-block min-w-[17ch] tabular-nums">
               {formatApr(ticker.fundingLong)} / {formatApr(ticker.fundingShort)}
             </span>
           </Stat>

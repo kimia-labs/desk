@@ -55,7 +55,8 @@ model:
     - Strategies can add their own: `kimia.table("signals", df)` saves a pandas DataFrame, and
       `kimia.row("signals", rsi=r)` adds one row per bar.
     - One click opens any table in Numbers or Excel.
-  - **Starter strategies:** SMA cross, RSI reversion, Bollinger breakout and funding carry.
+  - **Starter strategies:** SMA cross, RSI reversion, Bollinger breakout, funding carry,
+    MACD trend, Donchian breakout and Supertrend.
   - **Sandboxing:** strategies run sandboxed, with no network access.
 
 ## Built for CoinGecko x Superteam
@@ -79,7 +80,7 @@ Everything below landed after `c5e3ba7`. CoinGecko widgets show a "Data by CoinG
 - **LPs.** LP planner (IL + fees) with pool comparison, LP positions (Orca: fees, range).
 - **Markets.** Sector heatmap, spot screener, CoinGecko news, tokenized stock (RWA) premium.
 - **Alerts.** Price, funding, whale, launch and liquidation rules; toast + history, 60 s dedupe.
-- **Board presets:** Token, Risk, Discover, LP.
+- **Board presets:** Trade (one screen, the first-run board), Token, Risk, Discover, LP.
 - **Backtests** on any Solana spot token (dead ones included) from CoinGecko candles, and cohort
   backtests over recorded launches.
 
@@ -109,13 +110,14 @@ shared hook that pauses while the app is hidden.
 
 - At most 2 live streams per type; the rest fall back to 10 s polling.
 - Server paces requests (`CG_RPM`) and caps credits per UTC day (`CG_DAILY_CREDITS`).
-- CoinGecko data never blocks trading: nothing on the order path awaits a CoinGecko call.
+- CoinGecko data never blocks trading: nothing on the order path awaits a CoinGecko call. The one
+  exception is the opt-in quick buy on feed rows, which checks token safety first.
 
 ## How Solana is used
 
 - **Jupiter swap.** Spot orders are Jupiter swaps signed on-device. Before signing, the app
-  checks the tx (one Jupiter instruction with the quoted output mint, amounts and slippage; setup
-  instructions pay only the user), then simulates it.
+  checks the tx (one Jupiter instruction with the quoted output mint, amounts and the slippage you
+  chose; a priority fee within your cap; setup instructions pay only the user), then simulates it.
 - **Wallet reads.** Spot holdings and PnL come from CoinGecko wallet endpoints via desk-server;
   swaps are simulated and confirmed through your Solana RPC.
 - **LP reads.** Orca Whirlpool positions, fees and range, read on-chain.
@@ -131,7 +133,7 @@ shared hook that pauses while the app is hidden.
 - **Wipes.** Keys are wiped from memory on sleep, screen lock and quit.
 - **Prediction orders.** Jupiter Prediction transactions are verified and simulated before the
   app signs only the user's slot.
-- **Privacy.** No telemetry or analytics. desk-server sees the markets and wallets you look up, never keys
+- **Privacy.** No telemetry or analytics. desk-server sees the markets and wallets you look up, and your own address for holdings and PnL, never keys
   or orders. Hide balances masks amounts, LP included.
 - **Secure Enclave wrapping** is designed in for signed release builds. Dev builds use a weaker
   Keychain + Touch ID fallback.

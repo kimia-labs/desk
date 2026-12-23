@@ -1,4 +1,5 @@
-"""`python -I -m kimia_bt <run dir>`: writes result.json (exit 0) or error.json (exit 1)."""
+"""`python -I -m kimia_bt <run dir>`: writes result.json (exit 0) or error.json (exit 1).
+With `liveFrom` in spec.json (paper/live) it writes signal.json instead of result.json."""
 
 import json
 import sys
@@ -13,7 +14,11 @@ def main(argv: list[str]) -> int:
     try:
         from . import engine, rundir  # PyneCore import errors are reported like any other
 
-        _write(run_dir / "result.json", engine.run(rundir.load(run_dir)))
+        run = rundir.load(run_dir)
+        if run.live_from is None:
+            _write(run_dir / "result.json", engine.run(run))
+        else:
+            _write(run_dir / "signal.json", engine.signal(run))
     except Exception as e:  # noqa: BLE001 - every failure must reach the desk as error.json
         _write(run_dir / "error.json", describe(e, run_dir / "strategy.py"))
         return 1

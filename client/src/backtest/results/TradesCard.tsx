@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { IconSparkles } from "@tabler/icons-react";
 import type { BacktestResult } from "@/gen";
 import { formatNumber } from "@/lib/format";
@@ -45,7 +46,7 @@ export function TradesCard({ result }: { result: BacktestResult }) {
         {OUTCOMES.filter((o) => counts[o] > 0 || o === "win" || o === "loss").map((o) => (
           <li key={o} className="flex items-center gap-2">
             <span className={cn("size-2 rounded-full", DOT[o])} aria-hidden />
-            {LABEL[o]} <b className="font-mono font-medium text-foreground">{counts[o]}</b>
+            {LABEL[o]} <b className="tabular-nums font-medium text-foreground">{counts[o]}</b>
           </li>
         ))}
       </ul>
@@ -54,13 +55,7 @@ export function TradesCard({ result }: { result: BacktestResult }) {
           <IconSparkles className="size-4 shrink-0 text-primary" aria-hidden />
           <span>{fact ?? `${formatNumber(total, 0)} trades`}</span>
         </p>
-        <button
-          type="button"
-          onClick={() => setTab("trades")}
-          className="h-9 rounded-full bg-neutral-200 px-4 text-[13px] font-medium text-neutral-900 outline-none hover:bg-white focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          Show trades
-        </button>
+        <Button onClick={() => setTab("trades")}>Show trades</Button>
       </div>
     </Card>
   );

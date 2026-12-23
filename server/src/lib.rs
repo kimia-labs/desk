@@ -55,6 +55,7 @@ impl Server {
                 hub.clone(),
                 history.clone(),
             ));
+            tokio::spawn(coingecko::launches::run_graduates(cg.clone(), hub.clone()));
             tokio::spawn(coingecko::stream::pool_stats(cg.clone(), hub.clone()));
             tokio::spawn(coingecko::funding::record(cg.clone(), history.clone()));
         }

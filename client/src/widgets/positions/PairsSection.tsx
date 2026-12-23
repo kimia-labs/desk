@@ -18,7 +18,7 @@ import { useSampledTickers } from "@/store/useSampledTickers";
 
 const th = "px-2 py-1.5 text-left font-normal text-muted-foreground";
 const td = "px-2 py-1.5 whitespace-nowrap";
-const num = "font-mono tabular-nums";
+const num = "tabular-nums";
 const COLUMNS = ["Pair", "Long / Short", "Size", "Net delta", "uPnL", "Funding", "Liq. dist (L / S)", "Status"];
 
 const sizeText = (size: number) => formatNumber(size, size < 1 ? 4 : 2);
@@ -34,7 +34,7 @@ export function PairsSection({ pairs }: { pairs: PairState[] }) {
       {unhedged.length > 0 && (
         <div className="sticky top-0 z-10 mb-2 flex flex-col gap-1">
           {unhedged.map((p) => (
-            <div key={p.id} role="alert" className="flex items-center gap-2 rounded-control bg-neg px-3 py-2 text-neutral-50">
+            <div key={p.id} role="alert" className="flex items-center gap-2 rounded-control bg-neg px-3 py-2 text-neutral-950">
               <IconAlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
               <span className="min-w-0 flex-1">
                 <span className="font-semibold">{pairCoin(p)} pair unhedged.</span> {p.message ?? "One leg is exposed."}

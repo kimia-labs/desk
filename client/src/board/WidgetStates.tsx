@@ -3,6 +3,7 @@ import { IconAlertTriangle, IconWallet } from "@tabler/icons-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { STATUS_DOT } from "@/components/market";
+import { whenText } from "@/lib/oldData";
 import { cn } from "@/lib/utils";
 import { VENUE_LABEL, type ErrorDto, type Venue } from "@/model";
 import { retryVenue } from "@/data/connect";
@@ -51,7 +52,7 @@ export function WidgetError({ message, onRetry }: { message: string; onRetry: ()
 
 /** Widget copy for a failed CoinGecko call (desk-server codes). */
 export function cgErrorCopy(e: ErrorDto): string {
-  if (e.kind === "rate_limited") return "CoinGecko credit limit reached. Retrying shortly.";
+  if (e.kind === "rate_limited") return `CoinGecko credit limit reached. New data ${whenText(Date.now() + (e.retryAfterMs ?? 0))}.`;
   switch (e.code) {
     case "coingecko_off":
       return "CoinGecko data needs the Server data source (Settings → Advanced) with a CoinGecko key on the server.";
@@ -92,7 +93,7 @@ export function FeedGate({ venues, partial, children }: { venues: Venue[]; parti
   if (loading) return <WidgetLoading />;
   // same wrapper either way, so a feed going down or up never remounts the children
   return (
-    <div className="relative h-full">
+    <div className="relative h-full min-h-0">
       {children}
       <div className="absolute inset-x-0 bottom-0 flex flex-col">
         {down.map((v) => (

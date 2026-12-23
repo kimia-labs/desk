@@ -36,7 +36,7 @@ export function EquityCard({ result, compare }: { result: BacktestResult; compar
         {markers.map((m, i) => (
           <div key={m.label} className={cn(i === markers.length - 1 && "text-right")}>
             <div className="text-[12px] text-faint">{m.label}</div>
-            <div className="font-mono text-[15px] text-foreground">{formatUsd(m.equity, 0)}</div>
+            <div className="tabular-nums text-[15px] text-foreground">{formatUsd(m.equity, 0)}</div>
           </div>
         ))}
       </div>
@@ -87,7 +87,7 @@ export function EquityCard({ result, compare }: { result: BacktestResult; compar
         )}
       </div>
       {points.length > 1 && (
-        <div className="flex justify-between font-mono text-[11px] text-faint">
+        <div className="flex justify-between tabular-nums text-[11px] text-faint">
           <span>{shortDate(points[0].time)}</span>
           <span>{shortDate(points[points.length - 1].time)}</span>
         </div>
@@ -117,7 +117,7 @@ function Pill({ x, y, w, tone = "plain", children }: { x: number; y: number; w: 
   const top = Math.min(Math.max(y, 12), H - 12);
   return (
     <span
-      className={cn("absolute -translate-x-1/2 -translate-y-1/2 rounded-full bg-panel-2 px-2 py-0.5 font-mono text-[12px] whitespace-nowrap ring-1", TONE[tone])}
+      className={cn("absolute -translate-x-1/2 -translate-y-1/2 rounded-full bg-panel-2 px-2 py-0.5 tabular-nums text-[12px] whitespace-nowrap ring-1", TONE[tone])}
       style={{ left, top }}
     >
       {children}

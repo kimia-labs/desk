@@ -16,6 +16,8 @@ serde.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 zeroize = "1"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+sha3 = "0.10"
 hmac = "0.12"
 sha2 = "0.10"
 bip39 = { version = "2", features = ["zeroize"] }

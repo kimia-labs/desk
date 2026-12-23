@@ -9,6 +9,7 @@
 pub mod candles;
 mod error;
 mod hilo;
+pub mod intents;
 mod onchain;
 mod order;
 mod signer;
@@ -20,8 +21,9 @@ pub use hilo::{HILO_EVERY, HiLoCache, high_low};
 pub use onchain::*;
 pub use order::{
     OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Size, TimeInForce, TpSl,
+    TwapRequest,
 };
 pub use rust_decimal::Decimal;
 pub use signer::{Pubkey, SignPurpose, Signature, Signer};
 pub use types::*; // includes OpenOrder
-pub use venue::{Event, Subscription, Venue};
+pub use venue::{Event, OnBook, Subscription, Venue};

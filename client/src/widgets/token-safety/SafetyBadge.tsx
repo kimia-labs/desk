@@ -7,7 +7,7 @@ export const SAFETY_POLL_MS = 300_000;
 
 export function SafetyCounts({ red, warn }: { red: number; warn: number }) {
   return (
-    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums" aria-label={`Safety: ${red} red, ${warn} warn`}>
+    <span className="inline-flex items-center gap-1.5 tabular-nums text-[11px]" aria-label={`Safety: ${red} red, ${warn} warn`}>
       <span className={red ? "text-neg" : "text-muted-foreground"}>{red} red</span>
       <span className={warn ? "text-warn" : "text-muted-foreground"}>{warn} warn</span>
     </span>

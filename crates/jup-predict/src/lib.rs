@@ -688,6 +688,10 @@ impl Venue for JupPredict {
         VenueId::JupiterPredict
     }
 
+    fn set_rpc(&self, url: &str) {
+        self.rpc.set_url(url);
+    }
+
     async fn markets(&self) -> Result<Vec<Market>> {
         Ok(self
             .cached_events()
@@ -750,6 +754,8 @@ impl Venue for JupPredict {
                 status: OrderStatus::Pending,
                 order_type: OpenOrderType::Market,
                 trigger_price: None,
+                reduce_only: false,
+                terms: None,
                 venue_order_id: o.order_pubkey,
                 client_id: None,
                 created_at: o.created_at.map(|s| s * 1000),
@@ -773,6 +779,9 @@ impl Venue for JupPredict {
             collateral_usd: None,
             available_usd,
             margin_used_usd: None,
+            balances: vec![],
+            pools: vec![],
+            twaps: vec![],
         })
     }
 

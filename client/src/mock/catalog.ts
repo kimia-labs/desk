@@ -2,14 +2,14 @@ import type { Market, NewsItem, Position, PredictionEvent, Venue } from "@/model
 
 // Mock universe. Shapes = src/model.ts so real Rust feeds swap in without touching widgets.
 
-type PerpSeed = { coin: string; price: number; decimals: number; tick: number; maxLeverage: number; venues: Venue[] };
+type PerpSeed = { coin: string; price: number; decimals: number; tick: number; lot: number; maxLeverage: number; venues: Venue[] };
 
 const PERPS: PerpSeed[] = [
-  { coin: "SOL", price: 196.61, decimals: 2, tick: 0.01, maxLeverage: 20, venues: ["pacifica", "phoenix"] },
-  { coin: "BTC", price: 97120.5, decimals: 1, tick: 0.5, maxLeverage: 50, venues: ["pacifica", "phoenix"] },
-  { coin: "ETH", price: 3640.2, decimals: 2, tick: 0.05, maxLeverage: 50, venues: ["pacifica", "phoenix"] },
-  { coin: "HYPE", price: 24.7, decimals: 3, tick: 0.001, maxLeverage: 10, venues: ["pacifica"] },
-  { coin: "JUP", price: 0.8123, decimals: 4, tick: 0.0001, maxLeverage: 10, venues: ["pacifica"] },
+  { coin: "SOL", price: 196.61, decimals: 2, tick: 0.01, lot: 0.01, maxLeverage: 20, venues: ["pacifica", "phoenix", "hyperliquid"] },
+  { coin: "BTC", price: 97120.5, decimals: 1, tick: 0.5, lot: 0.00001, maxLeverage: 50, venues: ["pacifica", "phoenix", "hyperliquid"] },
+  { coin: "ETH", price: 3640.2, decimals: 2, tick: 0.05, lot: 0.0001, maxLeverage: 50, venues: ["pacifica", "phoenix", "hyperliquid"] },
+  { coin: "HYPE", price: 24.7, decimals: 3, tick: 0.001, lot: 0.01, maxLeverage: 10, venues: ["pacifica", "hyperliquid"] },
+  { coin: "JUP", price: 0.8123, decimals: 4, tick: 0.0001, lot: 1, maxLeverage: 10, venues: ["pacifica"] },
 ];
 
 export const EVENTS: PredictionEvent[] = [
@@ -73,6 +73,15 @@ const PREDICTION_NAMES: Record<string, string> = {
   "sol-etf-1b": "SOL ETFs $1B inflows in Q1?",
 };
 
+const TAKER_FEES: Record<string, number> = { pacifica: 0.0004, phoenix: 0.00035, hyperliquid: 0.00045 };
+
+/** Hyperliquid's extras: a coin on its spot book, a builder exchange's perp ("xyz") and an isolated-only one. */
+const HYPERLIQUID_EXTRAS: (Market & { price: number })[] = [
+  { symbol: "@107", name: "HYPE/USDC", kind: "spot" as const, price: 24.68, decimals: 3, lot: 0.01, isolatedOnly: false, costs: { takerFee: 0.0007, makerFee: 0.0004, maintMargin: 0 } },
+  { symbol: "xyz:TSLA", name: "xyz:TSLA-PERP", kind: "perp" as const, price: 412.3, decimals: 2, lot: 0.001, maxLeverage: 10, isolatedOnly: false, costs: { takerFee: 0.0009, makerFee: 0.0003, maintMargin: 0.05 } },
+  { symbol: "xyz:GOLD", name: "xyz:GOLD-PERP", kind: "perp" as const, price: 4310.5, decimals: 1, lot: 0.0001, maxLeverage: 20, isolatedOnly: true, costs: { takerFee: 0.0009, makerFee: 0.0003, maintMargin: 0.025 } },
+].map((m) => ({ ...m, id: `hyperliquid:${m.symbol}`, venue: "hyperliquid" as const, tick: 10 ** -m.decimals, minNotionalUsd: 10 }));
+
 export const MARKETS: Market[] = [
   ...PERPS.flatMap((p) =>
     p.venues.map(
@@ -84,11 +93,12 @@ export const MARKETS: Market[] = [
         name: `${p.coin}-PERP`,
         decimals: p.decimals,
         tick: p.tick,
+        lot: p.lot,
         maxLeverage: p.maxLeverage,
         isolatedOnly: false,
-        // live base-tier taker fees; Pacifica's $10 minimum order
-        costs: { takerFee: venue === "phoenix" ? 0.00035 : 0.0004, makerFee: 0.00015, maintMargin: 0.5 / p.maxLeverage },
-        minNotionalUsd: venue === "pacifica" ? 10 : undefined,
+        // live base-tier taker fees; Pacifica's and Hyperliquid's $10 minimum order
+        costs: { takerFee: TAKER_FEES[venue], makerFee: 0.00015, maintMargin: 0.5 / p.maxLeverage },
+        minNotionalUsd: venue === "phoenix" ? undefined : 10,
       }),
     ),
   ),
@@ -108,26 +118,29 @@ export const MARKETS: Market[] = [
       };
     }),
   ),
+  ...HYPERLIQUID_EXTRAS.map(({ price: _, ...m }) => m),
 ];
 
 /** Seed price per market id; perps share a base price across venues. */
 export function seedPrice(market: Market) {
   if (market.kind === "prediction") return PREDICTION_PRICES[market.symbol];
+  const extra = HYPERLIQUID_EXTRAS.find((m) => m.id === market.id);
+  if (extra) return extra.price;
   const base = PERPS.find((p) => p.coin === market.symbol)!.price;
   return market.venue === "phoenix" ? base * 1.0004 : base;
 }
 
 /** Collateral (perps) or cash (predictions) per venue; positions add uPnL / value on top. */
-export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, jupiter_predict: 412, solana: 0 };
+export const COLLATERAL: Record<Venue, number> = { pacifica: 6090, phoenix: 4932, hyperliquid: 0, jupiter_predict: 412, solana: 0 };
 
-type PositionSeed = Pick<Position, "venue" | "kind" | "symbol" | "side" | "size" | "entry" | "margin" | "liqPx" | "claimable" | "positionPubkey">;
+type PositionSeed = Pick<Position, "venue" | "kind" | "symbol" | "side" | "size" | "entry" | "margin" | "claimable" | "positionPubkey">;
 
 export const POSITION_SEEDS: PositionSeed[] = [
-  { venue: "pacifica", kind: "perp", symbol: "SOL", side: "long", size: 12, entry: 188.4, margin: 452.16, liqPx: 151.2 },
-  { venue: "pacifica", kind: "perp", symbol: "BTC", side: "short", size: 0.05, entry: 98400, margin: 984, liqPx: 117_900 },
-  { venue: "pacifica", kind: "perp", symbol: "HYPE", side: "long", size: 120, entry: 22.1, margin: 530.4, liqPx: 17.9 },
-  { venue: "phoenix", kind: "perp", symbol: "SOL", side: "short", size: 8, entry: 199.9, margin: 319.84, liqPx: 241.6 },
-  { venue: "phoenix", kind: "perp", symbol: "ETH", side: "long", size: 1.2, entry: 3580, margin: 859.2, liqPx: 2930 },
+  { venue: "pacifica", kind: "perp", symbol: "SOL", side: "long", size: 12, entry: 188.4, margin: 452.16 },
+  { venue: "pacifica", kind: "perp", symbol: "BTC", side: "short", size: 0.05, entry: 98400, margin: 984 },
+  { venue: "pacifica", kind: "perp", symbol: "HYPE", side: "long", size: 120, entry: 22.1, margin: 530.4 },
+  { venue: "phoenix", kind: "perp", symbol: "SOL", side: "short", size: 8, entry: 199.9, margin: 319.84 },
+  { venue: "phoenix", kind: "perp", symbol: "ETH", side: "long", size: 1.2, entry: 3580, margin: 859.2 },
   { venue: "jupiter_predict", kind: "prediction", symbol: "sol-300-mar", side: "yes", size: 500, entry: 0.18, margin: 0 },
   { venue: "jupiter_predict", kind: "prediction", symbol: "fed-cut-jan", side: "no", size: 300, entry: 0.62, margin: 0 },
   { venue: "jupiter_predict", kind: "prediction", symbol: "btc-120k", side: "yes", size: 800, entry: 0.21, margin: 0 },

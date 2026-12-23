@@ -33,7 +33,7 @@ function View({ id, market }: { id: string; config: EventCardConfig; market: Mar
               {event.category}
             </Badge>
             <span>
-              Ends in <span className="font-mono text-foreground">{formatCountdown(event.endsAt, now)}</span>
+              Ends in <span className="tabular-nums text-foreground">{formatCountdown(event.endsAt, now)}</span>
             </span>
           </div>
           <h3 className="text-[15px] leading-snug font-medium">{event.title}</h3>
@@ -47,7 +47,7 @@ function View({ id, market }: { id: string; config: EventCardConfig; market: Mar
 
         <div className="mt-auto flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
           <span>
-            Vol <span className="font-mono text-foreground">{formatCompactUsd(event.volumeUsd)}</span>
+            Vol <span className="tabular-nums text-foreground">{formatCompactUsd(event.volumeUsd)}</span>
           </span>
           <Badge variant="outline" className="gap-1 text-[11px] text-muted-foreground">
             <VenueLogo venue="jupiter_predict" size={12} />
@@ -71,7 +71,7 @@ function OutcomeRow({ outcome, active, link }: { outcome: PredictionOutcome; act
     <li className={cn("flex flex-col gap-1.5 rounded-control p-2", active && "bg-panel-2")}>
       <div className="flex items-center justify-between gap-2 text-[12px]">
         <span className="truncate">{outcome.label}</span>
-        <span className="font-mono tabular-nums">{pct === undefined ? "—" : `${formatNumber(pct, 0)}%`}</span>
+        <span className="tabular-nums">{pct === undefined ? "—" : `${formatNumber(pct, 0)}%`}</span>
       </div>
       <div
         role="progressbar"
@@ -91,7 +91,7 @@ function OutcomeRow({ outcome, active, link }: { outcome: PredictionOutcome; act
           onClick={() => buy("yes")}
           className="bg-pos/10 text-pos hover:bg-pos/20 hover:text-pos"
         >
-          Buy Yes {yes !== undefined && <span className="font-mono">{formatCents(yes)}</span>}
+          Buy Yes {yes !== undefined && <span className="tabular-nums">{formatCents(yes)}</span>}
         </Button>
         <Button
           size="xs"
@@ -100,7 +100,7 @@ function OutcomeRow({ outcome, active, link }: { outcome: PredictionOutcome; act
           onClick={() => buy("no")}
           className="bg-neg/10 text-neg hover:bg-neg/20 hover:text-neg"
         >
-          Buy No {yes !== undefined && <span className="font-mono">{formatCents(1 - yes)}</span>}
+          Buy No {yes !== undefined && <span className="tabular-nums">{formatCents(1 - yes)}</span>}
         </Button>
       </div>
     </li>

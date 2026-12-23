@@ -2,9 +2,9 @@ import { useEffect, useEffectEvent, useRef, useState, type KeyboardEvent } from 
 import { toast } from "sonner";
 import { motion } from "motion/react";
 import { IconArrowsExchange, IconLoader2 } from "@tabler/icons-react";
+import { CoinIcon } from "@/components/market";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Label } from "@/components/ui/label";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { playFill } from "@/lib/sound";
@@ -14,22 +14,25 @@ import { isTyping } from "@/lib/hotkeys";
 import { authorize } from "@/lib/touchId";
 import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
+import { isVenueSpot } from "@/lib/venueSpot";
 import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
+import { HyperliquidKey } from "@/components/HyperliquidKey";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
-import { VENUE_LABEL, isPerpVenue, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
+import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderAnswer, type OrderRequest, type Side } from "@/model";
 import {
-  DEFAULT_SLIPPAGE_BPS,
+  availableFor,
+  DEFAULT_LOT,
   PREDICT_MIN_USD,
-  TAKER_FEE,
   decimal,
-  estLiq,
+  exitWarning,
   findReducible,
   floorToStep,
   insufficient,
   leverageError,
   marginFor,
+  minOrderSize,
+  minOrderText,
   needsReview,
-  orderOutcome,
   priceError,
   sizeError,
   stepDecimals,
@@ -37,24 +40,34 @@ import {
   wireTpsl,
   type PerpSide,
 } from "@/lib/trading";
+import { feeOf } from "@/lib/pairs";
+import { UNKNOWN_LOT, isUnconfirmed, leverageOn, peersOf, routeText, sizeText, splitReport, type Route, type RouteLeg } from "@/lib/bestVenue";
 import { source, toErrorDto } from "@/data/source";
 import { tickerSub, useSubs } from "@/data/connect";
 import { useAccount, usePositions } from "@/store/account";
 import { useBoards, useWidgetLink, type LinkColor } from "@/store/boards";
-import { findMarket, useMarket } from "@/store/market";
-import { noteSubmit, record } from "@/store/journal";
-import { useSettings } from "@/store/settings";
-import { openFunds, useUi } from "@/store/ui";
+import { useMarginMode } from "@/store/marginMode";
+import { STALE_AFTER_MS, findMarket, resolveMarkets, useMarket } from "@/store/market";
+import { announce, checkFlight, holdUnconfirmed, isLocked, lock, lockKey, setFlight, unlock, useFlights, type Flight } from "@/store/flights";
+import { noteSubmit } from "@/store/journal";
+import { useSession } from "@/store/session";
+import { marketSlippageBps, useSettings } from "@/store/settings";
+import { hasFunds, openFunds, useUi, type VenueGate } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
 import { AdvancedFields, LadderPreview } from "./AdvancedFields";
-import { AmountField, CheckField } from "./fields";
+import { AmountField, CheckField, Segmented } from "./fields";
+import { BestVenue, routeRows } from "./bestVenue";
+import { sendRoute, type SentLeg } from "./bestVenue/send";
+import { useVenues } from "./bestVenue/useVenues";
 import {
   DEFAULT_DRAFT,
   TYPE_INFO,
   algoKind,
   draftError,
   isSplit,
+  isVenueTwap,
   isStop,
+  placesAtPrice,
   ladderAverage,
   ladderFor,
   reviewLeverage,
@@ -64,18 +77,27 @@ import {
   supportsPostOnly,
   supportsTpsl,
   typeLabel,
+  typedPriceWarning,
   type AdvancedDraft,
   type TicketType,
 } from "./orderTypes";
+import { carryOver } from "./carryOver";
 import type { DesignerInputs } from "./designerDraft";
+import { KeyFigures, splitKeyRows } from "./KeyFigures";
+import { liqAfter, liqText } from "./liq";
 import { RiskSizing } from "./RiskSizing";
-import { LeverageField } from "./LeverageField";
+import { marginNote, sizeByRisk, type RiskDraft } from "./riskSize";
+import { LeverageNotes, LeverageSetting, LeverageWarning } from "./LeverageField";
+import { leverageChanges, leverageText, sentLeverage, ticketLeverage, useVenueLeverage, type LeveragePick } from "./leverage";
+import { NetExposureLine } from "./NetExposureLine";
 import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, type TpslLegs } from "./TpslSection";
 import { TypeMenu } from "./TypeMenu";
 import { useDesignerDraft } from "./useDesignerDraft";
 import { PredictionQuotePreview, predictionQuoteRows, usePredictionQuote } from "./predictionQuote";
 import { PreTradeCheck } from "./preTrade";
 import { SpotTicket } from "./spot";
+import { MarginModeField } from "./MarginModeField";
+import { VenueSpotTicket } from "./VenueSpotTicket";
 
 type Config = { market?: MarketRef };
 
@@ -91,45 +113,50 @@ type Quote = {
   rows: [string, string][];
 };
 
-type Flight = {
-  clientId: string;
-  venue: Market["venue"];
-  phase: "sending" | "checking";
-  since: number;
-  /** captured at click: the toast describes what was sent, not the current inputs */
-  describe: string;
-  /** short "Long 1.5 SOL" for the fill toast */
-  label: string;
-  requested: number;
-};
+/** A size-preset or best-price hotkey under way. It decides what is sent; what is typed in the ticket stays as it is. */
+type HotkeyOrder = { isLong: boolean; size: string; unit: "base" | "usd"; /** Limit at this price, post-only; none = at market. */ limit?: number };
 
 const STILL_CHECKING_MS = 10_000;
-const DEFAULT_LOT = 0.01;
-const SUBMIT_LONG = "skeuo bg-pos text-neutral-950 hover:bg-pos/90";
-const SUBMIT_SHORT = "skeuo bg-neg text-neutral-950 hover:bg-neg/90";
+const SUBMIT_LONG = "bg-pos text-neutral-950";
+const SUBMIT_SHORT = "bg-neg text-neutral-950";
 const USD_STEP = 1;
 const USD_DECIMALS = 2;
 const SIZE_PCT_CHIPS = [25, 50, 75, 100];
 const trim = (n: number, decimals = 4) => String(Number(n.toFixed(decimals)));
 
-function Ticket({ id, config, market }: { id: string; config: Config; market: Market }) {
+/** Gate the venue's refusal puts on it for this session. */
+function gateOf(err: ErrorDto): VenueGate | null {
+  if (err.kind === "rejected" && err.code === BETA_CODE) return "beta_required";
+  return err.kind === "geo_blocked" || err.kind === "not_onboarded" ? err.kind : null;
+}
+
+/** `isMerged`: no venue picked. `market` then only sizes and prices the inputs, and the order goes to the best venue. */
+function Ticket({ id, config, market, isMerged }: { id: string; config: Config; market: Market; isMerged: boolean }) {
   const isPrediction = market.kind === "prediction";
   const link = useWidgetLink(id);
   const wallet = useAccount((s) => s.wallet);
-  const availableUsd = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.availableUsd);
+  const availableOn = (m: Market) => availableFor(useAccount.getState().desk?.venues.find((v) => v.venue === m.venue), m.symbol);
+  const availableUsd = useAccount(() => {
+    if (!isMerged) return availableOn(market);
+    const known = peersOf(market, useMarket.getState().markets).flatMap((m) => availableOn(m) ?? []);
+    return known.length ? Math.max(...known) : undefined;
+  });
   const available = availableUsd ?? 0;
   const positions = usePositions();
   useSubs([tickerSub(market), { type: "book", venue: market.venue, symbol: market.symbol, depth: 1 }]);
   const feed = useMarket((s) => s.feeds[market.venue]);
   const ticker = useMarket((s) => s.tickers[market.id]);
   const book = useMarket((s) => s.books[market.id]);
-  const gate = useUi((s) => s.venueGates[market.venue]);
+  // Known up front: an unlinked account has $0, so no order would ever get far enough to be refused.
+  const isUnlinked = market.venue === "hyperliquid" && wallet.kind === "key" && !wallet.hyperliquid;
+  const gate = useUi((s) => (isMerged ? undefined : isUnlinked ? "not_onboarded" : s.venueGates[market.venue]));
   const confirmOrders = useSettings((s) => s.confirmOrders);
   const largeOrderPct = useSettings((s) => s.largeOrderPct);
   const sizePresets = useSettings((s) => s.sizePresets);
+  const maxSlippageBps = useSettings((s) => s.maxSlippageBps);
   const now = useNow();
 
-  const [isLong, setIsLong] = useState(true);
+  const [typedLong, setIsLong] = useState(true);
   /** Thumb position while dragging: the size is floored to the lot, so the derived % lags and jumps. */
   const [dragPct, setDragPct] = useState<number | null>(null);
   const [orderType, setOrderType] = useState<TicketType>("market");
@@ -139,54 +166,108 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const [limit, setLimit] = useState({ marketId: "", value: "" });
   const [sizeInput, setSizeInput] = useState("");
   const [unit, setUnit] = useState<"base" | "usd">("base");
-  const [leverage, setLeverage] = useState(5);
+  // the trader's own pick belongs to one market; without one the venue's setting stands
+  const [pick, setPick] = useState<LeveragePick>();
   const [reduceOnly, setReduceOnly] = useState(false);
+  // size typed as an amount, or worked out from the risk and the stop-loss
+  const [sizeBy, setSizeBy] = useState<"amount" | "risk">("amount");
+  const [risk, setRisk] = useState<RiskDraft>({ input: "", unit: "usd" });
   const [amountInput, setAmountInput] = useState("");
   const [tpsl, setTpsl] = useState(EMPTY_TPSL);
   // open review; pct set when the large-order guard opened it
-  const [review, setReview] = useState<{ pct?: number } | null>(null);
+  const [review, setReview] = useState<{ pct?: number; route?: Route } | null>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   // One order at a time. "checking" = venue never confirmed (ErrorDto unknown): it may have
   // landed, so the ticket stays locked until orderStatus settles it. Never auto-retried.
-  const [flight, setFlight] = useState<Flight | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const key = lockKey(id, wallet.pubkey);
+  const held = useFlights((s) => s.locks[key]);
+  const flight = held?.flight ?? null;
   const [busyUntil, setBusyUntil] = useState(0);
-  const busy = useRef(false);
+  const venueLeverage = useVenueLeverage(market, !isPrediction && wallet.kind === "key", held === undefined);
+  const marginMode = useMarginMode([market], !isPrediction && wallet.kind === "key");
+  const lev = ticketLeverage(market, venueLeverage, pick?.marketId === market.id ? pick.value : undefined, reduceOnly);
+  const leverage = lev.value;
   // nonce of the hotkey order to submit once its size/side/type state has rendered
   const [hotkeySubmit, setHotkeySubmit] = useState(0);
+  const [hotkey, setHotkey] = useState<HotkeyOrder | null>(null);
+  const closeReview = () => {
+    setReview(null);
+    setHotkey(null);
+  };
+
+  const [shownMarket, setShownMarket] = useState(market);
+  /** trigger picked on a chart of another market, filled in once the ticket gets there */
+  const [stopPick, setStopPick] = useState<{ marketId: string; trigger: string } | null>(null);
+  if (shownMarket.id !== market.id) {
+    setShownMarket(market);
+    const kept = carryOver(shownMarket, market, { sizeInput, unit, draft, tpsl });
+    setSizeInput(kept.sizeInput);
+    setDraft(stopPick?.marketId === market.id ? { ...kept.draft, trigger: stopPick.trigger } : kept.draft);
+    setStopPick(null);
+    setTpsl(kept.tpsl);
+    closeReview();
+  }
 
   const applyPreset = (value: number) => {
     setUnit(sizePresets.unit);
     setSizeInput(String(value));
   };
-  const placePresetOrder = (presetIndex: number, nonce: number) => {
+  const placePresetOrder = (presetIndex: number, side: Side | undefined, nonce: number) => {
     if (isPrediction) return void toast.error("Hotkey orders trade perps only");
     const value = sizePresets.values[presetIndex];
     if (value === undefined) return void toast.error(`Size preset ${presetIndex + 1} isn't set`);
-    setOrderType("market");
-    applyPreset(value);
+    setHotkey({ isLong: side === "long", size: String(value), unit: sizePresets.unit });
     setHotkeySubmit(nonce);
   };
 
-  /** Chart right-click: Click mode places right away, anything else prefills a limit. */
-  const applyChartPrice = (target: Market, price: number, nonce: number) => {
-    setLimit({ marketId: target.id, value: String(price) });
-    if (orderType !== "click") return setOrderType("limit");
+  /** The ticket's own size, resting at the best price of its side as it is now. */
+  const placeAtBest = (side: Side | undefined, nonce: number) => {
+    if (isPrediction) return void toast.error("Hotkey orders trade perps only");
+    if (isMerged) return void toast.error("Pick one venue for a limit order");
+    if (sizeBy === "risk") return void toast.error("Set the ticket to size by amount to use this hotkey");
+    const best = (side === "long" ? book?.bids : book?.asks)?.[0]?.price;
+    if (!best || Date.now() - (book?.updatedAt ?? 0) > STALE_AFTER_MS) return void toast.error("Waiting for a live price");
+    setHotkey({ isLong: side === "long", size: sizeInput, unit, limit: best });
+    setHotkeySubmit(nonce);
+  };
+
+  const applyPrice = (target: Market, price: number, canPlace: boolean, nonce: number) => {
+    setLimit({ marketId: target.id, value: decimal(price, stepDecimals(target.tick, target.decimals)) });
+    if (!placesAtPrice(orderType, canPlace)) return setOrderType("limit");
     if (draft.clickSide !== "auto") setIsLong(draft.clickSide === "buy");
     setHotkeySubmit(nonce);
   };
 
-  useTicketIntent({ id, config, link, market, setIsLong, applyChartPrice, placePresetOrder });
+  const applyStop = (target: Market, price: number) => {
+    const trigger = decimal(price, stepDecimals(target.tick, target.decimals));
+    setOrderType("stop_market");
+    patchDraft({ trigger });
+    setStopPick(target.id === market.id ? null : { marketId: target.id, trigger });
+  };
 
-  const type: TicketType = isPrediction ? "market" : orderType;
+  useTicketIntent({ id, config, link, market, setIsLong, setReduceOnly, applyPrice, applyStop, placePresetOrder, placeAtBest });
+
+  const typedType: TicketType = isPrediction ? "market" : orderType;
+  // from here on: the order that goes out, which a hotkey order replaces for one send
+  const type: TicketType = hotkey ? (hotkey.limit ? "limit" : "market") : typedType;
+  const isLong = hotkey ? hotkey.isLong : typedLong;
+  const canSizeByRisk = !isPrediction && !reduceOnly && supportsTpsl(typedType);
+  const isByRisk = !hotkey && canSizeByRisk && sizeBy === "risk";
+  const sizeUnit = hotkey ? hotkey.unit : isByRisk ? "base" : unit;
   const route = TYPE_INFO[type].route;
-  const limitPrice = limit.marketId === market.id ? Number(limit.value) || 0 : 0;
+  const isPostOnly = hotkey?.limit ? true : draft.postOnly;
+  const limitPrice = hotkey?.limit ?? (limit.marketId === market.id ? Number(limit.value) || 0 : 0);
+  const onVenueTwap = isVenueTwap(type, draft, market.venue);
+  // an algo's orders name no leverage: isolated on Phoenix that means the full value as margin
+  const isFullMargin = route === "algo" && market.venue === "phoenix" && marginMode === "isolated";
+  const usedLeverage = isFullMargin ? 1 : leverage;
+  /** What the order goes out at, for the isolated estimate; undefined = not known. */
+  const knownLeverage = isFullMargin ? 1 : route === "algo" ? venueLeverage : lev.isKnown ? leverage : undefined;
   const last = ticker?.last ?? 0;
   const venueQuote = usePredictionQuote(market.symbol, isLong ? "yes" : "no", Number(amountInput) || 0, isPrediction);
   const lot = market.lot ?? DEFAULT_LOT;
   // unknown lot: any precision (the venue decides)
   const lotDecimals = market.lot ? stepDecimals(market.lot, 0) : undefined;
-  const minOrder = Math.max(lot, market.minSize ?? 0);
   // taker side fills market orders; own side (touch) is where makers rest
   const takerTop = isLong ? book?.asks[0]?.price : book?.bids[0]?.price;
   const touch = (isLong ? book?.bids[0]?.price : book?.asks[0]?.price) ?? last;
@@ -214,6 +295,22 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     }
   }
 
+  const reference = referencePrice();
+  const equityUsd = useAccount((s) => s.desk?.venues.find((v) => v.venue === market.venue)?.equityUsd);
+  const risked = isByRisk
+    ? sizeByRisk({ draft: risk, equityUsd, entry: reference, stop: resolveLegs(tpsl, reference, isLong ? "long" : "short").stopLoss?.trigger, lot, feeRate: feeOf(market), symbol: market.symbol })
+    : null;
+  const sizeNum = risked ? risked.size : Number(hotkey ? hotkey.size : sizeInput) || 0;
+  /** What the venue values the order at, on the low side, for its minimum. */
+  function minimumPrice(): number {
+    if (type === "scale") return Math.min(Number(draft.priceA) || 0, Number(draft.priceB) || 0);
+    return TYPE_INFO[type].group === "Market" ? Math.min(reference, ticker?.mark || Infinity) : reference;
+  }
+  // closing is never held to the dollar minimum here: the venue decides
+  const minOrder = minOrderSize(market, reduceOnly ? 0 : minimumPrice());
+  /** The size as asked for; the best venue cuts it to its own size step. */
+  const askedSize = sizeUnit === "base" ? sizeNum : reference > 0 ? sizeNum / reference : 0;
+
   let quote: Quote;
   if (isPrediction) {
     const side: Side = isLong ? "yes" : "no";
@@ -233,14 +330,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   } else {
     const side: Side = isLong ? "long" : "short";
     const orderSide = isLong ? "buy" : "sell";
-    const reference = referencePrice();
-    const sizeNum = Number(sizeInput) || 0;
-    const size = unit === "base" ? sizeNum : reference > 0 ? sizeNum / reference : 0;
+    // a USD size is cut to whole size steps, so what shows is what is sent
+    const size = sizeUnit === "base" ? sizeNum : floorToStep(askedSize, market.lot ?? UNKNOWN_LOT);
     rungs = ladderFor(type, draft, { side: orderSide, size, quote: touch, tick: market.tick, lot, minOrder, venue: market.venue });
     const price = ladderAverage(rungs) || reference;
     const notional = size * price;
-    const fee = notional * TAKER_FEE;
-    const margin = reduceOnly ? 0 : marginFor(notional, leverage);
+    const fee = notional * feeOf(market);
+    const margin = reduceOnly ? 0 : marginFor(notional, usedLeverage);
     const verb = route === "single" ? "" : `${TYPE_INFO[type].name} `;
     quote = {
       side,
@@ -248,11 +344,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       size,
       cost: margin + fee,
       fee,
-      label: `${verb}${isLong ? "Long" : "Short"}${size > 0 ? ` ${trim(size)}` : ""} ${market.symbol}`,
+      label: `${verb}${isLong ? "Long" : "Short"}${size > 0 ? ` ${sizeText(size, market)}` : ""} ${market.symbol}`,
       rows: [
         [rungs.length ? "Avg price" : "Est. entry", price > 0 ? formatNumber(price, market.decimals) : "—"],
-        ...previewRows(type, draft, { size, lot, quote: touch, side: orderSide, symbol: market.symbol, decimals: market.decimals }),
-        ["Est. liq.", price > 0 && !reduceOnly ? formatNumber(estLiq(price, side, leverage), market.decimals) : "—"],
+        ...previewRows(type, draft, { size, lot, quote: touch, side: orderSide, symbol: market.symbol, decimals: market.decimals, venue: market.venue }),
+        ["Order value", formatUsd(notional)],
+        ...(type === "market" ? [["Max slippage", `${formatNumber(maxSlippageBps / 100)}%`] as [string, string]] : []),
+        ["Est. liq.", reduceOnly ? "—" : liqText(market, isLong ? "long" : "short", size, price, fee, knownLeverage)],
         ["Fee", formatUsd(fee)],
         ["Margin req.", formatUsd(margin)],
       ],
@@ -261,20 +359,52 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
 
   const perpSide: PerpSide = isLong ? "long" : "short";
   const priceDecimals = stepDecimals(market.tick, market.decimals);
-  // legs apply only while the section is visible and open (what you see is what gets sent)
-  const hasTpsl = !isPrediction && !reduceOnly && tpsl.open && supportsTpsl(type);
+  // typed legs count while collapsed too: the header names them
+  const hasTpsl = !isPrediction && !reduceOnly && supportsTpsl(type);
   const legs: TpslLegs = hasTpsl ? resolveLegs(tpsl, quote.price, perpSide) : {};
   const tpslErrors = validateTpsl({ entry: quote.price, side: perpSide, ...legs });
   const tpslError = tpslErrors.takeProfit ?? tpslErrors.stopLoss;
   const tpslRows = tpslReviewRows(legs, market.decimals);
 
   const reducible = isPrediction ? -1 : findReducible(positions, market, quote.side);
-  const reason = blockReason();
+  const venues = useVenues(
+    market,
+    { side: perpSide, size: askedSize, leverage, setLeverage: lev.toSend, reduceOnly, slippageBps: marketSlippageBps(), ...legs },
+    !isPrediction && type === "market" && (isMerged || askedSize > 0),
+  );
+  // a venue row the trader clicked; a row of another coin's market no longer counts
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const picked = venues?.rows.find((r) => r.market.id === pickedId && (isMerged || r.market.id !== market.id));
+  const isRouted = isMerged || !!picked;
+  /** Where the pinned button sends when it isn't the ticket's own venue. Never falls back from a picked venue to another. */
+  const pinned = picked ? picked.route : isMerged ? venues?.best : undefined;
+  const routed = picked?.market ?? pinned?.legs[0].market ?? market;
+  const changesFor = (targets: Market[]) => (route === "algo" ? [] : leverageChanges(targets, market, positions, venueLeverage, lev.toSend));
+  const targets = isRouted ? (pinned?.legs.map((l) => l.market) ?? []) : [market];
+  const routeBlock = routeReason();
+  const reason = isRouted ? (routeBlock ?? pinnedReason()) : blockReason();
+
+  /** Why no venue can be sent to now; what only one venue lacks shows on its own row. */
+  function routeReason(): string | null {
+    if (wallet.kind === "none") return "Connect a wallet to trade";
+    if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
+    if (busyUntil > now) return `Busy, retrying in ${Math.ceil((busyUntil - now) / 1000)}s`;
+    if (type !== "market") return "Pick one venue for this order type";
+    if (askedSize <= 0) return risked?.problem ?? "Enter a size";
+    // a USD size is turned into coins at this market's price
+    if (sizeUnit === "usd" && now - (book?.updatedAt ?? 0) > STALE_AFTER_MS) return `No live ${VENUE_LABEL[market.venue]} price for a USD size`;
+    return tpslError ?? null;
+  }
+
+  function pinnedReason(): string | null {
+    if (pinned) return null;
+    if (picked) return `${VENUE_LABEL[picked.market.venue]}: ${picked.reason}`;
+    return venues?.split ? "Only the split can take this size" : "No venue can take this order";
+  }
 
   function blockReason(): string | null {
     if (wallet.kind === "none") return "Connect a wallet to trade";
     if (wallet.kind === "watch_only") return "Watch-only wallet can't sign";
-    if (market.isolatedOnly) return "Isolated-margin market, not supported yet";
     if (feed.status !== "live") return `${VENUE_LABEL[market.venue]} not connected`;
     // ticket only buys predictions; perps may still reduce
     if (gate === "geo_blocked" && (isPrediction || !reduceOnly)) return isPrediction ? "Buying not available in your region" : "Not available in your region";
@@ -282,7 +412,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     if (type === "click" && limitPrice <= 0) return "Right-click the chart to place";
     if (type === "limit" && limitPrice <= 0) return "Enter a limit price";
     if (isStop(type) && market.venue === "phoenix") return "Phoenix has no stop orders";
-    if (quote.size <= 0) return isPrediction ? "Enter an amount" : "Enter a size";
+    if (isPrediction ? quote.size <= 0 : sizeNum <= 0) return isPrediction ? "Enter an amount" : (risked?.problem ?? "Enter a size");
     const typeError = isPrediction ? null : draftError(type, draft, { venue: market.venue, size: quote.size, minOrder, side: isLong ? "buy" : "sell", last });
     if (typeError) return typeError;
     const inputError = isPrediction ? null : perpInputError();
@@ -298,13 +428,15 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     return null;
   }
 
-  /** Size on lot (a USD size is converted, so only the minimum applies), typed prices on tick, leverage in range. */
+  /** Size on lot and above the minimum, typed prices on tick, leverage in range. */
   function perpInputError(): string | null {
-    const sizeProblem = sizeError(quote.size, { minOrder, lot: unit === "base" ? market.lot : undefined, symbol: market.symbol });
+    if (askedSize <= 0) return "Waiting for a price";
+    if (quote.size < minOrder) return minOrderText(minOrder, market.symbol, reference);
+    const sizeProblem = sizeError(quote.size, { minOrder, lot: market.lot, symbol: market.symbol });
     if (sizeProblem) return sizeProblem;
     const priceProblem = typedPrices().map(([name, price]) => priceError(price, market.tick, name)).find((e) => e !== null);
     if (priceProblem) return priceProblem;
-    return route === "algo" ? null : leverageError(leverage, market.maxLeverage);
+    return lev.toSend === undefined ? null : leverageError(lev.toSend, market.maxLeverage);
   }
 
   function typedPrices(): [string, number][] {
@@ -329,8 +461,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const designer = useDesignerDraft({
     id,
     marketId: market.id,
-    isEnabled: !isPrediction,
-    inputs: { type, isLong, limit: limit.marketId === market.id ? limit.value : "", draft, tpsl },
+    isEnabled: !isPrediction && !isMerged,
+    inputs: { type: typedType, isLong: typedLong, limit: limit.marketId === market.id ? limit.value : "", draft, tpsl },
     source: { type, isLong, limitPrice, draft, legs, entry: quote.price, touch },
     ctx: { last, touch, decimals: priceDecimals },
     label: quote.label,
@@ -343,38 +475,124 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
 
   const describe = `${quote.label}${isPrediction ? "" : ` ${market.name}`} on ${VENUE_LABEL[market.venue]}`;
 
-  const settle = () => {
-    setFlight(null);
-    busy.current = false;
+  /** Off-market prices typed on purpose are fine, but never go out on one keypress. */
+  const typedNote = isPrediction ? null : typedPriceWarning(type, draft, { side: isLong ? "buy" : "sell", limitPrice, taker: takerTop ?? last, last });
+  const exitNote = (route?: Route) => {
+    if (!legs.takeProfit && !legs.stopLoss) return null;
+    const parts = route?.legs ?? [{ market, size: quote.size, fill: quote.price, feeUsd: quote.fee }];
+    return exitWarning({ side: perpSide, price: quote.price, liqs: parts.map((l) => liqAfter(l.market, perpSide, l.size, l.fill, l.feeUsd, route ? sentLeverage(l.market, route.input) : knownLeverage)), ...legs });
   };
+  const noteFor = (route?: Route) => [typedNote, exitNote(route)].filter(Boolean).join(". ") || null;
+  const priceNote = noteFor(review?.route ?? (isRouted ? pinned : undefined));
+
+  /** The order landed: a second ⌘↵ must not send it again. Click mode sends one order per chart click, so its size stays. */
+  const clearSentSize = (isStopCleared = false) => {
+    if (hotkey || type === "click") return;
+    // without its stop a risk size is gone; with it, the risk has to go
+    if (isByRisk && !isStopCleared) setRisk((r) => ({ ...r, input: "" }));
+    setSizeInput((now) => (now === sizeInput ? "" : now));
+    setAmountInput((now) => (now === amountInput ? "" : now));
+  };
+  const onLanded = (result: OrderAnswer) => {
+    // a message on a fill = the venue didn't take an exit: keep it typed
+    const isTaken = !hotkey && !result.message;
+    if (isTaken) setTpsl(clearTpslLegs);
+    clearSentSize(isTaken);
+  };
+  const formatFill = (price: number) => (isPrediction ? formatCents(price) : `$${formatNumber(price, market.decimals)}`);
+  const newFlight = (f: Pick<Flight, "clientId" | "venue" | "describe" | "label" | "requested">): Flight => ({
+    ...f, phase: "sending", since: Date.now(), price: quote.price, formatPrice: formatFill, onLanded,
+  });
 
   async function execute() {
-    if (busy.current || reason) return;
-    busy.current = true;
-    setReview(null);
-    const approved = await authorize(isPrediction ? `${describe} · ${market.name}` : describe);
+    if (reason || !lock(key)) return;
+    closeReview();
+    const approved = await authorize(isPrediction ? `${describe} · ${market.name}` : describe).catch(() => false);
     if (!approved) {
-      busy.current = false;
+      unlock(key);
       toast.info("Touch ID cancelled");
       return;
     }
-    designer.end();
+    if (!hotkey) designer.end();
     if (route === "single") return sendSingle();
-    setFlight({ clientId: "", venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size });
+    setFlight(key, newFlight({ clientId: "", venue: market.venue, describe, label: quote.label, requested: quote.size }));
     try {
       await (route === "batch" ? sendScale() : sendAlgo());
     } catch (e) {
       onError(toErrorDto(e));
     } finally {
-      settle();
+      unlock(key);
     }
+  }
+
+  const routeVerb = isLong ? "Long" : "Short";
+  const legLabel = ({ market: m, size }: RouteLeg) => `${routeVerb} ${sizeText(size, m)} ${m.symbol}`;
+  const legDescribe = (leg: RouteLeg) => `${legLabel(leg)} on ${VENUE_LABEL[leg.market.venue]}`;
+  const routeDescribe = (route: Route) =>
+    route.legs.length === 1 ? legDescribe(route.legs[0]) : `${routeVerb} ${trim(route.size, 6)} ${market.symbol}: ${routeText(route)}`;
+
+  /** The pinned button on a routed venue, or a split: same guards as the submit button. */
+  function submitRoute(route: Route) {
+    if (isLocked(key) || routeBlock) return;
+    const checks = route.legs.map((l) =>
+      needsReview({ kind: "perp", notional: l.size * l.fill, leverage: leverageOn(l.market, route.input), reduceOnly }, availableOn(l.market), { confirmOrders, largeOrderPct }),
+    );
+    const pcts = checks.flatMap((c) => c.pct ?? []);
+    // a split is more than one order, so it is always read before it goes
+    if (route.legs.length > 1 || noteFor(route) || checks.some((c) => c.review)) return setReview({ route, pct: pcts.length ? Math.max(...pcts) : undefined });
+    void executeRoute(route);
+  }
+
+  async function executeRoute(route: Route) {
+    if (routeBlock || !lock(key)) return;
+    closeReview();
+    const isPerLeg = route.legs.length > 1 && useSession.getState().mode.mode !== "session";
+    if (!isPerLeg && !(await authorize(routeDescribe(route)).catch(() => false))) {
+      unlock(key);
+      toast.info("Touch ID cancelled");
+      return;
+    }
+    setFlight(key, newFlight({ clientId: "", venue: market.venue, describe: routeDescribe(route), requested: route.size }));
+    settleRoute(route, await sendRoute(route, isPerLeg ? (leg) => authorize(legDescribe(leg)) : undefined));
+  }
+
+  function settleRoute(route: Route, sent: SentLeg[]) {
+    const flights = sent.map(({ order, outcome: { leg } }) =>
+      newFlight({ clientId: order.clientId, venue: leg.market.venue, describe: legDescribe(leg), label: legLabel(leg), requested: leg.size }),
+    );
+    const [first, ...waiting] = flights.filter((_, i) => isUnconfirmed(sent[i].outcome));
+    if (first) holdUnconfirmed(key, { ...first, waiting });
+    else unlock(key);
+
+    const outcomes = sent.map((s) => s.outcome);
+    if (outcomes.every((o) => "notSent" in o)) {
+      const why = outcomes.map((o) => `${VENUE_LABEL[o.leg.market.venue]}: ${"notSent" in o ? o.notSent : ""}`);
+      return void toast.error(`Nothing was sent. ${why.join(". ")}.`);
+    }
+    if (outcomes.length === 1) {
+      const [o] = outcomes;
+      if ("answer" in o) announce(o.answer, flights[0]);
+      else if ("error" in o && !isUnconfirmed(o)) onError(o.error, o.leg.market.venue);
+      return;
+    }
+    for (const o of outcomes) {
+      const { venue } = o.leg.market;
+      if ("answer" in o) clearGate(venue);
+      if ("error" in o && gateOf(o.error)) useUi.getState().setVenueGate(venue, gateOf(o.error));
+    }
+    const { isDone, text } = splitReport(routeDescribe(route), outcomes);
+    toast[isDone ? "success" : "warning"](text, isDone ? undefined : { duration: Infinity });
+    if (outcomes.some((o) => "answer" in o && o.answer.filledSize > 0)) playFill();
+    if (isDone && !hotkey) setTpsl(clearTpslLegs);
+    // the exits stay when a leg is missing: the trader may still place the rest with them. The size doesn't: part of it went
+    if (outcomes.some((o) => isUnconfirmed(o) || ("answer" in o && o.answer.filledSize > 0))) clearSentSize(isDone);
   }
 
   async function sendSingle() {
     // one clientId per click: the venue (and orderStatus) dedupe on it
     const order = buildOrder(crypto.randomUUID());
-    const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size };
-    setFlight(sent);
+    const sent = newFlight({ clientId: order.clientId, venue: market.venue, describe, label: quote.label, requested: quote.size });
+    setFlight(key, sent);
     const [bid, ask] = [book?.bids[0]?.price, book?.asks[0]?.price];
     noteSubmit(order.clientId, {
       venue: market.venue,
@@ -384,12 +602,12 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       preMark: ticker?.mark,
     });
     try {
-      report(await source.placeOrder(market.venue, order), sent);
-      settle();
+      announce(await source.placeOrder(market.venue, order, hotkey ? "hotkey" : "ticket"), sent);
+      unlock(key);
     } catch (e) {
       const err = toErrorDto(e);
-      if (err.kind === "unknown") return setFlight({ ...sent, phase: "checking", since: Date.now() });
-      settle();
+      if (err.kind === "unknown") return holdUnconfirmed(key, sent);
+      unlock(key);
       onError(err);
     }
   }
@@ -398,12 +616,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   async function sendScale() {
     const orders = rungs.map((r) => limitRequest(r.price, r.size));
     const ids = orders.map((o) => o.clientId);
-    const batch = summarizeBatch(await source.placeOrders(market.venue, orders), ids);
+    const batch = summarizeBatch(await source.placeOrders(market.venue, orders, "ticket"), ids);
     const checks = await Promise.allSettled(batch.unknownIds.map((clientId) => source.orderStatus(market.venue, clientId)));
     const landed = checks.filter((c) => c.status === "fulfilled" && c.value).length;
     const unconfirmed = checks.filter((c) => c.status === "rejected").length;
     const placed = batch.placed + landed;
     if (placed === 0 && unconfirmed === 0 && batch.firstError) return onError(batch.firstError);
+    if (placed + unconfirmed > 0) clearSentSize();
     const failed = orders.length - placed - unconfirmed;
     const parts = [`Scale: ${placed} / ${orders.length} placed · ${describe}`];
     if (failed > 0) parts.push(`${failed} failed${batch.firstError ? ` (${batch.firstError.message})` : ""}`);
@@ -413,66 +632,46 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   }
 
   async function sendAlgo() {
+    if (onVenueTwap) {
+      await source.venueTwapStart(market.venue, {
+        symbol: market.symbol,
+        side: isLong ? "buy" : "sell",
+        size: sizeText(quote.size, market),
+        minutes: Number(draft.minutes),
+        reduceOnly,
+        randomize: draft.irregular,
+      });
+      clearSentSize();
+      return void toast.success(`Started ${describe}. ${VENUE_LABEL[market.venue]} runs it, also with Desk closed. Track it in the Algos widget.`);
+    }
     await source.algoStart({
       venue: market.venue,
       symbol: market.symbol,
       side: isLong ? "buy" : "sell",
-      size: decimal(quote.size, stepDecimals(lot, 6)),
+      size: sizeText(quote.size, market),
       reduceOnly,
       kind: algoKind(type, draft),
     });
+    clearSentSize();
     toast.success(`Started ${describe}. Track it in the Algos widget.`);
   }
 
-  /** Manual only: ask the venue what became of the unconfirmed order. */
-  async function refresh() {
-    if (!flight || refreshing) return;
-    setRefreshing(true);
-    try {
-      const result = await source.orderStatus(flight.venue, flight.clientId);
-      if (result === null) toast.error(`Order didn't go through: ${flight.describe}. Nothing was filled.`);
-      else report(result, flight);
-      settle();
-    } catch (e) {
-      const err = toErrorDto(e);
-      if (err.kind !== "unknown") toast.error(`Couldn't check the order: ${err.message}`);
-      setFlight({ ...flight, since: Date.now() });
-    } finally {
-      setRefreshing(false);
-    }
+  /** The venue answered: whatever gated it this session no longer holds. */
+  function clearGate(venue: Market["venue"]) {
+    if (useUi.getState().venueGates[venue]) useUi.getState().setVenueGate(venue, null);
   }
 
-  function report(result: OrderResult, f: Flight) {
-    // venue answered: whatever gated it this session no longer holds
-    if (useUi.getState().venueGates[f.venue]) useUi.getState().setVenueGate(f.venue, null);
-    const price = result.avgPrice ?? quote.price;
-    const at = isPrediction ? formatCents(price) : `$${formatNumber(price, market.decimals)}`;
-    const o =
-      result.status === "filled"
-        ? { level: "success" as const, text: `Filled ${f.label} @ ${at} · ${VENUE_LABEL[f.venue]}` }
-        : orderOutcome(result, f.describe, f.requested, at);
-    toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
-    if (o.level !== "error") setTpsl(clearTpslLegs);
-    if (result.status === "filled" || result.status === "partially_filled") {
-      playFill();
-      record(result);
-    }
-  }
-
-  function onError(err: ErrorDto) {
-    const venue = VENUE_LABEL[market.venue];
+  function onError(err: ErrorDto, at: Market["venue"] = market.venue) {
+    const venue = VENUE_LABEL[at];
+    const newGate = gateOf(err);
+    if (newGate) useUi.getState().setVenueGate(at, newGate);
     switch (err.kind) {
       case "rejected":
-        if (err.code === BETA_CODE) {
-          useUi.getState().setVenueGate(market.venue, "beta_required");
-          return toast.info(`${venue} needs a beta access code for this wallet`);
-        }
-        return toast.error(`Rejected by ${venue}: ${err.message}`, { duration: Infinity });
+        if (err.code === BETA_CODE) return toast.info(`${venue} needs a beta access code for this wallet`);
+        return toast.error(`Rejected on ${venue}: ${err.message}`, { duration: Infinity });
       case "geo_blocked":
-        useUi.getState().setVenueGate(market.venue, "geo_blocked");
         return toast.error(`${venue}: not available in your region`);
       case "not_onboarded":
-        useUi.getState().setVenueGate(market.venue, "not_onboarded");
         return toast.info(err.message);
       case "rate_limited":
         setBusyUntil(Date.now() + (err.retryAfterMs ?? 5_000));
@@ -481,6 +680,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         return toast.info("Touch ID cancelled");
       case "auth":
         return toast.error("Connect a wallet to trade");
+      case "unknown":
+        clearSentSize();
+        return toast.warning(`${describe}: not confirmed. Look for it in Algos and Positions before you place it again.`, { duration: Infinity });
       default:
         return toast.error(`Order failed: ${err.message}`, { duration: Infinity });
     }
@@ -491,13 +693,13 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     switch (type) {
       case "limit":
       case "click":
-        return { type: "limit", price: decimal(limitPrice, priceDecimals), tif: draft.postOnly ? "post_only" : "gtc" };
+        return { type: "limit", price: decimal(limitPrice, priceDecimals), tif: isPostOnly ? "post_only" : "gtc" };
       case "stop_limit":
         return { type: "stop", triggerPrice: decimal(Number(draft.trigger), priceDecimals), limitPrice: decimal(Number(draft.stopLimit), priceDecimals) };
       case "stop_market":
         return { type: "stop", triggerPrice: decimal(Number(draft.trigger), priceDecimals), limitPrice: null };
       default:
-        return { type: "market", slippageBps: DEFAULT_SLIPPAGE_BPS };
+        return { type: "market", slippageBps: marketSlippageBps() };
     }
   }
 
@@ -508,9 +710,9 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       symbol: market.symbol,
       side: isLong ? "buy" : "sell",
       kind: { type: "limit", price: decimal(price, priceDecimals), tif: draft.postOnly ? "post_only" : "gtc" },
-      size: { unit: "base", value: decimal(size, stepDecimals(lot, 6)) },
+      size: { unit: "base", value: sizeText(size, market) },
       reduceOnly,
-      leverage,
+      leverage: lev.toSend,
     };
   }
 
@@ -532,33 +734,37 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       symbol: market.symbol,
       side: quote.side === "long" ? "buy" : "sell",
       kind,
-      size: { unit: "base", value: decimal(quote.size, stepDecimals(market.lot, 6)) },
+      size: { unit: "base", value: sizeText(quote.size, market) },
       reduceOnly,
-      leverage,
+      leverage: lev.toSend,
       takeProfit: wireTpsl(legs.takeProfit, priceDecimals),
       stopLoss: wireTpsl(legs.stopLoss, priceDecimals),
     };
   }
 
   function submit() {
-    if (busy.current || flight || reason) return;
+    if (isLocked(key) || reason) return;
+    if (isRouted) return pinned && submitRoute(pinned);
     if (!review) {
       const r = needsReview(
         isPrediction
           ? { kind: "prediction", amountUsd: Number(amountInput) || 0 }
-          : { kind: "perp", notional: quote.size * quote.price, leverage: reviewLeverage(type, leverage), reduceOnly },
+          : { kind: "perp", notional: quote.size * quote.price, leverage: reviewLeverage(type, leverage, venueLeverage), reduceOnly },
         availableUsd,
         { confirmOrders, largeOrderPct },
       );
-      if (r.review) return setReview({ pct: r.pct });
+      if (r.review || priceNote) return setReview({ pct: r.pct });
     }
     void execute();
   }
 
   // the hotkey has no button to grey out: say why it didn't go
   const submitFromHotkey = useEffectEvent(() => {
-    const blocked = busy.current || flight ? "An order is still in flight" : reason;
-    if (blocked) return void toast.error(blocked);
+    const blocked = isLocked(key) ? "An order is still in flight" : reason;
+    if (blocked) {
+      setHotkey(null);
+      return void toast.error(blocked);
+    }
     submit();
   });
   useEffect(() => {
@@ -568,7 +774,8 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     if (e.metaKey && e.key === "Enter") {
       e.preventDefault();
-      return submit();
+      // a held key must not also confirm the review it just opened
+      return e.repeat ? undefined : submit();
     }
     if (e.metaKey || e.ctrlKey || e.altKey || isTyping(e.target)) return;
     // Select listbox and review dialog portal through React; their keys must not flip the side
@@ -585,24 +792,23 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
   const canSlide = available > 0 && quote.price > 0;
   const setSizePct = (pct: number) => {
     if (quote.price <= 0) return;
-    const notional = (available * pct) / 100 / (1 / leverage + TAKER_FEE);
+    const notional = (available * pct) / 100 / (1 / usedLeverage + feeOf(market));
     setSizeInput(unit === "base" ? toBase(notional / quote.price) : trim(notional, USD_DECIMALS));
   };
   const presetChips = sizePresets.values.map((value) => ({
     label: sizePresets.unit === "usd" ? `$${formatNumber(value, stepDecimals(value, 0))}` : `${value} ${market.symbol}`,
     onClick: () => applyPreset(value),
   }));
-  const applyRiskSize = (size: number, stop: number) => {
-    setUnit("base");
-    setSizeInput(String(size));
-    setTpsl((t) => ({ ...t, sl: { ...t.sl, mode: "price", trigger: decimal(stop, priceDecimals) } }));
-  };
+  const setStop = (trigger: string) => setTpsl((t) => ({ ...t, sl: { ...t.sl, mode: "price", trigger } }));
+  const shownStop = tpsl.sl.mode === "price" ? tpsl.sl.trigger : legs.stopLoss ? decimal(legs.stopLoss.trigger, priceDecimals) : "";
   const toggleUnit = () => {
     const n = Number(sizeInput) || 0;
     if (n > 0 && quote.price > 0) setSizeInput(unit === "base" ? trim(n * quote.price, USD_DECIMALS) : toBase(n / quote.price));
     setUnit(unit === "base" ? "usd" : "base");
   };
 
+  const shownRows = pinned ? routeRows(pinned) : quote.rows;
+  const reviewTargets = review?.route?.legs.map((l) => l.market) ?? [market];
   const sidePrice = (long: boolean) => {
     if (isPrediction) return last > 0 ? formatCents(long ? last : 1 - last) : "—";
     const p = (long ? book?.asks[0]?.price : book?.bids[0]?.price) ?? last;
@@ -625,12 +831,12 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
       tabIndex={-1}
       onKeyDown={onKeyDown}
       aria-label={`Order ticket ${market.name}`}
-      className="flex h-full flex-col gap-4 overflow-auto p-4 text-[12px] outline-none"
+      className="flex h-full scroll-pb-36 flex-col gap-4 overflow-auto p-4 pb-0 text-[12px] outline-none"
     >
       <SideToggle
         id={id}
         label={isPrediction ? "Outcome" : "Side"}
-        isLong={isLong}
+        isLong={typedLong}
         onChange={setIsLong}
         sides={[
           { long: true, word: isPrediction ? "Yes" : "Long", price: sidePrice(true), hint: "B" },
@@ -640,7 +846,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
 
       {!isPrediction && <TypeMenu value={orderType} onChange={setOrderType} />}
 
-      {type === "limit" && (
+      {typedType === "limit" && (
         <AmountField
           id={`${id}-price`}
           label="Limit price"
@@ -654,7 +860,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         />
       )}
 
-      {!isPrediction && <AdvancedFields id={id} type={type} draft={draft} onChange={patchDraft} priceDecimals={priceDecimals} />}
+      {!isPrediction && <AdvancedFields id={id} type={typedType} venue={market.venue} draft={draft} onChange={patchDraft} priceDecimals={priceDecimals} />}
 
       {isPrediction ? (
         <AmountField
@@ -674,6 +880,31 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         />
       ) : (
         <>
+          {canSizeByRisk && (
+            <Segmented
+              label="Size by"
+              value={sizeBy}
+              onChange={(v) => setSizeBy(v as "amount" | "risk")}
+              items={[
+                { value: "amount", label: "Size by amount" },
+                { value: "risk", label: "Size by risk" },
+              ]}
+            />
+          )}
+          {risked ? (
+            <RiskSizing
+              id={id}
+              market={market}
+              draft={risk}
+              onChange={setRisk}
+              stop={shownStop}
+              onStop={setStop}
+              priceDecimals={priceDecimals}
+              result={risked}
+              note={isRouted ? null : marginNote(quote.cost, availableUsd, leverage)}
+            />
+          ) : (
+          <>
           <AmountField
             id={`${id}-size`}
             label={sizeLabel}
@@ -691,6 +922,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
                 aria-label={`Size in ${unit === "base" ? market.symbol : "USD"}, switch to ${unit === "base" ? "USD" : market.symbol}`}
                 className="flex items-center gap-1 rounded-md px-1.5 py-1 text-muted-foreground hover:bg-panel-2 hover:text-foreground"
               >
+                {unit === "base" && <CoinIcon symbol={market.symbol} src={market.image} size={16} />}
                 {unit === "base" ? market.symbol : "USD"}
                 <IconArrowsExchange className="h-3.5 w-3.5" aria-hidden />
               </button>
@@ -711,109 +943,137 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             step={1}
             thumbTabIndex={-1}
           />
+          </>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-3">
             {/* algos trade at the venue's current leverage (AlgoSpec carries none) */}
             {route === "algo" ? (
               <span className="text-[11px] text-muted-foreground">Venue leverage</span>
             ) : (
-              <div className="flex items-center gap-2">
-                <Label htmlFor={`${id}-lev`} className="text-[12px] font-normal text-muted-foreground">
-                  Leverage
-                </Label>
-                <LeverageField id={`${id}-lev`} value={leverage} max={market.maxLeverage} symbol={market.symbol} onChange={setLeverage} />
-              </div>
+              <LeverageSetting id={id} market={market} lev={lev} hasKey={wallet.kind === "key"} onPick={setPick} />
             )}
+            <MarginModeField market={market} mode={marginMode} />
             <div className="flex items-center gap-3">
-              {supportsPostOnly(type) && <CheckField id={`${id}-post`} label="Post" checked={draft.postOnly} onChange={(postOnly) => patchDraft({ postOnly })} />}
+              {supportsPostOnly(typedType) && <CheckField id={`${id}-post`} label="Post" checked={draft.postOnly} onChange={(postOnly) => patchDraft({ postOnly })} />}
               <CheckField id={`${id}-reduce`} label="Reduce only" checked={reduceOnly} onChange={setReduceOnly} />
             </div>
           </div>
+          <LeverageNotes market={market} isAlgo={route === "algo"} lines={changesFor(targets)} />
           <LadderPreview rungs={rungs} decimals={market.decimals} symbol={market.symbol} />
-          {!reduceOnly && supportsTpsl(type) && (
-            <TpslSection id={id} draft={tpsl} onChange={setTpsl} entry={quote.price} side={perpSide} decimals={priceDecimals} errors={tpslErrors}>
-              <RiskSizing id={`${id}-risk`} entry={quote.price} available={available} lot={lot} symbol={market.symbol} priceDecimals={priceDecimals} onApply={applyRiskSize} />
-            </TpslSection>
+          {!reduceOnly && supportsTpsl(typedType) && (
+            <TpslSection id={id} draft={tpsl} onChange={setTpsl} entry={quote.price} side={perpSide} decimals={priceDecimals} errors={tpslErrors} />
+          )}
+          {market.venue === "hyperliquid" && type !== "market" && (legs.takeProfit ?? legs.stopLoss) && (
+            <p className="text-[11px] text-warn">TP / SL start once the whole order fills</p>
           )}
         </>
+      )}
+
+      {venues && (
+        <BestVenue
+          comparison={venues}
+          selectedId={picked?.market.id ?? (isMerged ? pinned?.legs[0].market.id : market.id)}
+          onSelect={setPickedId}
+          blocked={flight ? "An order is still in flight" : routeBlock}
+          hasTpsl={!!(legs.takeProfit ?? legs.stopLoss)}
+          onSplit={submitRoute}
+        />
       )}
 
       <dl className="flex flex-col gap-2 rounded-control bg-background/40 p-3">
         {isPrediction
           ? venueQuote && <PredictionQuotePreview quote={venueQuote} />
-          : quote.rows.map(([k, v]) => (
+          : splitKeyRows(shownRows).rest.map(([k, v]) => (
               <div key={k} className="flex items-baseline justify-between">
                 <dt className="text-muted-foreground">{k}</dt>
-                <dd className="font-mono tabular-nums">{v}</dd>
+                <dd className="tabular-nums">{v}</dd>
               </div>
             ))}
         {isPrediction && <p className="pt-1 text-[11px] text-faint">Fills at current ask · custodial via Jupiter</p>}
       </dl>
-      <PreTradeCheck market={market} side={isLong ? "buy" : "sell"} size={quote.size} price={quote.price} leverage={reviewLeverage(type, leverage)} />
+      <NetExposureLine market={routed} delta={(isLong ? 1 : -1) * (pinned?.size ?? quote.size)} reduceOnly={reduceOnly} />
+      <PreTradeCheck market={routed} side={isLong ? "buy" : "sell"} size={quote.size} price={quote.price} leverage={reviewLeverage(type, leverage, venueLeverage)} />
 
-      <div className="mt-auto flex flex-col gap-2">
+      {/* pinned: the fields scroll under it; liquidation, fee, margin and the submit button never leave the ticket */}
+      <div data-keep-clear className="sticky bottom-0 z-10 -mx-4 mt-auto flex flex-col gap-2 border-t border-line bg-panel px-4 pt-3 pb-4">
+        {!isPrediction && <KeyFigures rows={shownRows} />}
         {flight?.phase === "checking" && (
-          <CheckingStatus stale={now - flight.since > STILL_CHECKING_MS} refreshing={refreshing} onRefresh={refresh} />
+          <CheckingStatus stale={now - flight.since > STILL_CHECKING_MS} refreshing={held?.isChecking ?? false} onRefresh={() => void checkFlight(key)} />
         )}
-        {(gate === "not_onboarded" || gate === "beta_required") && wallet.kind === "key" ? (
+        {!picked && (gate === "not_onboarded" || gate === "beta_required") && wallet.kind === "key" ? (
           <VenueSetupCta venue={market.venue} beta={gate === "beta_required"} />
         ) : wallet.kind === "none" ? (
           <Button
             variant="secondary"
-            className="h-11 w-full rounded-control text-[13px] font-semibold"
+            size="cta"
             onClick={() => useUi.getState().set({ settingsOpen: true })}
           >
             Connect wallet
           </Button>
         ) : (
           <>
-            {wallet.kind === "key" && availableUsd !== undefined && available <= 0 && isPerpVenue(market.venue) && (
+            {wallet.kind === "key" && !isRouted && availableUsd !== undefined && available <= 0 && hasFunds(market.venue) && (
               <FundVenueCta venue={market.venue} />
             )}
-            <SubmitButton reason={reason} flight={flight} isLong={isLong} label={quote.label} onSubmit={submit} />
+            <SubmitButton reason={reason} flight={flight} isLong={isLong} label={pinned ? legDescribe(pinned.legs[0]) : quote.label} onSubmit={submit} />
           </>
         )}
       </div>
 
-      <Dialog open={review !== null} onOpenChange={(isOpen) => (isOpen ? null : setReview(null))}>
+      <Dialog open={review !== null} onOpenChange={(isOpen) => (isOpen ? null : closeReview())}>
         <DialogContent
           onOpenAutoFocus={(e) => {
+            // an odd price: focus starts on Cancel, so Enter doesn't send it
+            if (priceNote) return;
             e.preventDefault();
             confirmRef.current?.focus();
           }}
         >
           <DialogHeader>
             <DialogTitle>Review order</DialogTitle>
-            <DialogDescription>{isPrediction ? `${describe} · ${market.name}` : describe}</DialogDescription>
+            <DialogDescription>{review?.route ? routeDescribe(review.route) : isPrediction ? `${describe} · ${market.name}` : describe}</DialogDescription>
           </DialogHeader>
           {review?.pct !== undefined ? (
             <p className="text-[12px]">
-              This order uses <span className="font-mono text-warn tabular-nums">{Math.round(review.pct)}%</span> of your available balance.
+              This order uses <span className="tabular-nums text-warn">{Math.round(review.pct)}%</span> of your available balance{review.route && " on one venue"}.
             </p>
           ) : null}
+          {priceNote && (
+            <p role="alert" className="text-[12px] text-warn">
+              {priceNote}. Check it before you send.
+            </p>
+          )}
           <dl className="flex flex-col gap-1.5 text-[12px]">
             <div className="flex justify-between">
               <dt className="text-muted-foreground">Type</dt>
               <dd>{typeLabel(type)}</dd>
             </div>
-            {!isPrediction && route !== "algo" && (
+            {!isPrediction && !reduceOnly && route !== "algo" && (
               <div className="flex justify-between">
                 <dt className="text-muted-foreground">Leverage</dt>
-                <dd className="font-mono">{leverage}x</dd>
+                <dd className="tabular-nums">{leverageText(reviewTargets, market, lev)}</dd>
               </div>
             )}
-            {[...quote.rows, ...tpslRows].map(([k, v]) => (
+            {[...(review?.route ? routeRows(review.route) : quote.rows), ...tpslRows].map(([k, v]) => (
               <div key={k} className="flex justify-between">
                 <dt className="text-muted-foreground">{k}</dt>
-                <dd className="font-mono tabular-nums">{v}</dd>
+                <dd className="tabular-nums">{v}</dd>
               </div>
             ))}
           </dl>
+          <LeverageWarning lines={changesFor(reviewTargets)} />
+          {review?.route && review.route.legs.length > 1 && (
+            <p className="text-[11px] text-muted-foreground">
+              {review.route.legs.length} separate orders: one can fill while another fails.
+              {tpslRows.length > 0 && " TP / SL is set on each venue and closes only that venue's position."}
+            </p>
+          )}
           <DialogFooter>
-            <Button variant="secondary" onClick={() => setReview(null)}>
+            <Button variant="secondary" onClick={closeReview}>
               Cancel
             </Button>
-            <Button ref={confirmRef} onClick={() => void execute()} disabled={reason !== null}>
-              Confirm {quote.label}
+            <Button ref={confirmRef} onClick={() => void (review?.route ? executeRoute(review.route) : execute())} disabled={(review?.route ? routeBlock : reason) !== null}>
+              Confirm {review?.route ? `${routeVerb} ${trim(review.route.size, 6)} ${market.symbol}` : quote.label}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -845,14 +1105,12 @@ function SubmitButton({
           <Button
             onClick={onSubmit}
             disabled={isDisabled}
-            className={cn(
-              "h-11 w-full rounded-control text-[13px] font-semibold disabled:opacity-100",
-              isDisabled ? "bg-panel-2 text-muted-foreground" : isLong ? SUBMIT_LONG : SUBMIT_SHORT,
-            )}
+            size="cta"
+            className={isDisabled ? "bg-fill-strong text-muted-foreground disabled:opacity-100" : isLong ? SUBMIT_LONG : SUBMIT_SHORT}
           >
             {flight ? <IconLoader2 className="animate-spin" aria-hidden /> : null}
             {flight ? (flight.phase === "sending" ? "Submitting…" : "Waiting for the venue") : idleText}
-            {isDisabled ? null : <kbd className="ml-1 font-mono text-[11px] opacity-60">⌘↵</kbd>}
+            {isDisabled ? null : <kbd className="ml-1 tabular-nums text-[11px] opacity-60">⌘↵</kbd>}
           </Button>
         </span>
       </TooltipTrigger>
@@ -889,7 +1147,7 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
   if (venue === "phoenix") {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled={running} onClick={() => go(activatePhoenix)}>
+        <Button size="cta" disabled={running} onClick={() => go(activatePhoenix)}>
           {running && <IconLoader2 className="animate-spin" aria-hidden />}
           Activate Phoenix
         </Button>
@@ -897,6 +1155,7 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
       </div>
     );
   }
+  if (venue === "hyperliquid") return <HyperliquidKey />;
   if (beta) {
     return (
       <div className="flex flex-col items-center gap-1.5">
@@ -908,7 +1167,7 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
   if (venue === "pacifica" && !agent) {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" disabled={running} onClick={() => go(approvePacificaKey)}>
+        <Button size="cta" disabled={running} onClick={() => go(approvePacificaKey)}>
           {running && <IconLoader2 className="animate-spin" aria-hidden />}
           Approve trading key
         </Button>
@@ -919,7 +1178,7 @@ function VenueSetupCta({ venue, beta }: { venue: Market["venue"]; beta: boolean 
   if (venue === "pacifica") {
     return (
       <div className="flex flex-col gap-1.5">
-        <Button className="skeuo h-11 w-full rounded-control text-[13px] font-semibold" onClick={() => openFunds("pacifica", "deposit")}>
+        <Button size="cta" onClick={() => openFunds("pacifica", "deposit")}>
           Deposit to Pacifica
         </Button>
         <p className="text-center text-[11px] text-muted-foreground">Pacifica needs USDC collateral first (min 10 USDC).</p>
@@ -955,29 +1214,43 @@ function useTicketIntent(p: {
   link: LinkColor;
   market: Market;
   setIsLong: (v: boolean) => void;
-  applyChartPrice: (target: Market, price: number, nonce: number) => void;
-  placePresetOrder: (presetIndex: number, nonce: number) => void;
+  setReduceOnly: (v: boolean) => void;
+  applyPrice: (target: Market, price: number, canPlace: boolean, nonce: number) => void;
+  applyStop: (target: Market, price: number) => void;
+  placePresetOrder: (presetIndex: number, side: Side | undefined, nonce: number) => void;
+  placeAtBest: (side: Side | undefined, nonce: number) => void;
 }) {
   const intent = useUi((s) => s.ticketIntent);
   const seen = useRef(intent?.nonce);
-  const { id, config, link, market, setIsLong, applyChartPrice, placePresetOrder } = p;
+  const { id, config, link, market, setIsLong, setReduceOnly, applyPrice, applyStop, placePresetOrder, placeAtBest } = p;
 
   useEffect(() => {
     if (!intent || intent.nonce === seen.current) return;
     seen.current = intent.nonce;
     // unlinked sender reaches only unlinked tickets; colour groups stay untouched
     if (intent.ticketId ? intent.ticketId !== id : intent.link !== link) return;
+    if (intent.presetOrder !== undefined) return placePresetOrder(intent.presetOrder, intent.side, intent.nonce);
+    if (intent.isAtBest) return placeAtBest(intent.side, intent.nonce);
     if (intent.market) {
-      if (link === "none") useBoards.getState().updateWidget(id, { config: { ...config, market: intent.market } });
-      else useBoards.getState().setLinkMarket(link, intent.market);
+      const boards = useBoards.getState();
+      const before = link === "none" ? config.market : boards.linkGroups[link];
+      const show = (m: MarketRef) => (link === "none" ? boards.updateWidget(id, { config: { ...config, market: m } }) : boards.setLinkMarket(link, m));
+      show(intent.market);
+      // a merged book row belongs to one venue, and every linked widget moves there: say so
+      if (before?.venue === "merged" && intent.market.venue !== "merged") {
+        toast.info(`${link === "none" ? "The ticket" : `Every ${link} widget`} now shows ${intent.market.symbol} on ${VENUE_LABEL[intent.market.venue]}`, {
+          action: { label: "Undo", onClick: () => show(before) },
+        });
+      }
     }
     if (intent.side) setIsLong(intent.side === "long" || intent.side === "yes");
-    if (intent.presetOrder !== undefined) return placePresetOrder(intent.presetOrder, intent.nonce);
+    if (intent.isOpening) setReduceOnly(false);
     if (intent.price === undefined) return;
     const target = intent.market ? findMarket(intent.market) : market;
     if (!target || target.kind === "prediction") return;
-    applyChartPrice(target, intent.price, intent.nonce);
-  }, [intent, id, config, link, market, setIsLong, applyChartPrice, placePresetOrder]);
+    if (intent.isStop) return applyStop(target, intent.price);
+    applyPrice(target, intent.price, intent.canPlace ?? false, intent.nonce);
+  }, [intent, id, config, link, market, setIsLong, setReduceOnly, applyPrice, applyStop, placePresetOrder, placeAtBest]);
 }
 
 /** Big Long/Short (Yes/No) buttons with live price; active side slides and lifts (skeuo). */
@@ -1020,7 +1293,7 @@ function SideToggle({
               />
             )}
             <span className="relative text-[13px] font-semibold">{s.word}</span>
-            <span className="relative font-mono text-[11px] opacity-80">{s.price}</span>
+            <span className="relative tabular-nums text-[11px] opacity-80">{s.price}</span>
           </button>
         );
       })}
@@ -1033,16 +1306,24 @@ const orderTicket: WidgetModule<Config> = {
   title: "Order ticket",
   group: "Place trades",
   usesMarket: true,
+  allowsMerged: true,
   supports: () => true,
   defaultConfig: { market: { symbol: "SOL", venue: "phoenix" } },
   defaultSize: { w: 4, h: 12 },
   minSize: { w: 3, h: 10 },
   Settings: () => <p className="text-[12px] text-muted-foreground">Pick the market from the header. B / S switch side, ⌘↵ submits.</p>,
   View: ({ id, config, market }) => {
-    const resolved = market.venue === "merged" ? undefined : findMarket(market);
-    if (!resolved) return <WidgetEmpty message="Pick a single-venue market to trade." />;
-    if (resolved.kind === "spot") return <SpotTicket id={id} market={resolved} />;
-    return <Ticket id={id} config={config} market={resolved} />;
+    // merged: the first venue with live prices sizes the inputs
+    const resolved = useMarket((s) => {
+      if (market.venue !== "merged") return findMarket(market);
+      const listed = resolveMarkets(market);
+      return listed.find((m) => !m.isolatedOnly && s.feeds[m.venue].status === "live" && Date.now() - s.feeds[m.venue].updatedAt < STALE_AFTER_MS) ?? listed[0];
+    });
+    if (!resolved) return <WidgetEmpty message="Pick a market to trade." />;
+    if (isVenueSpot(resolved)) return <VenueSpotTicket key={resolved.id} id={id} market={resolved} />;
+    if (resolved.kind === "spot") return <SpotTicket key={resolved.id} id={id} market={resolved} />;
+    const isMerged = market.venue === "merged" && peersOf(resolved, useMarket.getState().markets).length > 1;
+    return <Ticket id={id} config={config} market={resolved} isMerged={isMerged} />;
   },
 };
 

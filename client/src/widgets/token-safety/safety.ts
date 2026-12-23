@@ -45,6 +45,12 @@ export function checks(s: TokenSafety): Check[] {
   ];
 }
 
+/** Why a one-click buy refuses this token; undefined = no known blocker (unknown flags are shown, not blocked). */
+export function buyBlock(s: TokenSafety): string | undefined {
+  if (s.freezeAuthority === "yes") return "freeze authority is on, the issuer can lock your tokens";
+  if (s.honeypot === "yes") return "it is flagged as unsellable (honeypot)";
+}
+
 export function counts(list: Check[]) {
   return { red: list.filter((c) => c.level === "red").length, warn: list.filter((c) => c.level === "warn").length };
 }

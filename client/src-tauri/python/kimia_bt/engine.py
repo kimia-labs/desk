@@ -3,7 +3,9 @@ the equity curve and stats into `result.json`'s shape (`BacktestResult` in crate
 
 import csv
 import json
+import math
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -49,6 +51,36 @@ def run(r: Run, out=sys.stdout) -> dict:
         "trades": [t.to_json() for t in trades],
         "equity": [{"time": t, "equity": e} for t, e in _thin(equity)],
     }
+
+
+def signal(r: Run) -> dict:
+    """Paper/live: the position the strategy wants after the last closed bar.
+
+    Every call replays the stored bars, so the same bars always give the same answer and nothing
+    has to survive between bars. Orders placed on the last bar fill at the next bar's open, which
+    hasn't traded yet: one flat bar at the last close stands in for it, and the strategy can't
+    place anything on that bar."""
+    market = r.markets[0]
+    step = BAR_SECONDS[r.spec.interval]
+    last = market.bars[-1]
+    ahead = replace(last, time=last.time + step, open=last.close, high=last.close, low=last.close)
+    r = replace(r, markets=[replace(market, bars=[*market.bars, ahead]), *r.markets[1:]])
+    pyne.install(market.costs)
+    kimia.register(r.markets, step)
+    clock, ledger = FundingClock(market.funding), Ledger()
+
+    pyne.block_orders(market.bars[0].time < r.live_from)
+    for candle, _plot, _closed in pyne.runner(r).run_iter():
+        pos = pyne.position()
+        time = candle.timestamp // 1000
+        if time < ahead.time:
+            _charge_funding(pos, ledger, clock, candle, step)
+        # the strategy runs on the next bar once this loop asks for it
+        pyne.block_orders(time + step < r.live_from or time + step >= ahead.time)
+    target = float(pos.size)
+    if not math.isfinite(target):
+        raise ValueError(f"position size is {target}")
+    return {"bar": last.time, "target": target}
 
 
 def _charge_funding(pos, ledger: Ledger, clock: FundingClock, candle, step: int) -> None:

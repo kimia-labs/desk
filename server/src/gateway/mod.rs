@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::MatchedPath;
 use axum::http::Request;
-use axum::http::{HeaderName, HeaderValue, Method};
+use axum::http::{HeaderName, HeaderValue, Method, header};
 use axum::middleware;
 use axum::routing::get;
 use desk_model::{Book, FundingRate, Market, Ticker, Venue, VenueId};
@@ -101,6 +101,10 @@ pub fn router(state: Arc<State>, cfg: &Config) -> Router {
         .allow_headers([
             HeaderName::from_static(guard::CLIENT_HEADER),
             HeaderName::from_static("x-desk-prio"),
+        ])
+        .expose_headers([
+            HeaderName::from_static(coingecko::OLD_HEADER),
+            header::RETRY_AFTER,
         ]);
     let guard = Arc::new(guard::Guard {
         origins: cfg.cors_origins.clone(),

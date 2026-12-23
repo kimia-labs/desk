@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/PasswordInput";
 import { toErrorDto } from "@/data/source";
 import { authErrorText, authFailure } from "@/lib/walletAuth";
 import { FingerprintScan, type ScanState } from "./FingerprintScan";
@@ -110,8 +110,7 @@ export function AuthPrompt({ canUseTouchId, run, onDone, submitLabel }: Props) {
 
   return (
     <form onSubmit={submit} className="flex w-full flex-col gap-2 text-left">
-      <Input
-        type="password"
+      <PasswordInput
         autoComplete="current-password"
         autoFocus
         aria-label="Wallet password"

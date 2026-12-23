@@ -19,7 +19,7 @@ export function DomFooter({ position, orders, session, decimals, maxLeverage, av
   const range = session.high === undefined || session.low === undefined ? undefined : session.high - session.low;
   const avail = availableUsd === undefined ? "–" : hideBalances ? HIDDEN : formatUsd(availableUsd);
   return (
-    <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-line py-1 pr-4 pl-2 font-mono text-[10px] uppercase tabular-nums text-muted-foreground">
+    <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-0.5 border-t border-line py-1 pr-4 pl-2 tabular-nums text-[10px] uppercase text-muted-foreground">
       <span>
         Position <Value className={position > 0 ? "text-pos" : position < 0 ? "text-neg" : undefined}>{formatNumber(position, SIZE_DECIMALS)}</Value> · Orders <Value>{orders}</Value>
       </span>

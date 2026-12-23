@@ -1,3 +1,4 @@
+import { CoinIcon } from "@/components/market";
 import { useRef } from "react";
 import { WidgetEmpty, WidgetLoading, cgErrorCopy } from "@/board/WidgetStates";
 import { tickerSub, useSubs } from "@/data/connect";
@@ -10,7 +11,7 @@ import type { WidgetModule } from "@/widgets/types";
 import { PHOENIX, status, withPhoenix } from "./rwa";
 
 const POLL_MS = 120_000;
-const num = "px-2 text-right font-mono tabular-nums";
+const num = "px-2 text-right tabular-nums";
 const SOURCE = { phoenix: "Phoenix", pacifica: "Pacifica", cg_index: "CG index" } as const;
 
 function View() {
@@ -59,6 +60,7 @@ function View() {
             return (
               <tr key={q.mint} className="border-b border-line/50">
                 <td className="truncate px-2 py-1">
+                  <CoinIcon symbol={PHOENIX[q.rwaId] ?? q.name} src={PHOENIX[q.rwaId] ? undefined : ""} size={16} className="mr-1.5 inline-flex align-middle" />
                   {q.name} · {q.tokenSymbol}
                 </td>
                 <td className="truncate px-2 py-1 text-muted-foreground">{q.issuer ?? "–"}</td>

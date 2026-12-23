@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { toast } from "sonner";
 import type { OpenOrder, Position } from "@/model";
 
 // tradeActions pulls in the persisted stores, which read window/localStorage at import.
@@ -11,7 +12,12 @@ Object.assign(globalThis, {
     removeItem: (k: string) => memory.delete(k),
   },
 });
-const { closeOrder, isCancellable, limitAtBestOrder, reverseOrders, tpslLegOf } = await import("./tradeActions");
+const { cancelAllOrders, closeOrder, findTpslRows, isCancellable, limitAtBestOrder, removeTpsl, reverseOrders, tpslLegOf, triggerLabel } = await import("./tradeActions");
+// a namespace: `source` is only set by initSource
+const data = await import("@/data/source");
+const { useAccount } = await import("@/store/account");
+const { useSession } = await import("@/store/session");
+const { useSensitive } = await import("./sensitive");
 
 const SOL = { lot: 0.01, tick: 0.001, decimals: 3 };
 const position = (extra: Partial<Position> = {}): Position => ({
@@ -54,15 +60,83 @@ test("reverseOrders: full close then same-size opposite open", () => {
   expect(open.clientId).not.toBe(close.clientId);
 });
 
+const order = (extra: Partial<OpenOrder>): OpenOrder => ({
+  venue: "phoenix", symbol: "SOL", side: "sell", size: 1, status: "open", orderType: "limit", venueOrderId: "1", reduceOnly: false, ...extra,
+});
+const stop = (extra: Partial<OpenOrder> = {}) => order({ orderType: "stop_market", triggerPrice: 140, reduceOnly: true, ...extra });
+
+test("a stop that opens a position is not a stop-loss", () => {
+  const entry = stop({ reduceOnly: false });
+  expect(tpslLegOf(entry)).toBeNull();
+  expect(isCancellable(entry)).toBe(true);
+  expect([triggerLabel(entry), triggerLabel(stop()), triggerLabel(order({}))]).toEqual(["Stop", "SL", null]);
+  // a long is closed by reduce-only sells only
+  const mine = [stop({ venueOrderId: "a" }), stop({ venueOrderId: "b" })];
+  const others = [entry, stop({ side: "buy" }), stop({ venue: "pacifica" }), stop({ symbol: "BTC" })];
+  expect(findTpslRows([...others, ...mine], position(), "stopLoss")).toEqual(mine);
+});
+
 test("tpslLegOf / isCancellable: trigger legs and pending orders survive cancel-all", () => {
-  const order = (extra: Partial<OpenOrder>): OpenOrder => ({
-    venue: "phoenix", symbol: "SOL", side: "sell", size: 1, status: "open", orderType: "limit", venueOrderId: "1", ...extra,
-  });
-  expect(tpslLegOf(order({ orderType: "take_profit_market", triggerPrice: 160 }))).toBe("takeProfit");
-  expect(tpslLegOf(order({ orderType: "stop_limit", triggerPrice: 140, price: 139 }))).toBe("stopLoss");
+  expect(tpslLegOf(order({ orderType: "take_profit_market", triggerPrice: 160, reduceOnly: true }))).toBe("takeProfit");
+  expect(tpslLegOf(order({ orderType: "stop_limit", triggerPrice: 140, price: 139, reduceOnly: true }))).toBe("stopLoss");
   expect(tpslLegOf(order({ orderType: "stop_market" }))).toBeNull();
   expect(tpslLegOf(order({}))).toBeNull();
   expect(isCancellable(order({}))).toBe(true);
   expect(isCancellable(order({ status: "pending" }))).toBe(false);
-  expect(isCancellable(order({ orderType: "stop_market", triggerPrice: 140 }))).toBe(false);
+  expect(isCancellable(order({ orderType: "stop_market", triggerPrice: 140, reduceOnly: true }))).toBe(false);
+});
+
+describe("against a source", () => {
+  let restore: () => void;
+  beforeAll(async () => {
+    await data.initSource("mock");
+    // test files share these modules
+    const [source, original, account, session] = [data.source, { ...data.source }, useAccount.getState(), useSession.getState()];
+    restore = () => {
+      Object.assign(source, original);
+      useAccount.setState(account, true);
+      useSession.setState(session, true);
+    };
+  });
+  afterAll(() => restore());
+
+  test("removing a stop asks for approval, spares stop entries and cancels a shared id once", async () => {
+    const rows = [stop({ reduceOnly: false, venueOrderId: "entry" }), stop({ venueOrderId: "leg" }), stop({ venueOrderId: "leg" }), stop({ venueOrderId: "own" })];
+    useAccount.setState({
+      wallet: { ...useAccount.getState().wallet, kind: "key", touchId: false, storage: "file" },
+      desk: { totalEquityUsd: 0, uPnl: 0, venues: [{ venue: "phoenix", status: "ok", equityUsd: 0, uPnl: 0, positions: [position()], openOrders: rows }] },
+    });
+    useSession.setState({ mode: { mode: "every_trade" } });
+    const cancelled: string[] = [];
+    data.source.confirmSensitive = async () => {};
+    data.source.cancelOrder = async (_venue, _symbol, id) => void cancelled.push(id);
+    let isApproving = false;
+    let asked = 0;
+    const off = useSensitive.subscribe(({ request }, before) => {
+      if (!request || request.id === before.request?.id) return;
+      asked++;
+      if (isApproving) void request.run("pw").then(() => request.finish(true));
+      else request.finish(false);
+    });
+    await removeTpsl(position(), "stopLoss");
+    expect([asked, cancelled]).toEqual([1, []]);
+    isApproving = true;
+    await removeTpsl(position(), "stopLoss");
+    off();
+    expect(cancelled).toEqual(["leg", "own"]);
+  });
+
+  test("a refused cancel-all never shows a green count", async () => {
+    const success = spyOn(toast, "success");
+    const error = spyOn(toast, "error");
+    useAccount.setState({ wallet: { ...useAccount.getState().wallet, kind: "watch_only" } });
+    data.source.cancelAll = async () => {
+      throw { kind: "rejected", message: "cancelled 1 of 2 orders: refused" };
+    };
+    expect(await cancelAllOrders(["hyperliquid"])).toBe(0);
+    expect(success).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+    success.mockRestore();
+    error.mockRestore();
+  });
 });

@@ -1,8 +1,9 @@
 import { toast } from "sonner";
 import { source, toErrorDto } from "@/data/source";
 import { confirmWith } from "@/lib/sensitive";
-import type { WalletStatus } from "@/model";
+import type { WalletInfo, WalletStatus } from "@/model";
 import { setWallet, useAccount } from "@/store/account";
+import { useUi } from "@/store/ui";
 
 /** Runs a source command, toasting its ErrorDto on failure. */
 export async function attempt<T>(run: () => Promise<T>): Promise<T | undefined> {
@@ -18,6 +19,20 @@ async function applyStatus(run: () => Promise<WalletStatus>): Promise<boolean> {
   if (status) setWallet(status);
   return !!status;
 }
+
+/** Uses another wallet; with algos running, SwitchWalletDialog asks to pause them first. */
+export async function switchWallet(to: WalletInfo, pause = false): Promise<void> {
+  try {
+    setWallet(await source.walletSwitch(to.id, pause));
+    toast.success(`Using ${to.name}`);
+  } catch (e) {
+    const err = toErrorDto(e);
+    if (err.code === "algos_running" && !pause) useUi.getState().set({ pauseToSwitch: to });
+    else toast.error(err.message);
+  }
+}
+
+export const renameWallet = (id: string, name: string) => applyStatus(() => source.walletRename(id, name));
 
 /** Keeps the key stored (status.saved); reconnectWallet brings the same wallet back. */
 export const disconnectWallet = () => applyStatus(() => source.walletDisconnect());
@@ -38,5 +53,9 @@ export async function removeWallet(): Promise<boolean> {
 
 /** Key export after Touch ID or the password; undefined if cancelled. */
 export async function exportSecret(): Promise<string | undefined> {
-  return (await confirmWith("Show your secret key", (password) => source.walletExport(password)))?.value;
+  const secret = (await confirmWith("Show your secret key", (password) => source.walletExport(password)))?.value;
+  if (secret && useAccount.getState().wallet.wallets.some((w) => w.active && w.needsBackup)) {
+    void applyStatus(() => source.walletPhraseConfirmed());
+  }
+  return secret;
 }

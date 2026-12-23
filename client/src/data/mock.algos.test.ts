@@ -53,3 +53,16 @@ test("mock stops rest with the right open-order type", async () => {
   const types = (await mock.account("pacifica")).openOrders.filter((o) => o.clientId === "s1" || o.clientId === "s2").map((o) => o.orderType);
   expect(types).toEqual(["stop_limit", "stop_market"]);
 }, 10_000);
+
+test("mock trail: its stop rests when it starts, and it needs a position", async () => {
+  const trail = (symbol: string, side: "buy" | "sell"): AlgoSpec => ({ venue: "pacifica", symbol, side, size: "1", reduceOnly: true, kind: { type: "trail", distanceBps: 100 } });
+  const held = (await mock.account("pacifica")).positions[0];
+  const closing = held.side === "long" ? "sell" : "buy";
+  const a = await mock.algoStart(trail(held.symbol, closing));
+  const stop = (await mock.account("pacifica")).positions.find((p) => p.symbol === held.symbol)?.stopLoss;
+  expect(a.status).toBe("running");
+  expect(stop).toBeGreaterThan(0);
+  expect(a.message).toBe(`stop at ${stop}`);
+  await mock.algoCancel(a.id);
+  await expect(mock.algoStart(trail(held.symbol, closing === "sell" ? "buy" : "sell"))).rejects.toMatchObject({ kind: "rejected" });
+}, 10_000);
