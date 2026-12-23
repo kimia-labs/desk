@@ -20,6 +20,7 @@ use desk_backtest::{
 
 use crate::app::{App, batched_sink};
 use crate::backtests::{self, Backtests};
+use crate::clipboard;
 use crate::dto::{
     EquityPoint, ErrorDto, HyperliquidCheck, LossLimit, MoveOutcome, OptionIv, OrderOutcome,
     PriorityFee, SecurityMode, SentOrder, SessionStatus, Sub, SwapCheck, TelegramStatus,
@@ -458,10 +459,17 @@ pub async fn wallet_watch(
     Ok(app.wallet_watch(pubkey, name).await?)
 }
 
-/// `password` None = Touch ID.
+/// Copies the secret key to the clipboard for a minute; the page never gets it. `password` None =
+/// Touch ID.
 #[tauri::command]
-pub async fn wallet_export(app: Shown<'_>, password: Option<String>) -> R<String> {
-    Ok(app.wallet_export(password.map(Zeroizing::new)).await?)
+pub async fn wallet_export(app: Shown<'_>, password: Option<String>) -> R<()> {
+    let secret = app.wallet_export(password.map(Zeroizing::new)).await?;
+    let copied = clipboard::copy_secret(secret.expose())?;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(clipboard::CLEAR_AFTER).await;
+        clipboard::clear(copied);
+    });
+    Ok(())
 }
 
 /// Keeps the key in the Keychain; `wallet_create` reconnects it.

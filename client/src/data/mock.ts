@@ -1347,7 +1347,6 @@ export const mockSource: DataSource = {
     // like Rust: a disconnected key is still stored, so it exports
     if (wallet.savedKind !== "key") requireSigner();
     checkAuth(password);
-    return randomBase58(88);
   },
   async walletSwitch(id, pause) {
     await sleep(300);

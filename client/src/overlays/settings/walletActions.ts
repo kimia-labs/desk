@@ -51,11 +51,13 @@ export async function removeWallet(): Promise<boolean> {
   return done !== null;
 }
 
-/** Key export after Touch ID or the password; undefined if cancelled. */
-export async function exportSecret(): Promise<string | undefined> {
-  const secret = (await confirmWith("Show your secret key", (password) => source.walletExport(password)))?.value;
-  if (secret && useAccount.getState().wallet.wallets.some((w) => w.active && w.needsBackup)) {
-    void applyStatus(() => source.walletPhraseConfirmed());
+/** Copies the key to the clipboard after Touch ID or the password; false if cancelled. */
+export const copySecret = async () =>
+  (await confirmWith("Copy your secret key", (password) => source.walletExport(password))) !== null;
+
+/** The user saved the copied key. A copy alone is no backup: the clipboard is cleared. */
+export async function confirmSaved(): Promise<void> {
+  if (useAccount.getState().wallet.wallets.some((w) => w.active && w.needsBackup)) {
+    await applyStatus(() => source.walletPhraseConfirmed());
   }
-  return secret;
 }

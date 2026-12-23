@@ -2,6 +2,7 @@ mod app;
 mod auto;
 mod awake;
 mod backtests;
+mod clipboard;
 mod commands;
 mod copy;
 mod csp;
@@ -491,10 +492,11 @@ pub fn run() {
         .build(context)
         .expect("error while building tauri application")
         .run(|handle, ev| {
-            if let tauri::RunEvent::Exit = ev
-                && let Some(app) = handle.try_state::<Arc<App>>()
-            {
-                app.lock();
+            if let tauri::RunEvent::Exit = ev {
+                clipboard::clear_on_exit();
+                if let Some(app) = handle.try_state::<Arc<App>>() {
+                    app.lock();
+                }
             }
         });
 }

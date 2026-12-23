@@ -66,3 +66,18 @@ test("the mock refuses to leave running algos, pauses them when asked, and keeps
   account.useAccount.setState({ wallet: await source.walletStatus(), desk: null });
   await source.walletCreate(PW, true); // for the other files
 });
+
+test("a copied key counts as a backup only once the user saved it, and never reaches the page", async () => {
+  const actions = await import("@/overlays/settings/walletActions");
+  account.setWallet(await source.walletStatus());
+  const needsBackup = () => account.useAccount.getState().wallet.wallets.find((w) => w.active)?.needsBackup;
+  const copied = actions.copySecret();
+  const request = sensitive.useSensitive.getState().request!;
+  await request.run(PW);
+  request.finish(true);
+  expect(await copied).toBe(true);
+  expect(await source.walletExport(PW)).toBeUndefined();
+  expect(needsBackup()).toBe(true);
+  await actions.confirmSaved();
+  expect(needsBackup()).toBe(false);
+});

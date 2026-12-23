@@ -1271,6 +1271,7 @@ dependencies = [
  "desk-phoenix",
  "desk-signer",
  "desk-wire",
+ "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "reqwest 0.12.28",

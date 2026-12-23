@@ -257,14 +257,14 @@ export interface DataSource extends SpotProSource {
   walletImport(secret: string, password: string, touchId: boolean, name?: string): Promise<WalletStatus>;
   /** Watch-only: no password. */
   walletWatch(pubkey: string, name?: string): Promise<WalletStatus>;
-  /** Always asks: Touch ID when `password` is omitted. Rejects "signer" "password required" without Touch ID. */
-  walletExport(password?: string): Promise<string>;
+  /** Rust copies the secret key to the clipboard for a minute; it never comes here. Always asks: Touch ID when `password` is omitted. Rejects "signer" "password required" without Touch ID. */
+  walletExport(password?: string): Promise<void>;
   /** Stop using the wallet; the key stays stored (status.saved). walletCreate reconnects it. */
   walletDisconnect(): Promise<WalletStatus>;
   /** Uses another wallet of status.wallets and locks this one. `pause`: pause its running algos first, else "algos_running". */
   walletSwitch(id: string, pause: boolean): Promise<WalletStatus>;
   walletRename(id: string, name: string): Promise<WalletStatus>;
-  /** The user confirmed the wallet's phrase or exported its key: clears needsBackup. */
+  /** The user confirmed the wallet's phrase or saved its exported key: clears needsBackup. */
   walletPhraseConfirmed(): Promise<WalletStatus>;
   /** Deletes the shown wallet's key (with the last wallet, the file too) for good: confirm in the UI and offer Export first. Asks like walletExport. */
   walletDelete(password?: string): Promise<WalletStatus>;

@@ -1339,6 +1339,7 @@ async fn wallet_import_export_and_security_persist() {
     let r = rig_with(0, ks.clone(), dir.clone());
     let made = r.create().await;
     let secret = r.app.wallet_export(Some(pw())).await.unwrap();
+    let secret = secret.expose();
     let import = |s: &str, p: &str| {
         r.app.wallet_import(
             Zeroizing::new(s.into()),
@@ -1348,12 +1349,12 @@ async fn wallet_import_export_and_security_persist() {
         )
     };
     assert!(
-        import(&secret, PW).await.is_err(),
+        import(secret, PW).await.is_err(),
         "existing key is never overwritten"
     );
     r.delete(Some(pw())).await.unwrap();
-    assert!(import(&secret, "").await.is_err(), "empty password");
-    assert_eq!(import(&secret, PW).await.unwrap().pubkey, made.pubkey);
+    assert!(import(secret, "").await.is_err(), "empty password");
+    assert_eq!(import(secret, PW).await.unwrap().pubkey, made.pubkey);
 
     assert_eq!(
         r.app.security_get(),
