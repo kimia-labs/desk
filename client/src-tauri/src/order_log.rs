@@ -783,6 +783,8 @@ mod tests {
         let raw = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{raw}{{\"id\":\"x\",\"at\":1")).unwrap();
 
+        // ids start with the millisecond, and a restart is never that fast
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let log = OrderLog::new(&d);
         cancel(&log, "c").done(&Ok(()), |()| None);
         let mut all = log.read().await.unwrap();

@@ -371,7 +371,9 @@ impl App {
                 return Ok(result);
             }
             tokio::time::sleep(RETRY).await;
-            result = self.order_status(id, &req.client_id).await?;
+            // sent already: a failed lookup must not read as "nothing landed"
+            result = (self.order_status(id, &req.client_id).await)
+                .map_err(|e| Error::Unknown(reason(&e)))?;
         }
         match is_open(&result) {
             true => Err(Error::Unknown("still waiting at the venue".into())),
@@ -932,6 +934,8 @@ pub(crate) mod tests {
         /// This share of the order fills.
         Fill(f64),
         Fail(Error),
+        /// Taken, not filled yet.
+        Wait,
     }
 
     /// A perp venue that trades like one: closes take from the position.
@@ -1051,6 +1055,17 @@ pub(crate) mod tests {
             let share = match answer.unwrap_or(Answer::Fill(1.0)) {
                 Answer::Fill(share) => share,
                 Answer::Fail(e) => return Err(e),
+                Answer::Wait => {
+                    return Ok(OrderResult {
+                        client_id: req.client_id.clone(),
+                        venue_order_id: None,
+                        status: OrderStatus::Pending,
+                        filled_size: 0.0,
+                        avg_price: None,
+                        tx_signature: None,
+                        message: None,
+                    });
+                }
             };
             let Size::Base(size) = req.size else {
                 panic!("base sizes only")
@@ -1094,7 +1109,7 @@ pub(crate) mod tests {
         }
         async fn order_status(&self, _: &Pubkey, id: &str) -> Result<Option<OrderResult>> {
             let status = *self.status.lock().unwrap();
-            let status = status.ok_or_else(|| Error::Unknown("no answer yet".into()))?;
+            let status = status.ok_or_else(|| Error::Network("no answer yet".into()))?;
             Ok(Some(OrderResult {
                 client_id: id.into(),
                 venue_order_id: None,
@@ -1218,12 +1233,15 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_unknown_close_is_not_sent_again_and_is_told() {
-        let v = fake(Pacifica, vec![position(Pacifica, "SOL", Side::Long, 1.0)]);
-        (v.answers.lock().unwrap()).push_back(Answer::Fail(Error::Unknown("lost".into())));
-        let (app, _dir) = crate::tests::trading_app(vec![v.clone()]).await;
-        let r = close_all(&app).await;
-        assert_eq!(v.placed.lock().unwrap().len(), 1);
-        assert!(r.left[0].contains("not confirmed"));
+        // no answer to the order, or taken and then the lookup fails
+        for answer in [Answer::Fail(Error::Unknown("lost".into())), Answer::Wait] {
+            let v = fake(Pacifica, vec![position(Pacifica, "SOL", Side::Long, 1.0)]);
+            v.answers.lock().unwrap().push_back(answer);
+            let (app, _dir) = crate::tests::trading_app(vec![v.clone()]).await;
+            let r = close_all(&app).await;
+            assert_eq!(v.placed.lock().unwrap().len(), 1);
+            assert!(r.left[0].contains("not confirmed"), "{:?}", r.left);
+        }
     }
 
     #[tokio::test]
