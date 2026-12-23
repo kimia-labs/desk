@@ -9,16 +9,18 @@ use serde::de::DeserializeOwned;
 
 use crate::{Error, Result};
 
+#[derive(Default)]
 pub struct Records {
     /// None = memory only.
     path: Option<PathBuf>,
     problem: Option<String>,
-    /// The file is still there, unread: saving would destroy it.
+    /// The file is still there and holds what was not read: saving would destroy it.
     is_blocked: bool,
 }
 
 impl Records {
-    /// What `file` holds, empty when there is none. A damaged file is moved aside.
+    /// What `file` holds, empty when there is none. One that can't be read is moved aside: refusing
+    /// orders instead would also block closing a position.
     pub fn open<T: DeserializeOwned + Default>(dir: Option<&Path>, file: &str) -> (Self, T) {
         let mut it = Self {
             path: dir.map(|d| d.join(file)),
@@ -28,35 +30,28 @@ impl Records {
         let Some(path) = &it.path else {
             return (it, T::default());
         };
-        let unread = |e: std::io::Error| {
-            format!(
-                "The saved order records in {file} could not be read ({e}). New orders on that \
-                 venue are refused until they can: fix the file and restart Desk"
-            )
-        };
-        let raw = match std::fs::read(path) {
-            Ok(raw) => raw,
+        let damage = match std::fs::read(path) {
+            Ok(raw) => match serde_json::from_slice(&raw) {
+                Ok(value) => return (it, value),
+                Err(e) => e.to_string(),
+            },
             Err(e) if e.kind() == ErrorKind::NotFound => return (it, T::default()),
-            Err(e) => {
-                it.problem = Some(unread(e));
-                it.is_blocked = true;
-                return (it, T::default());
-            }
-        };
-        let damage = match serde_json::from_slice(&raw) {
-            Ok(value) => return (it, value),
-            Err(e) => e,
+            Err(e) => e.to_string(),
         };
         match move_aside(path) {
             Ok(kept) => {
                 it.problem = Some(format!(
-                    "The saved order records in {file} were damaged ({damage}). Desk kept them as \
+                    "The saved order records in {file} could not be read ({damage}). Desk kept them as \
                      {kept} and started new ones. Check your open orders and positions before you \
                      send an order again"
                 ));
             }
             Err(e) => {
-                it.problem = Some(unread(e));
+                it.problem = Some(format!(
+                    "The saved order records in {file} could not be read ({damage}) or set aside \
+                     ({e}). Desk refuses every order on that venue, closing included: use the \
+                     venue's own site, fix the file and restart Desk"
+                ));
                 it.is_blocked = true;
             }
         }
@@ -154,21 +149,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unreadable_records_are_never_overwritten() {
+    fn unreadable_records_are_set_aside_or_block_saving() {
         use std::os::unix::fs::PermissionsExt;
         let d = tmpdir("unreadable");
         let path = d.join(FILE);
-        let mode = |m| std::fs::set_permissions(&path, PermissionsExt::from_mode(m)).unwrap();
+        let kept = d.join("x-orders.json.bad");
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, PermissionsExt::from_mode(m)).unwrap();
+        };
         std::fs::write(&path, "[1]").unwrap();
-        mode(0o000);
+        mode(&path, 0o000);
         if std::fs::read(&path).is_ok() {
             return; // root reads anything
         }
+        mode(&d, 0o500); // can't be moved either
         let (r, _) = open(&d);
-        assert!(r.problem().is_some());
+        assert!(r.problem().unwrap().contains("closing included"));
+        mode(&d, 0o700);
         assert!(r.save(&vec![2]).is_err());
-        mode(0o600);
-        assert_eq!(open(&d).1, [1]);
+
+        let (r, _) = open(&d);
+        r.save(&vec![2]).unwrap();
+        assert_eq!(open(&d).1, [2], "trading goes on");
+        mode(&kept, 0o600);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "[1]");
         std::fs::remove_dir_all(d).unwrap();
     }
 }

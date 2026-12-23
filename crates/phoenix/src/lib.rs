@@ -1087,7 +1087,9 @@ impl Venue for Phoenix {
     }
 
     fn records_problem(&self) -> Option<String> {
-        self.journal.problem()
+        let found = [self.journal.problem(), self.isolated.problem()];
+        let found: Vec<String> = found.into_iter().flatten().collect();
+        (!found.is_empty()).then(|| found.join("\n"))
     }
 
     fn set_rpc(&self, url: &str) {
