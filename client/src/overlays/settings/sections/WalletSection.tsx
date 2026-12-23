@@ -7,7 +7,7 @@ import type { WalletStorage } from "@/model";
 import { useAccount } from "@/store/account";
 import { WalletSetup } from "@/overlays/WalletSetup";
 import { SettingRow } from "@/overlays/settings/SettingRow";
-import { disconnectWallet, exportSecret, reconnectWallet, removeWallet } from "@/overlays/settings/walletActions";
+import { copySecret, disconnectWallet, reconnectWallet, removeWallet } from "@/overlays/settings/walletActions";
 import { RemoveWalletDialog } from "@/overlays/settings/sections/RemoveWalletDialog";
 import { WalletList } from "@/overlays/settings/sections/WalletList";
 import { SecretDialog } from "@/overlays/settings/sections/SecretDialog";
@@ -47,12 +47,12 @@ function CurrentWallet() {
 /** Export + Remove, shared by the connected and the disconnected-but-saved wallet. */
 function useWalletRemoval() {
   const [isConfirming, setConfirming] = useState(false);
-  const [secret, setSecret] = useState<string | null>(null);
-  const exportKey = async () => setSecret((await exportSecret()) ?? null);
+  const [isCopied, setCopied] = useState(false);
+  const exportKey = async () => setCopied(await copySecret());
   const remove = async () => {
     if (await removeWallet()) toast.info("Wallet removed");
   };
-  return { isConfirming, setConfirming, secret, setSecret, exportKey, remove };
+  return { isConfirming, setConfirming, isCopied, setCopied, exportKey, remove };
 }
 
 function ConnectedWallet({ pubkey, isWatchOnly, storage }: { pubkey: string; isWatchOnly: boolean; storage: string }) {
@@ -118,7 +118,7 @@ function RemoveRow({ removal, canExport }: { removal: ReturnType<typeof useWalle
         onExport={() => void removal.exportKey()}
         onRemove={() => void removal.remove()}
       />
-      <SecretDialog secret={removal.secret} onClose={() => removal.setSecret(null)} />
+      <SecretDialog open={removal.isCopied} onClose={() => removal.setCopied(false)} />
     </>
   );
 }

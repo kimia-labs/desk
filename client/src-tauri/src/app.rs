@@ -20,7 +20,7 @@ use desk_model::{
 };
 use desk_signer::{
     FileVault, HYPERLIQUID_AGENT, HYPERLIQUID_PENDING, KeySigner, Keystore, MAIN, PACIFICA_AGENT,
-    TouchIdMode,
+    Secret, TouchIdMode,
 };
 use desk_wire::{BATCH_EVERY, Batch};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, mpsc, watch};
@@ -2291,13 +2291,9 @@ impl App {
     }
 
     /// Base58 64-byte keypair. Always asks: Touch ID (`password` None) or the password.
-    pub async fn wallet_export(&self, password: Option<Password>) -> Result<String> {
+    pub async fn wallet_export(&self, password: Option<Password>) -> Result<Secret<String>> {
         let keys = self.keys();
-        blocking(move || {
-            keys.export(MAIN, password.as_deref().map(String::as_str))
-                .map(|s| s.expose().clone())
-        })
-        .await
+        blocking(move || keys.export(MAIN, password.as_deref().map(String::as_str))).await
     }
 
     /// Removes the wallet in use (`shown`: the one the user confirmed): its main key or

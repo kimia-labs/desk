@@ -409,3 +409,59 @@ fn commands_refuse_a_call_that_names_another_wallet() {
     let signed = r.venues[1].signed_by.lock().unwrap().clone();
     assert_eq!(signed, [Pubkey::from_base58(&second).unwrap()]);
 }
+
+/// Through Tauri's own command handling: what the page gets, and what the clipboard gets.
+#[test]
+fn export_copies_the_key_and_never_answers_with_it() {
+    use objc2_app_kit::NSPasteboardTypeString;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (r, wallet, secret) = rt.block_on(async {
+        let r = rig();
+        let wallet = r.create().await.pubkey.unwrap();
+        let secret = r.app.wallet_export(Some(pw())).await.unwrap();
+        (r, wallet, secret)
+    });
+    let tauri_app = tauri::test::mock_builder()
+        .manage(r.app.clone())
+        .invoke_handler(tauri::generate_handler![crate::commands::wallet_export])
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&tauri_app, "main", Default::default())
+        .build()
+        .unwrap();
+    let export = |password: &str| {
+        tauri::test::get_ipc_response(
+            &window,
+            tauri::webview::InvokeRequest {
+                cmd: "wallet_export".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: json!({"wallet": wallet, "password": password}).into(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+    };
+    let board = crate::clipboard::board();
+    board.clearContents();
+    // SAFETY: AppKit's exported type constant.
+    let text = || board.stringForType(unsafe { NSPasteboardTypeString });
+
+    assert!(export("wrong password").is_err());
+    assert!(text().is_none(), "nothing is copied without the password");
+
+    let answer = export(PW).unwrap().deserialize::<serde_json::Value>();
+    assert_eq!(answer.unwrap(), json!(null));
+    assert!(text().is_some_and(|t| t.to_string() == *secret.expose()));
+    let types = board.types().unwrap();
+    let marks = ["ConcealedType", "TransientType"].map(|t| format!("org.nspasteboard.{t}"));
+    assert!((marks.iter()).all(|m| types.iter().any(|t| t.to_string() == *m)));
+
+    let stale = board.changeCount() - 1;
+    crate::clipboard::clear(stale);
+    assert!(text().is_some(), "a later copy is left alone");
+    crate::clipboard::clear_on_exit();
+    assert!(text().is_none());
+}
