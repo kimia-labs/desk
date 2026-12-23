@@ -325,7 +325,7 @@ fn check_curve(c: &Curve) -> Result<()> {
 impl AlgoSpec {
     /// Refuses specs the runner can't execute safely; returns the size rounded to the lot.
     pub fn validate(&self, rules: &MarketRules) -> Result<Decimal> {
-        check(self.venue != VenueId::JupiterPredict, || {
+        check(self.venue.is_perp(), || {
             "algos run on perp venues only".into()
         })?;
         let size = floor_to(self.size, rules.lot);

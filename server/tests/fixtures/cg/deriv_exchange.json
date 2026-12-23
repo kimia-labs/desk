@@ -1,0 +1,125 @@
+{
+ "name": "Pacifica",
+ "tickers": [
+  {
+   "symbol": "BTC-PERP_USDC",
+   "base": "BTC",
+   "target": "USDC",
+   "coin_id": "bitcoin",
+   "target_coin_id": "usd-coin",
+   "rwa_id": null,
+   "trade_url": "https://app.pacifica.fi/trade/BTC",
+   "contract_type": "perpetual",
+   "last": 46846.0,
+   "h24_percentage_change": -1.815,
+   "index": 46862.741472,
+   "index_basis_percentage": 0.036,
+   "bid_ask_spread": 2.134836258059007e-05,
+   "funding_rate": 0.001,
+   "open_interest_usd": 9352733.689312536,
+   "h24_volume": 4512.256913204543,
+   "converted_volume": {
+    "btc": "4511.863784822565",
+    "eth": "145427.0148527024",
+    "usd": "211250570.6793484"
+   },
+   "converted_last": {
+    "btc": "0.9999128754435885",
+    "eth": "32.22932950185724",
+    "usd": "46817.05291672348"
+   },
+   "last_traded": 1797252641,
+   "expired_at": null
+  },
+  {
+   "symbol": "ETH-PERP_USDC",
+   "base": "ETH",
+   "target": "USDC",
+   "coin_id": "ethereum",
+   "target_coin_id": "usd-coin",
+   "rwa_id": null,
+   "trade_url": "https://app.pacifica.fi/trade/ETH",
+   "contract_type": "perpetual",
+   "last": 1451.8,
+   "h24_percentage_change": -1.446,
+   "index": 1452.319723,
+   "index_basis_percentage": 0.036,
+   "bid_ask_spread": 6.888001102073912e-05,
+   "funding_rate": 0.001,
+   "open_interest_usd": 8904343.68018,
+   "h24_volume": 70668.03972978372,
+   "converted_volume": {
+    "btc": "2189.875794323974",
+    "eth": "70584.37817604688",
+    "usd": "102532464.0393645"
+   },
+   "converted_last": {
+    "btc": "0.03098820630510613",
+    "eth": "0.9988161330913276",
+    "usd": "1450.902903652374"
+   },
+   "last_traded": 1797252641,
+   "expired_at": null
+  },
+  {
+   "symbol": "SOL-PERP_USDC",
+   "base": "SOL",
+   "target": "USDC",
+   "coin_id": "solana",
+   "target_coin_id": "usd-coin",
+   "rwa_id": null,
+   "trade_url": "https://app.pacifica.fi/trade/SOL",
+   "contract_type": "perpetual",
+   "last": 57.271,
+   "h24_percentage_change": -0.378,
+   "index": 57.301326,
+   "index_basis_percentage": 0.054,
+   "bid_ask_spread": 0.00017461148943609422,
+   "funding_rate": 0.004,
+   "open_interest_usd": 4806992.9574,
+   "h24_volume": 251443.73070693266,
+   "converted_volume": {
+    "btc": "307.3703552354603",
+    "eth": "9907.20361870712",
+    "usd": "14391428.03287413"
+   },
+   "converted_last": {
+    "btc": "0.001222422028066837",
+    "eth": "0.0394012751515143",
+    "usd": "57.23518336453532"
+   },
+   "last_traded": 1797252641,
+   "expired_at": null
+  },
+  {
+   "symbol": "X-FUT",
+   "base": "2Z",
+   "target": "USDC",
+   "coin_id": "doublezero",
+   "target_coin_id": "usd-coin",
+   "rwa_id": null,
+   "trade_url": "https://app.pacifica.fi/trade/2Z",
+   "contract_type": "futures",
+   "last": 0.013,
+   "h24_percentage_change": -1.387,
+   "index": 0.013101,
+   "index_basis_percentage": 0.153,
+   "bid_ask_spread": 0.0012980071772161301,
+   "funding_rate": 0.001,
+   "open_interest_usd": 5585.259975,
+   "h24_volume": 49438.184848253186,
+   "converted_volume": {
+    "btc": "0.01380362362787228",
+    "eth": "0.4449202977058939",
+    "usd": "646.3012865415293"
+   },
+   "converted_last": {
+    "btc": "0.0000002792097580087431",
+    "eth": "0.000008999527370827702",
+    "usd": "0.01307291698765443"
+   },
+   "last_traded": 1797252641,
+   "expired_at": null
+  }
+ ]
+}

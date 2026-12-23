@@ -9,6 +9,7 @@
 pub mod candles;
 mod error;
 mod hilo;
+mod onchain;
 mod order;
 mod signer;
 mod types;
@@ -16,6 +17,7 @@ mod venue;
 
 pub use error::{Error, Result};
 pub use hilo::{HILO_EVERY, HiLoCache, high_low};
+pub use onchain::*;
 pub use order::{
     OrderKind, OrderRequest, OrderResult, OrderSide, OrderStatus, Size, TimeInForce, TpSl,
 };

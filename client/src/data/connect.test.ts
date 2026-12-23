@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import type { StreamEvent, Trade } from "@/model";
-import { TRADES_KEPT } from "@/store/market";
-import { createEventQueue, streamStalled } from "./connect";
+import { TRADES_KEPT, marketById } from "@/store/market";
+import { createEventQueue, loadSpot, streamStalled } from "./connect";
+import { FARTCOIN } from "./mockCg/tokens";
+import { initSource } from "./source";
 
 const ticker = (marketId: string, last: number) => ({ type: "ticker", data: { marketId, last } }) as unknown as StreamEvent;
 const trades = (marketId: string, prices: number[]) =>
@@ -43,4 +45,24 @@ test("watchdog fires only when data is expected and the stream is silent", () =>
   expect(streamStalled(20_000, 0, true)).toBe(true);
   expect(streamStalled(10_000, 0, true)).toBe(false);
   expect(streamStalled(60_000, 0, false)).toBe(false);
+});
+
+test("pool stats are latest-wins per pool; launches dedupe per mint and kind", () => {
+  const q = createEventQueue();
+  const stats = (pool: string, at: number) => ({ type: "pool_stats", data: { pool, windows: [], at } }) as StreamEvent;
+  const launch = (mint: string, kind: string) => ({ type: "launch", data: { kind, mint, at: 1 } }) as StreamEvent;
+  q.push(stats("P1", 1));
+  q.push(launch("M1", "launchpad_new"));
+  q.push(stats("P1", 2));
+  q.push(launch("M1", "launchpad_new"));
+  q.push(launch("M1", "launchpad_graduated"));
+  expect(q.drain()).toEqual([stats("P1", 2), launch("M1", "launchpad_new"), launch("M1", "launchpad_graduated")]);
+});
+
+test("loadSpot lists the token once, however many widgets ask", async () => {
+  await initSource("mock");
+  const [a, b] = await Promise.all([loadSpot(FARTCOIN), loadSpot(FARTCOIN)]);
+  expect(a).toBe(b);
+  expect(a.kind).toBe("spot");
+  expect(marketById(`solana:${FARTCOIN}`)).toBe(a);
 });

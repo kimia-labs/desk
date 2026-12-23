@@ -13,6 +13,7 @@
 //! - success: `result.json` = [`BacktestResult`], exit 0.
 //! - strategy error: `error.json` = [`BtError`], exit non-zero.
 
+pub mod cohort;
 pub mod data;
 pub mod lsp;
 pub mod run;
@@ -73,6 +74,54 @@ pub enum BacktestEvent {
     Done {
         summary: Box<RunSummary>,
     },
+    /// Cohort runs: `done` of `total` child runs finished.
+    Cohort {
+        done: u32,
+        total: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    CohortDone {
+        summary: Box<CohortSummary>,
+    },
+}
+
+/// One strategy over many recorded launch pools (`/v1/cg/cohort`). Times are unix seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct CohortSpec {
+    pub strategy: String,
+    pub dexes: Vec<String>,
+    pub created_from: i64,
+    pub created_to: i64,
+    /// Each pool runs from its creation for this long.
+    pub horizon_secs: i64,
+    pub interval: String,
+    pub capital: f64,
+    pub slippage_bps: f64,
+    pub max_pools: u32,
+}
+
+/// Rates and returns are fractions, like `BtStats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
+pub struct CohortSummary {
+    pub id: String,
+    pub done: u32,
+    pub total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_return: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_return: Option<f64>,
+    /// Died: on the token's latest pool, no bar with volume in the window's last day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub died_pct: Option<f64>,
+    /// Σ ceil(bars / 1000) over uncached ranges.
+    pub est_credits: u32,
+    pub child_run_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

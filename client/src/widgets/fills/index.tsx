@@ -7,10 +7,11 @@ import { VENUE_LABEL, type Fill, type Venue } from "@/model";
 import { WalletGate, WidgetEmpty, WidgetError, WidgetLoading } from "@/board/WidgetStates";
 import { source, toErrorDto } from "@/data/source";
 import { VENUES, marketById } from "@/store/market";
+import { useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
 
 // shortcut: only Pacifica has a fills source, add venues as crates grow history endpoints
-const FILL_VENUES: Venue[] = ["pacifica"];
+export const FILL_VENUES: Venue[] = ["pacifica"];
 const POLL_MS = 30_000;
 const UNSUPPORTED = VENUES.filter((v) => !FILL_VENUES.includes(v)).map((v) => VENUE_LABEL[v]);
 
@@ -19,8 +20,8 @@ const td = "px-2 whitespace-nowrap";
 const row = "h-[var(--row-h)]";
 const num = "font-mono tabular-nums";
 
-function Fills() {
-  const now = useNow();
+/** Own fills across FILL_VENUES, newest first, polled. */
+export function useFills() {
   const [fills, setFills] = useState<Fill[]>();
   const [error, setError] = useState<string>();
 
@@ -38,10 +39,28 @@ function Fills() {
     const t = setInterval(load, POLL_MS);
     return () => clearInterval(t);
   }, [load]);
+  return { fills, error, load };
+}
+
+function openJournal() {
+  useUi.getState().set({ view: "portfolio" });
+  requestAnimationFrame(() => document.getElementById("journal")?.scrollIntoView({ behavior: "smooth" }));
+}
+
+function Fills() {
+  const now = useNow();
+  const { fills, error, load } = useFills();
 
   if (error && !fills) return <WidgetError message={`Fills unavailable: ${error}`} onRetry={load} />;
   if (!fills) return <WidgetLoading />;
-  const note = <p className="px-2 pt-2 text-[11px] text-muted-foreground">{UNSUPPORTED.join(", ")}: fills not supported yet.</p>;
+  const note = (
+    <p className="flex px-2 pt-2 text-[11px] text-muted-foreground">
+      {UNSUPPORTED.join(", ")}: fills not supported yet.
+      <button type="button" onClick={openJournal} className="ml-auto text-foreground hover:underline">
+        Journal
+      </button>
+    </p>
+  );
   if (fills.length === 0)
     return (
       <div className="flex h-full flex-col">

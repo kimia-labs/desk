@@ -3,17 +3,20 @@
 use std::sync::Arc;
 
 use desk_engine::algo::{AlgoSpec, AlgoState};
+use desk_engine::pair::{PairSpec, PairState};
 use desk_model::{
-    Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, Market, NewsItem, OrderRequest,
-    OrderResult, OrderSide, PredictionEvent, PredictionQuote, Side, Size, Ticker, TpSl,
-    VenueAccount, VenueId,
+    Book, CalendarEvent, Candle, Decimal, Desk, Fill, FundingRate, LpPosition, Market, NewsItem,
+    OrderRequest, OrderResult, OrderSide, PredictionEvent, PredictionQuote, Side, Size, SpotQuote,
+    SpotQuoteRequest, Ticker, TpSl, VenueAccount, VenueId,
 };
 use desk_news::News;
 use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use zeroize::Zeroizing;
 
-use desk_backtest::{BacktestEvent, BacktestResult, BtTable, BtTableText, RunSpec, RunSummary};
+use desk_backtest::{
+    BacktestEvent, BacktestResult, BtTable, BtTableText, CohortSpec, RunSpec, RunSummary,
+};
 
 use crate::app::{App, batched_sink};
 use crate::backtests::{self, Backtests};
@@ -174,6 +177,24 @@ pub fn algo_cancel(app: S<'_>, id: String) -> R<()> {
 #[tauri::command]
 pub fn algo_list(app: S<'_>) -> Vec<AlgoState> {
     app.algo_list()
+}
+
+/// Funding-arb pair: checks both venues, sends both legs at once. Progress streams as `pair`.
+#[tauri::command]
+pub async fn pair_open(app: S<'_>, spec: PairSpec) -> R<PairState> {
+    Ok(app.pair_open(spec).await?)
+}
+
+/// Both legs reduce-only; Open or Unhedged pairs.
+#[tauri::command]
+pub async fn pair_close(app: S<'_>, id: String) -> R<PairState> {
+    Ok(app.pair_close(&id).await?)
+}
+
+/// Every pair, newest first (closed and failed ones too).
+#[tauri::command]
+pub fn pairs(app: S<'_>) -> Vec<PairState> {
+    app.pairs()
 }
 
 #[tauri::command]
@@ -386,6 +407,28 @@ pub async fn prediction_quote(
     Ok(app.prediction_quote(&symbol, side, outcome, &size).await?)
 }
 
+#[tauri::command]
+pub async fn spot_quote(req: SpotQuoteRequest) -> R<SpotQuote> {
+    Ok(crate::spot::quote(req).await?)
+}
+
+/// Swaps a quote from `spot_quote` (single use, expires).
+#[tauri::command]
+pub async fn spot_swap(app: S<'_>, quote_id: String) -> R<OrderResult> {
+    Ok(crate::spot::swap(&app, &quote_id).await?)
+}
+
+#[tauri::command]
+pub async fn lp_positions(app: S<'_>) -> R<Vec<LpPosition>> {
+    Ok(crate::lp::positions(&app).await?)
+}
+
+/// desk-server base URL for on-device spot reads (backtests).
+#[tauri::command]
+pub fn set_server_url(url: String) {
+    crate::server_venue::set_url(url);
+}
+
 // ---------- backtests ----------
 
 type B<'a> = State<'a, Arc<Backtests>>;
@@ -408,6 +451,21 @@ pub async fn backtest_run(
         }
     };
     Ok(bts.start(&app, spec, on).await?)
+}
+
+/// Starts a cohort run; `channel` gets `cohort` progress, then `cohortDone`.
+#[tauri::command]
+pub async fn backtest_cohort(
+    bts: B<'_>,
+    spec: CohortSpec,
+    channel: Channel<BacktestEvent>,
+) -> R<String> {
+    let on = move |ev| {
+        if let Err(err) = channel.send(ev) {
+            tracing::debug!(error = %err, "cohort event not sent");
+        }
+    };
+    Ok(bts.cohort(spec, on).await?)
 }
 
 #[tauri::command]

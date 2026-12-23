@@ -27,8 +27,12 @@ desk-jup-predict = { path = "../../crates/jup-predict" }
 desk-news = { path = "../../crates/news" }
 desk-backtest = { path = "../../crates/backtest", features = ["ts"] }
 async-trait = "0.1"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Orca PDAs (lp.rs); already in the tree via desk-phoenix.
+solana-pubkey = { version = "4", features = ["curve25519"] }
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -42,7 +46,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSString"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util", "net", "io-util"] }
 desk-signer = { path = "../../crates/signer", features = ["test-util"] }
 
 # Standalone workspace: backend crates in main/crates must not break the app build.

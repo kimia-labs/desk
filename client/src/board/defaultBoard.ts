@@ -35,9 +35,9 @@ const ALL_H = 10;
 /** Not market-driven: left unlinked so they don't follow the red group. */
 const UNLINKED: WidgetType[] = ["event-card", "event-explorer", "calendar"];
 
-/** Every built widget (catalog order), 3 per row, market widgets on the red link group. */
+/** Every built widget (catalog order, no placeholders), 3 per row, market widgets on the red link group. */
 export function createAllWidgetsBoard(name = "All widgets"): Board {
-  const types = CATALOG.filter((c) => REGISTRY[c.type]);
+  const types = CATALOG.filter((c) => REGISTRY[c.type] && !REGISTRY[c.type]?.placeholder);
   const widgets: WidgetInstance[] = [];
   const layout: GridItem[] = [];
   types.forEach(({ type, group }, n) => {

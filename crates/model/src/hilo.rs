@@ -92,6 +92,9 @@ mod tests {
             funding_short: None,
             index_price: None,
             next_funding_at: None,
+            market_cap_usd: None,
+            fdv_usd: None,
+            liquidity_usd: None,
             updated_at: 0,
         };
         c.fill("SOL", &mut t);

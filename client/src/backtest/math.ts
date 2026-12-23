@@ -1,5 +1,5 @@
-import type { BtPoint, BtStats, BtTrade, RunSpec } from "@/gen";
-import { formatNumber, formatSignedUsd, formatUsd } from "@/lib/format";
+import type { BtPoint, BtStats, BtTrade, CohortSpec, Market, RunSpec } from "@/gen";
+import { formatNumber, formatSignedUsd, formatUsd, shortKey } from "@/lib/format";
 
 // Pure helpers for the Backtest window: run form ranges, labels, equity geometry, trade outcomes.
 
@@ -49,8 +49,51 @@ export function specOf(form: RunForm, strategy: string | null, nowMs: number): R
   return { strategy, markets: form.markets, interval: form.interval, ...range, capital, slippageBps };
 }
 
-/** "pacifica:BTC" → "BTC-PERP". */
-export const marketShort = (id: string) => `${id.slice(id.indexOf(":") + 1)}-PERP`;
+export const HORIZONS = ["1d", "3d", "7d"] as const;
+export type Horizon = (typeof HORIZONS)[number];
+export const HORIZON_S: Record<Horizon, number> = { "1d": DAY_S, "3d": 3 * DAY_S, "7d": 7 * DAY_S };
+export const MAX_COHORT_POOLS = 40;
+/** Server refuses cohorts above this (`COHORT_MAX_CREDITS`). */
+export const COHORT_MAX_CREDITS = 1_000;
+
+/** Recorded launches to backtest: launched between the dates (yyyy-mm-dd UTC, end inclusive). */
+export type CohortForm = { from: string; to: string; horizon: Horizon; maxPools: string };
+
+/** Launch window in unix s, or the problem. */
+export function cohortWindow(c: CohortForm): { from: number; to: number } | string {
+  const from = Date.parse(`${c.from}T00:00:00Z`) / 1000;
+  const to = Date.parse(`${c.to}T00:00:00Z`) / 1000 + DAY_S - 1;
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return "Pick both launch dates";
+  if (from > to) return "Launch start must be before the end";
+  return { from, to };
+}
+
+/** Forms → cohort spec (interval, capital, slippage from the run form), or the first problem. */
+export function cohortSpecOf(form: RunForm, c: CohortForm, strategy: string | null): CohortSpec | string {
+  // specOf's strategy, capital and slippage checks; markets and range don't apply
+  const base = specOf({ ...form, markets: ["-"], range: "30d" }, strategy, 0);
+  if (typeof base === "string") return base;
+  const window = cohortWindow(c);
+  if (typeof window === "string") return window;
+  const maxPools = Number(c.maxPools);
+  if (!(Number.isInteger(maxPools) && maxPools >= 1 && maxPools <= MAX_COHORT_POOLS)) return `Pools must be 1–${MAX_COHORT_POOLS}`;
+  const { strategy: name, interval, capital, slippageBps } = base;
+  return { strategy: name, dexes: [], createdFrom: window.from, createdTo: window.to, horizonSecs: HORIZON_S[c.horizon], interval, capital, slippageBps, maxPools };
+}
+
+/** Σ ceil(bars / 1000) per pool, every range counted as uncached. */
+export const cohortCredits = (pools: number, spec: Pick<CohortSpec, "horizonSecs" | "interval">) =>
+  pools * Math.ceil(spec.horizonSecs / (INTERVAL_S[spec.interval as BtInterval] ?? 3600) / 1000);
+
+/** "pacifica:BTC" → "BTC-PERP", "solana:{mint}" → "9BB6…pump-SPOT". */
+export function marketShort(id: string) {
+  const symbol = id.slice(id.indexOf(":") + 1);
+  return id.startsWith("solana:") ? `${shortKey(symbol)}-SPOT` : `${symbol}-PERP`;
+}
+
+/** Markets the Run bar offers: perps and spot tokens not picked yet. */
+export const pickable = (markets: Market[], chosen: string[]) =>
+  markets.filter((m) => (m.kind === "perp" || m.kind === "spot") && !chosen.includes(m.id));
 
 /** "90d", "1y" or "2.5y" for a range in unix s. */
 export function rangeLabel(from: number, to: number) {

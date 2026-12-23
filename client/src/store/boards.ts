@@ -13,6 +13,7 @@ export type WidgetType =
   | "trades"
   | "market-header"
   | "funding"
+  | "funding-arb"
   | "oi"
   | "liquidations"
   | "watchlist"
@@ -35,7 +36,26 @@ export type WidgetType =
   | "activity"
   | "cli"
   | "complex-orders"
-  | "trollbox";
+  | "trollbox"
+  | "token-safety"
+  | "risk-overview"
+  | "best-price"
+  | "whale-alerts"
+  | "buy-sell-pressure"
+  | "launch-feed"
+  | "graduation-radar"
+  | "holders"
+  | "smart-money"
+  | "wallet-tracker"
+  | "liquidation-watch"
+  | "alerts"
+  | "lp-planner"
+  | "lp-positions"
+  | "rwa-premium"
+  | "basis"
+  | "sector-moves"
+  | "virtuals"
+  | "trending";
 
 export type WidgetInstance = {
   id: string;

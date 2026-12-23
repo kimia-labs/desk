@@ -135,11 +135,17 @@ fn market(symbol: &str) -> Market {
         max_leverage: Some(50),
         event_id: None,
         isolated_only: false,
+        min_notional_usd: None,
         costs: Some(Costs {
             taker_fee: 0.0004,
             maker_fee: 0.00015,
             maint_margin: 0.01,
         }),
+        address: None,
+        pool: None,
+        image: None,
+        coin_id: None,
+        dex: None,
     }
 }
 
@@ -273,6 +279,12 @@ async fn run_writes_data_streams_progress_and_keeps_only_results() {
         run_dir.join("data").exists(),
         "newest run keeps its market data"
     );
+    let bars = data::read_candles(&run_dir, "pacifica:BTC").unwrap();
+    assert_eq!(
+        (bars[0].time, bars[0].close, bars[0].volume),
+        (FROM, 100.5, 3.0)
+    );
+    assert_eq!(data::read_candles(&run_dir, "pacifica:SOL"), None);
     let tables = h.bt.store.tables(&s.id).unwrap();
     let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"pacifica:BTC candles"), "{names:?}");
@@ -399,6 +411,23 @@ async fn rate_limits_wait_and_bad_input_fails_before_spawning() {
     };
     let e = data::prepare(&dir, &job, "").await.unwrap_err();
     assert_eq!(e.message, "pacifica:EMPTY: no candles in this range");
+}
+
+#[test]
+fn cohort_event_serializes() {
+    let event = BacktestEvent::Cohort { done: 1, total: 3 };
+    let want = serde_json::json!({"type": "cohort", "done": 1, "total": 3});
+    assert_eq!(serde_json::to_value(&event).unwrap(), want);
+    assert_eq!(
+        serde_json::from_value::<BacktestEvent>(want).unwrap(),
+        event
+    );
+    let done = serde_json::to_value(BacktestEvent::CohortDone {
+        summary: Box::new(cohort::summarize("c", 2, 1, &[])),
+    })
+    .unwrap();
+    assert_eq!(done["type"], "cohortDone");
+    assert_eq!(done["summary"]["estCredits"], 2);
 }
 
 #[test]

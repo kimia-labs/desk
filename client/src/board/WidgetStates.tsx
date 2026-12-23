@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { STATUS_DOT } from "@/components/market";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Venue } from "@/model";
+import { VENUE_LABEL, type ErrorDto, type Venue } from "@/model";
 import { retryVenue } from "@/data/connect";
 import { hasWallet, useAccount } from "@/store/account";
 import { STALE_AFTER_MS, useMarket } from "@/store/market";
@@ -47,6 +47,23 @@ export function WidgetError({ message, onRetry }: { message: string; onRetry: ()
       </Button>
     </div>
   );
+}
+
+/** Widget copy for a failed CoinGecko call (desk-server codes). */
+export function cgErrorCopy(e: ErrorDto): string {
+  if (e.kind === "rate_limited") return "CoinGecko credit limit reached. Retrying shortly.";
+  switch (e.code) {
+    case "coingecko_off":
+      return "CoinGecko data needs the Server data source (Settings → Advanced) with a CoinGecko key on the server.";
+    case "not_built":
+      return "Coming soon.";
+    case "not_found":
+      return "CoinGecko has no data for this.";
+    case "cg_plan":
+      return "This needs a higher CoinGecko plan.";
+    default:
+      return e.message;
+  }
 }
 
 export function NeedsWallet({ action = "see your account" }: { action?: string }) {

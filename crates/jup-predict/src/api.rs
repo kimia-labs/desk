@@ -94,7 +94,13 @@ fn parse_event(e: &Value) -> Option<ParsedEvent> {
             max_leverage: None,
             event_id: Some(id.clone()),
             isolated_only: false,
+            min_notional_usd: None,
             costs: None,
+            address: None,
+            pool: None,
+            image: None,
+            coin_id: None,
+            dex: None,
         });
         if let (Some(yes), Some(condition)) = (s(&m["clobTokenIds"][0]), s(&m["conditionId"])) {
             ids.push((market_id.clone(), Ids { yes, condition }));
@@ -136,6 +142,9 @@ pub(crate) fn ticker_of(symbol: &str, last: f64, now_ms: i64) -> Ticker {
         funding_short: None,
         index_price: None,
         next_funding_at: None,
+        market_cap_usd: None,
+        fdv_usd: None,
+        liquidity_usd: None,
         updated_at: now_ms,
     }
 }

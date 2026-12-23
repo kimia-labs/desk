@@ -113,20 +113,23 @@ class RunDirTest(unittest.TestCase):
                                               "maintMargin": 0.01}}
             nofee = {**market, "id": "phoenix:ETH", "venue": "phoenix", "symbol": "ETH"}
             del nofee["costs"], nofee["lot"]
-            spec = {"strategy": "s", "markets": ["pacifica:BTC", "phoenix:ETH"], "interval": "1h",
-                    "from": 0, "to": H, "capital": 1000, "slippageBps": 2}
-            (d / "spec.json").write_text(json.dumps({"spec": spec, "markets": [market, nofee]}))
-            for stem in ["pacifica-BTC", "phoenix-ETH"]:
+            spot = {**market, "id": "solana:M", "venue": "solana", "symbol": "M", "kind": "spot",
+                    "decimals": 6}
+            spec = {"strategy": "s", "markets": ["pacifica:BTC", "phoenix:ETH", "solana:M"],
+                    "interval": "1h", "from": 0, "to": H, "capital": 1000, "slippageBps": 2}
+            (d / "spec.json").write_text(json.dumps({"spec": spec, "markets": [market, nofee, spot]}))
+            for stem in ["pacifica-BTC", "phoenix-ETH", "solana-M"]:
                 (d / "data" / f"{stem}.csv").write_text(
                     "time,open,high,low,close,volume\n0,1,2,0.5,1.5,10\n3600,1.5,2,1,2,5\n")
             (d / "data" / "pacifica-BTC.funding.csv").write_text("time,rate\n3600000,0.0001\n")
             run = rundir.load(d)
         self.assertEqual(run.spec.slippage_bps, 2.0)
-        btc, eth = run.markets
+        btc, eth, sol = run.markets
         self.assertEqual((btc.costs.taker_fee, btc.lot, len(btc.bars)), (0.0004, 0.001, 2))
         self.assertEqual(btc.bars[1], rundir.Bar(3600, 1.5, 2.0, 1.0, 2.0, 5.0))
         self.assertEqual(btc.funding, [(3_600_000, 0.0001)])
         self.assertEqual((eth.costs, eth.lot, eth.funding), (rundir.FALLBACK_COSTS, 1.0, []))
+        self.assertEqual((btc.spot, sol.spot, sol.tick), (False, True, 1e-6))
 
 
 if __name__ == "__main__":

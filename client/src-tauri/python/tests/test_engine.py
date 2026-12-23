@@ -37,7 +37,8 @@ def flat_bars(n: int, price: float = 100.0) -> list[tuple]:
 
 
 def run(code: str, bars: list[tuple], *, funding=(), capital=1000.0, slippage_bps=0.0,
-        tick=0.01, extra: dict | None = None, files: tuple[str, ...] = ()) -> tuple[int, dict]:
+        tick=0.01, extra: dict | None = None, files: tuple[str, ...] = (),
+        kind: str = "perp") -> tuple[int, dict]:
     """Writes a run folder like the desk does and runs kimia_bt on it. `files`: run-folder paths
     whose text comes back under the output's "_files" key (None = not written)."""
     with tempfile.TemporaryDirectory() as d:
@@ -48,7 +49,7 @@ def run(code: str, bars: list[tuple], *, funding=(), capital=1000.0, slippage_bp
         for mid, (rows, rates) in markets.items():
             venue, symbol = mid.split(":")
             meta.append({"id": mid, "venue": venue, "symbol": symbol, "tick": tick, "lot": 0.001,
-                         "costs": COSTS})
+                         "costs": COSTS, "kind": kind, "decimals": 2})
             stem = d / "data" / mid.replace(":", "-")
             stem.with_suffix(".csv").write_text("time,open,high,low,close,volume\n" + "".join(
                 ",".join(map(str, r)) + "\n" for r in rows))
@@ -214,6 +215,15 @@ class EngineTest(unittest.TestCase):
         rc, e = run(strategy('from kimia_bt import kimia\nkimia.row("../x", a=1)\n'), flat_bars(2))
         self.assertEqual(rc, 1)
         self.assertIn("table name", e["message"])
+
+    def test_spot_refuses_shorts(self):
+        code = strategy("""
+            if bar_index == 1:
+                strategy.entry("S", strategy.short)
+        """)
+        rc, e = run(code, flat_bars(5), kind="spot")
+        self.assertEqual(rc, 1)
+        self.assertIn("shorts not allowed on spot", e["message"])
 
     def test_errors_point_at_the_strategy_line(self):
         rc, e = run(strategy("x = undefined_name + 1\n"), flat_bars(3))

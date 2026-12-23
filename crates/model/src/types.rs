@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Which venue. Serialized as "pacifica" | "phoenix" | "jupiter_predict".
+/// Which venue. Serialized as "pacifica" | "phoenix" | "jupiter_predict" | "solana".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -8,6 +8,8 @@ pub enum VenueId {
     Pacifica,
     Phoenix,
     JupiterPredict,
+    /// Spot tokens: a data venue served by desk-server; it never takes orders there.
+    Solana,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,9 +198,26 @@ pub struct Market {
     /// Isolated-margin only (Phoenix RWA perps). Desk trades cross margin only: ticket blocks these.
     #[serde(default)]
     pub isolated_only: bool,
+    /// Smallest opening order in USD notional, where the venue has one (Pacifica).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_notional_usd: Option<f64>,
     /// Venue fees and maintenance margin (perps), for backtests and estimates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub costs: Option<Costs>,
+    /// Spot: token mint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Spot: primary pool, the one price source for ticker, chart and stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Spot: CoinGecko coin id, when the token is listed there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coin_id: Option<String>,
+    /// Spot: DEX of the primary pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex: Option<String>,
 }
 
 /// Fractions of notional: 0.0004 = 4 bps.
@@ -210,6 +229,15 @@ pub struct Costs {
     pub maker_fee: f64,
     /// Equity below `maint_margin × notional` gets liquidated.
     pub maint_margin: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MarketRef {
+    pub venue: VenueId,
+    /// Canonical coin for perps, market id for predictions, mint for spot.
+    pub symbol: String,
 }
 
 impl Market {
@@ -224,7 +252,12 @@ impl VenueId {
             VenueId::Pacifica => "pacifica",
             VenueId::Phoenix => "phoenix",
             VenueId::JupiterPredict => "jupiter_predict",
+            VenueId::Solana => "solana",
         }
+    }
+
+    pub fn is_perp(self) -> bool {
+        matches!(self, VenueId::Pacifica | VenueId::Phoenix)
     }
 }
 
@@ -233,8 +266,8 @@ impl VenueId {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Ticker {
     pub market_id: String,
-    /// Perps: USD, live top-of-book mid once the venue streams one (else mark).
-    /// Predictions: Yes price 0–1.
+    /// Perps: USD top-of-book mid once streamed (else mark). Predictions: Yes price 0–1.
+    /// Spot: `base_token_price_usd` of the primary pool (`Market.pool`).
     pub last: f64,
     /// Perps mark price (funding, uPnL, liquidation). None for predictions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,6 +296,14 @@ pub struct Ticker {
     /// Unix ms of the next funding settlement. None when the venue has no published schedule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_funding_at: Option<i64>,
+    /// Spot: real market cap only, never FDV (that is `fdv_usd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fdv_usd: Option<f64>,
+    /// Spot: primary pool reserve, USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidity_usd: Option<f64>,
     /// Unix ms.
     pub updated_at: i64,
 }
@@ -312,10 +353,22 @@ pub struct FundingRate {
     pub rate: f64,
 }
 
+/// One funding settlement on an own position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FundingPayment {
+    pub symbol: String,
+    /// USD; positive = received.
+    pub payout_usd: f64,
+    /// Position size it was paid on, base units (unsigned).
+    pub position_size: f64,
+    /// Unix ms.
+    pub at: i64,
+}
+
 /// One public print (tape row).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(optional_fields))]
 pub struct Trade {
     pub price: f64,
     /// Base units.
@@ -326,6 +379,15 @@ pub struct Trade {
     pub time: i64,
     /// Venue flagged it a liquidation (Pacifica only; others always false).
     pub liquidation: bool,
+    /// Spot: notional in USD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
+    /// Spot: the transaction's fee payer (`tx_from_address`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trader: Option<String>,
+    /// Spot: transaction signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -427,6 +489,65 @@ mod tests {
         assert_eq!(p["positionPubkey"], "Pos1");
         assert_eq!(v["openOrders"], serde_json::json!([]));
         assert_eq!(Market::make_id(VenueId::Phoenix, "SOL"), "phoenix:SOL");
+    }
+
+    #[test]
+    fn solana_is_a_data_venue() {
+        assert_eq!(VenueId::Solana.as_str(), "solana");
+        let json = serde_json::to_string(&VenueId::Solana).unwrap();
+        assert_eq!(json, r#""solana""#);
+        assert_eq!(
+            serde_json::from_str::<VenueId>(&json).unwrap(),
+            VenueId::Solana
+        );
+        assert!(!VenueId::Solana.is_perp());
+        assert!(VenueId::Pacifica.is_perp() && VenueId::Phoenix.is_perp());
+        assert!(!VenueId::JupiterPredict.is_perp());
+    }
+
+    fn spot_market() -> Market {
+        Market {
+            id: Market::make_id(VenueId::Solana, "Mint1"),
+            venue: VenueId::Solana,
+            kind: MarketKind::Spot,
+            symbol: "Mint1".into(),
+            name: "BONK-SPOT".into(),
+            decimals: 8,
+            tick: 1e-8,
+            lot: None,
+            min_size: None,
+            max_leverage: None,
+            event_id: None,
+            isolated_only: false,
+            min_notional_usd: None,
+            costs: None,
+            address: None,
+            pool: None,
+            image: None,
+            coin_id: None,
+            dex: None,
+        }
+    }
+
+    #[test]
+    fn spot_fields_skip_when_none() {
+        let spot_keys = ["address", "pool", "image", "coinId", "dex"];
+        let bare = serde_json::to_value(spot_market()).unwrap();
+        for key in spot_keys {
+            assert!(bare.get(key).is_none(), "{key} serialized while None");
+        }
+        let full = serde_json::to_value(Market {
+            address: Some("Mint1".into()),
+            pool: Some("Pool1".into()),
+            image: Some("https://assets.geckoterminal.com/x.png".into()),
+            coin_id: Some("bonk".into()),
+            dex: Some("raydium".into()),
+            ..spot_market()
+        })
+        .unwrap();
+        for key in spot_keys {
+            assert!(full.get(key).is_some(), "{key} missing when set");
+        }
     }
 }
 

@@ -5,6 +5,7 @@ use crate::Candle;
 /// Bar length in seconds for the intervals Desk uses.
 pub fn interval_secs(interval: &str) -> Option<i64> {
     Some(match interval {
+        "1s" => 1,
         "1m" => 60,
         "3m" => 180,
         "5m" => 300,
@@ -86,6 +87,11 @@ pub fn dedup(mut bars: Vec<Candle>) -> Vec<Candle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_second_interval() {
+        assert_eq!(interval_secs("1s"), Some(1));
+    }
 
     #[test]
     fn windows_cover_range_within_cap() {

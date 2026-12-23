@@ -5,6 +5,9 @@ mod dto;
 mod equity;
 #[cfg(target_os = "macos")]
 mod lifecycle;
+mod lp;
+mod server_venue;
+mod spot;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -236,6 +239,9 @@ pub fn run() {
             commands::algo_resume,
             commands::algo_cancel,
             commands::algo_list,
+            commands::pair_open,
+            commands::pair_close,
+            commands::pairs,
             commands::cancel_order,
             commands::set_position_tpsl,
             commands::cancel_all,
@@ -267,7 +273,12 @@ pub fn run() {
             commands::pacifica_deposit,
             commands::jupiter_claim,
             commands::prediction_quote,
+            commands::spot_quote,
+            commands::spot_swap,
+            commands::lp_positions,
+            commands::set_server_url,
             commands::backtest_run,
+            commands::backtest_cohort,
             commands::backtest_cancel,
             commands::backtest_runs,
             commands::backtest_result,

@@ -1,4 +1,4 @@
-use desk_model::{Candle, Level, Ticker};
+use desk_model::{Candle, LaunchEvent, LaunchKind, Level, PoolStats, PoolWindow, Ticker};
 
 use super::topic::parse_market_id;
 use super::*;
@@ -30,6 +30,9 @@ fn ticker(venue: VenueId, symbol: &str, last: f64) -> Event {
         funding_short: None,
         index_price: None,
         next_funding_at: None,
+        market_cap_usd: None,
+        fdv_usd: None,
+        liquidity_usd: None,
         updated_at: 1,
     })
 }
@@ -245,4 +248,88 @@ fn market_ids_parse_for_configured_venues_only() {
     );
     assert_eq!(parse_market_id("pacifica:SOL", &[VenueId::Phoenix]), None);
     assert_eq!(parse_market_id("SOL", &VENUES), None);
+}
+
+fn pool_topic() -> Topic {
+    Topic::PoolStats { pool: "P1".into() }
+}
+
+fn pool_stats(buys: u32) -> StreamEvent {
+    StreamEvent::PoolStats(PoolStats {
+        pool: "P1".into(),
+        windows: vec![PoolWindow {
+            window: "m5".into(),
+            buys,
+            sells: 0,
+            buyers: 0,
+            sellers: 0,
+            buy_usd: 0.0,
+            sell_usd: 0.0,
+        }],
+        at: 1,
+    })
+}
+
+fn launch() -> StreamEvent {
+    StreamEvent::Launch(LaunchEvent {
+        kind: LaunchKind::DexNew,
+        mint: "M1".into(),
+        name: None,
+        symbol: None,
+        pool: None,
+        from_pool: None,
+        dex: None,
+        at: 1,
+    })
+}
+
+#[test]
+fn cg_topics_route_to_cg_upstream() {
+    let hub = Hub::new(&VENUES);
+    let cg = set(&[pool_topic(), Topic::Launches]);
+    hub.retopic(&set(&[]), &cg);
+    assert_eq!(set(&hub.cg_upstream().borrow()), cg);
+    assert!(upstream(&hub, VenueId::Pacifica).is_empty());
+    hub.retopic(&cg, &set(&[]));
+    assert!(hub.cg_upstream().borrow().is_empty());
+}
+
+#[test]
+fn publish_stream_routes_pool_stats_and_keeps_latest() {
+    let hub = Hub::new(&VENUES);
+    let pool = set(&[pool_topic()]);
+    hub.retopic(&set(&[]), &pool);
+    let mut rx = hub.subscribe();
+    hub.publish_stream(pool_stats(1));
+    hub.publish_stream(pool_stats(2));
+    assert_eq!(drain(&mut rx).len(), 2);
+    let snaps = hub.retopic(&set(&[]), &pool);
+    assert_eq!(snaps, [pool_stats(2)]);
+}
+
+#[test]
+fn launch_is_routed_not_kept() {
+    let hub = Hub::new(&VENUES);
+    let launches = set(&[Topic::Launches]);
+    hub.retopic(&set(&[]), &launches);
+    let mut rx = hub.subscribe();
+    hub.publish_stream(launch());
+    let got = drain(&mut rx);
+    assert!(matches!(&got[..], [p] if p.topic == Some(Topic::Launches)));
+    assert!(hub.snapshot(&launches).is_empty());
+}
+
+#[test]
+fn merged_book_ignores_solana() {
+    let hub = Hub::new(&[VenueId::Pacifica, VenueId::Solana]);
+    hub.retopic(
+        &set(&[]),
+        &set(&[Topic::Merged {
+            symbol: "SOL".into(),
+        }]),
+    );
+    assert!(upstream(&hub, VenueId::Solana).is_empty());
+    let mut rx = hub.subscribe();
+    hub.publish(book(VenueId::Solana, "SOL", 1.0));
+    assert!(drain(&mut rx).is_empty(), "no merged book from spot");
 }

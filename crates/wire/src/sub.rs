@@ -47,9 +47,28 @@ pub enum Sub {
         symbol: String,
         interval: String,
     },
-    /// Public prints. Perp venues only.
+    /// Public prints. Perp venues and solana spot.
     Trades {
         venue: VenueId,
         symbol: String,
     },
+    /// Buy/sell activity of one onchain pool (base58 address). Server only.
+    PoolStats {
+        pool: String,
+    },
+    /// New tokens and graduations on Solana. Server only.
+    Launches,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subs_parse() {
+        let subs: Vec<Sub> =
+            serde_json::from_str(r#"[{"type":"pool_stats","pool":"P1"},{"type":"launches"}]"#)
+                .unwrap();
+        assert_eq!(subs, [Sub::PoolStats { pool: "P1".into() }, Sub::Launches]);
+    }
 }

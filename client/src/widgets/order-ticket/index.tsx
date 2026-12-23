@@ -16,7 +16,7 @@ import { useNow } from "@/lib/useNow";
 import { cn } from "@/lib/utils";
 import { BETA_CODE, PHOENIX_RENT_NOTE, activatePhoenix, approvePacificaKey } from "@/lib/venueSetup";
 import { PacificaBetaCode } from "@/components/PacificaBetaCode";
-import { VENUE_LABEL, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
+import { VENUE_LABEL, isPerpVenue, type ErrorDto, type Market, type MarketRef, type OrderRequest, type OrderResult, type Side } from "@/model";
 import {
   DEFAULT_SLIPPAGE_BPS,
   PREDICT_MIN_USD,
@@ -42,6 +42,7 @@ import { tickerSub, useSubs } from "@/data/connect";
 import { useAccount, usePositions } from "@/store/account";
 import { useBoards, useWidgetLink, type LinkColor } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
+import { noteSubmit, record } from "@/store/journal";
 import { useSettings } from "@/store/settings";
 import { openFunds, useUi } from "@/store/ui";
 import type { WidgetModule } from "@/widgets/types";
@@ -73,6 +74,8 @@ import { EMPTY_TPSL, TpslSection, clearTpslLegs, resolveLegs, tpslReviewRows, ty
 import { TypeMenu } from "./TypeMenu";
 import { useDesignerDraft } from "./useDesignerDraft";
 import { PredictionQuotePreview, predictionQuoteRows, usePredictionQuote } from "./predictionQuote";
+import { PreTradeCheck } from "./preTrade";
+import { SpotTicket } from "./spot";
 
 type Config = { market?: MarketRef };
 
@@ -372,6 +375,14 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
     const order = buildOrder(crypto.randomUUID());
     const sent: Flight = { clientId: order.clientId, venue: market.venue, phase: "sending", since: Date.now(), describe, label: quote.label, requested: quote.size };
     setFlight(sent);
+    const [bid, ask] = [book?.bids[0]?.price, book?.asks[0]?.price];
+    noteSubmit(order.clientId, {
+      venue: market.venue,
+      market: { venue: market.venue, symbol: market.symbol },
+      side: isLong ? "buy" : "sell",
+      preMid: bid && ask ? (bid + ask) / 2 : undefined,
+      preMark: ticker?.mark,
+    });
     try {
       report(await source.placeOrder(market.venue, order), sent);
       settle();
@@ -442,7 +453,10 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
         : orderOutcome(result, f.describe, f.requested, at);
     toast[o.level](o.text, o.level === "error" ? { duration: Infinity } : undefined);
     if (o.level !== "error") setTpsl(clearTpslLegs);
-    if (result.status === "filled" || result.status === "partially_filled") playFill();
+    if (result.status === "filled" || result.status === "partially_filled") {
+      playFill();
+      record(result);
+    }
   }
 
   function onError(err: ErrorDto) {
@@ -734,6 +748,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
             ))}
         {isPrediction && <p className="pt-1 text-[11px] text-faint">Fills at current ask · custodial via Jupiter</p>}
       </dl>
+      <PreTradeCheck market={market} side={isLong ? "buy" : "sell"} size={quote.size} price={quote.price} leverage={reviewLeverage(type, leverage)} />
 
       <div className="mt-auto flex flex-col gap-2">
         {flight?.phase === "checking" && (
@@ -751,7 +766,7 @@ function Ticket({ id, config, market }: { id: string; config: Config; market: Ma
           </Button>
         ) : (
           <>
-            {wallet.kind === "key" && availableUsd !== undefined && available <= 0 && market.venue !== "jupiter_predict" && (
+            {wallet.kind === "key" && availableUsd !== undefined && available <= 0 && isPerpVenue(market.venue) && (
               <FundVenueCta venue={market.venue} />
             )}
             <SubmitButton reason={reason} flight={flight} isLong={isLong} label={quote.label} onSubmit={submit} />
@@ -1026,6 +1041,7 @@ const orderTicket: WidgetModule<Config> = {
   View: ({ id, config, market }) => {
     const resolved = market.venue === "merged" ? undefined : findMarket(market);
     if (!resolved) return <WidgetEmpty message="Pick a single-venue market to trade." />;
+    if (resolved.kind === "spot") return <SpotTicket id={id} market={resolved} />;
     return <Ticket id={id} config={config} market={resolved} />;
   },
 };

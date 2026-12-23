@@ -1,7 +1,7 @@
 // GENERATED from crates/model + client/src-tauri/src/dto.rs. Do not edit.
 // Regenerate (from main/): UPDATE_TS=1 cargo test --manifest-path client/src-tauri/Cargo.toml ts_types
 
-export type VenueId = "pacifica" | "phoenix" | "jupiter_predict";
+export type VenueId = "pacifica" | "phoenix" | "jupiter_predict" | "solana";
 
 export type VenueStatus = "ok" | "stale" | "disconnected" | "needs_key";
 
@@ -99,9 +99,29 @@ lot?: number, minSize?: number, maxLeverage?: number, eventId?: string,
  */
 isolatedOnly: boolean, 
 /**
+ * Smallest opening order in USD notional, where the venue has one (Pacifica).
+ */
+minNotionalUsd?: number, 
+/**
  * Venue fees and maintenance margin (perps), for backtests and estimates.
  */
-costs?: Costs, };
+costs?: Costs, 
+/**
+ * Spot: token mint.
+ */
+address?: string, 
+/**
+ * Spot: primary pool, the one price source for ticker, chart and stream.
+ */
+pool?: string, image?: string, 
+/**
+ * Spot: CoinGecko coin id, when the token is listed there.
+ */
+coinId?: string, 
+/**
+ * Spot: DEX of the primary pool.
+ */
+dex?: string, };
 
 export type Costs = { takerFee: number, makerFee: number, 
 /**
@@ -111,8 +131,8 @@ maintMargin: number, };
 
 export type Ticker = { marketId: string, 
 /**
- * Perps: USD, live top-of-book mid once the venue streams one (else mark).
- * Predictions: Yes price 0–1.
+ * Perps: USD top-of-book mid once streamed (else mark). Predictions: Yes price 0–1.
+ * Spot: `base_token_price_usd` of the primary pool (`Market.pool`).
  */
 last: number, 
 /**
@@ -147,6 +167,14 @@ indexPrice?: number,
  * Unix ms of the next funding settlement. None when the venue has no published schedule.
  */
 nextFundingAt?: number, 
+/**
+ * Spot: real market cap only, never FDV (that is `fdv_usd`).
+ */
+marketCapUsd?: number, fdvUsd?: number, 
+/**
+ * Spot: primary pool reserve, USD.
+ */
+liquidityUsd?: number, 
 /**
  * Unix ms.
  */
@@ -200,7 +228,19 @@ time: number,
 /**
  * Venue flagged it a liquidation (Pacifica only; others always false).
  */
-liquidation: boolean, };
+liquidation: boolean, 
+/**
+ * Spot: notional in USD.
+ */
+usd?: number, 
+/**
+ * Spot: the transaction's fee payer (`tx_from_address`).
+ */
+trader?: string, 
+/**
+ * Spot: transaction signature.
+ */
+tx?: string, };
 
 export type PredictionOutcome = { marketId: string, label: string, };
 
@@ -312,6 +352,106 @@ txSignature: string | null,
  */
 message: string | null, };
 
+export type MarketRef = { venue: VenueId, 
+/**
+ * Canonical coin for perps, market id for predictions, mint for spot.
+ */
+symbol: string, };
+
+export type SpotHit = { mint: string, symbol: string, name: string, image?: string, pool: string, dex: string, priceUsd?: number, liquidityUsd?: number, volume24hUsd?: number, poolCreatedAt?: number, };
+
+export type TokenOverview = { market: Market, priceUsd: number, change24h?: number, fdvUsd?: number, marketCapUsd?: number, liquidityUsd?: number, volume24hUsd?: number, tokenCreatedAt?: number, launchpad?: LaunchpadState, coinId?: string, };
+
+export type LaunchpadState = { graduationPct: number, completed: boolean, completedAt?: number, migratedPool?: string, curvePool?: string, };
+
+export type Flag = "yes" | "no" | "unknown";
+
+export type Top10Basis = "ex_pools" | "incl_pools" | "unknown";
+
+export type TokenSafety = { mint: string, mintAuthority: Flag, freezeAuthority: Flag, honeypot: Flag, isNsfw?: boolean, devAddress?: string, devHoldingPct?: number, devSold: Flag, holders?: number, top10Pct?: number, top10Basis: Top10Basis, gtScore?: number, tokenAgeSecs?: number, liquidityUsd?: number, checkedAt: number, };
+
+export type PoolType = "cpmm" | "clmm" | "dlmm" | "curve" | "other";
+
+export type PoolInfo = { address: string, dex: string, name: string, baseMint: string, baseSymbol: string, quoteMint: string, quoteSymbol: string, priceUsd: number, reserveUsd?: number, fdvUsd?: number, volume24hUsd?: number, change24h?: number, txns24h?: Txns, createdAt?: number, feeFrac?: number, launchpad?: LaunchpadState, gtScore?: number, poolType?: PoolType, };
+
+export type Txns = { buys: number, sells: number, buyers: number, sellers: number, };
+
+export type PoolStats = { pool: string, windows: Array<PoolWindow>, at: number, };
+
+export type PoolWindow = { window: string, buys: number, sells: number, buyers: number, sellers: number, buyUsd: number, sellUsd: number, };
+
+export type LaunchKind = "launchpad_new" | "launchpad_graduated" | "dex_new";
+
+export type LaunchEvent = { kind: LaunchKind, mint: string, name?: string, symbol?: string, pool?: string, fromPool?: string, dex?: string, at: number, };
+
+export type GraduationRow = { pool: PoolInfo, graduationPct: number, completedAt?: number, };
+
+export type PoolTrade = { tx: string, pool: string, side: OrderSide, priceUsd: number, amountBase: number, usd: number, trader: string, 
+/**
+ * Unix ms.
+ */
+at: number, };
+
+export type Holder = { address: string, label?: string, pct: number, amount: number, usd?: number, isPool?: boolean, };
+
+export type TokenHolders = { count?: number, top: Array<Holder>, distribution?: HolderDistribution, history: Array<CountPoint>, };
+
+export type HolderDistribution = { top10: number, top11to20: number, top21to40: number, rest: number, };
+
+export type CountPoint = { at: number, count: number, };
+
+export type TopTrader = { address: string, label?: string, realizedPnlUsd: number, unrealizedPnlUsd: number, balance: number, avgBuyUsd?: number, avgSellUsd?: number, buys: number, sells: number, };
+
+export type WalletHolding = { mint: string, symbol: string, name: string, amount: number, priceUsd?: number, valueUsd?: number, };
+
+export type WalletHoldings = { totalValueUsd?: number, rows: Array<WalletHolding>, };
+
+export type WalletPnl = { address: string, realizedUsd: number, unrealizedUsd: number, tokens: Array<WalletTokenPnl>, };
+
+export type WalletTokenPnl = { mint: string, symbol: string, realizedUsd: number, unrealizedUsd: number, avgBuyUsd?: number, avgSellUsd?: number, boughtUsd: number, soldUsd: number, buys: number, sells: number, };
+
+export type WalletTrade = { tx: string, pool: string, dex: string, kind: OrderSide, fromMint: string, toMint: string, fromAmount: number, toAmount: number, usd: number, at: number, anomalous: boolean, };
+
+export type WalletTradesPage = { rows: Array<WalletTrade>, next?: string, };
+
+export type IntervalSource = "venue" | "table" | "assumed";
+
+export type DerivTicker = { exchange: string, symbol: string, coinId?: string, rwaId?: string, price: number, indexPrice?: number, basisCg?: number, fundingRate?: number, fundingApr?: number, intervalHours?: number, intervalSource?: IntervalSource, openInterestUsd?: number, volume24hUsd?: number, lastTradedAt?: number, };
+
+export type DerivSnapshot = { at: number, exchange: string, symbol: string, fundingRate?: number, fundingApr?: number, openInterestUsd?: number, basisCg?: number, indexPrice?: number, price?: number, };
+
+export type RefSource = "phoenix" | "pacifica" | "cg_index";
+
+export type RwaQuote = { rwaId: string, name: string, assetType: string, mint: string, tokenSymbol: string, issuer?: string, tokenPriceUsd?: number, refPriceUsd?: number, refSource?: RefSource, premium?: number, marketOpen?: boolean, liquidityUsd?: number, volume24hUsd?: number, };
+
+export type SectorMove = { id: string, name: string, marketCapUsd?: number, change24h?: number, volume24hUsd?: number, top3: Array<string>, };
+
+export type Insight = { title: string, body: string, url?: string, at: number, };
+
+export type CohortPool = { mint: string, curvePool?: string, pool: string, dex: string, createdAt: number, graduatedAt?: number, };
+
+export type CohortPools = { recordedSince: number, pools: Array<CohortPool>, };
+
+export type CoinRef = { id: string, symbol: string, name: string, image?: string, solanaMint?: string, };
+
+export type SpotQuoteRequest = { mint: string, side: OrderSide, size: Size, slippageBps: number, };
+
+export type SpotQuote = { inMint: string, outMint: string, inAmount: number, outAmount: number, inUsd: number, outUsd: number, refPx: number, 
+/**
+ * All-in cost of the swap, USD.
+ */
+costUsd: number, 
+/**
+ * Jupiter's value, verbatim: display only, never used in math.
+ */
+priceImpactPct: string, routeLabel: string, quoteId: string, expiresAt: number, };
+
+export type LpProtocol = "orca";
+
+export type LpPosition = { protocol: LpProtocol, pool: string, positionId: string, lowerPx?: number, upperPx?: number, inRange?: boolean, amountBase: number, amountQuote: number, valueUsd?: number, feesUsd?: number, entryPx?: number, depositedUsd?: number, openedAt?: number, };
+
+export type JournalEntry = { id: string, at: number, venue: VenueId, market: MarketRef, side: OrderSide, size: number, fillPx: number, fee: number, preMid?: number, preMark?: number, txSig?: string, blockTime?: number, quote?: SpotQuote, notes?: string, tags?: Array<string>, };
+
 export type Schedule = { durationSecs: number, slices: number, 
 /**
  * Each fire time moves by a random ±this % of the interval. 0 = off.
@@ -411,7 +551,7 @@ capital: number,
  */
 slippageBps: number, };
 
-export type BacktestEvent = { "type": "fetching", market: string, done: number, total: number, } | { "type": "waiting", retryMs: number, } | { "type": "running", progress: number, } | { "type": "log", line: string, } | { "type": "done", summary: RunSummary, };
+export type BacktestEvent = { "type": "fetching", market: string, done: number, total: number, } | { "type": "waiting", retryMs: number, } | { "type": "running", progress: number, } | { "type": "log", line: string, } | { "type": "done", summary: RunSummary, } | { "type": "cohort", done: number, total: number, } | { "type": "cohortDone", summary: CohortSummary, };
 
 export type RunStatus = "done" | "failed" | "cancelled" | "timed_out";
 
@@ -472,6 +612,82 @@ export type BtTable = { file: string, name: string, group: BtTableGroup,
 rows: number, bytes: number, };
 
 export type BtTableText = { csv: string, truncated: boolean, };
+
+export type CohortSpec = { strategy: string, dexes: Array<string>, createdFrom: number, createdTo: number, 
+/**
+ * Each pool runs from its creation for this long.
+ */
+horizonSecs: number, interval: string, capital: number, slippageBps: number, maxPools: number, };
+
+export type CohortSummary = { id: string, done: number, total: number, hitRate?: number, medianReturn?: number, meanReturn?: number, 
+/**
+ * Died: on the token's latest pool, no bar with volume in the window's last day.
+ */
+diedPct?: number, 
+/**
+ * Σ ceil(bars / 1000) over uncached ranges.
+ */
+estCredits: number, childRunIds: Array<string>, };
+
+export type PairLegSpec = { venue: VenueId, 
+/**
+ * The venue's own symbol ("XAU" on Pacifica, "GOLD" on Phoenix).
+ */
+symbol: string, };
+
+export type PairSpec = { long: PairLegSpec, short: PairLegSpec, 
+/**
+ * Base units per leg. Rounded down to the coarser lot of the two venues.
+ */
+size: string, 
+/**
+ * Capped at each venue's max. Phoenix margins cross-account, so there it only sizes the
+ * free-margin check.
+ */
+leverage: number, maxSlippageBps: number, 
+/**
+ * Close both legs at an hour boundary once the funding spread turns against the pair.
+ */
+autoClose: boolean, 
+/**
+ * CoinGecko id resolved when the spot leg was picked; must match the spot market's.
+ * Legs are also matched by symbol (`ALIASES`).
+ */
+coinId?: string | null, };
+
+export type PairStatus = "opening" | "open" | "closing" | "closed" | "failed" | "unhedged";
+
+export type PairLeg = { venue: VenueId, symbol: string, 
+/**
+ * What this pair holds on the venue now, base units.
+ */
+size: string, 
+/**
+ * Average entry of what is held.
+ */
+entry?: number | null, 
+/**
+ * USD, positive = received.
+ */
+fundingUsd: number, 
+/**
+ * True when `funding_usd` is the hourly estimate, not the venue's own payments.
+ */
+fundingEstimated: boolean, };
+
+export type PairState = { id: string, long: PairLeg, short: PairLeg, leverage: number, maxSlippageBps: number, autoClose: boolean, status: PairStatus, message?: string | null, 
+/**
+ * Orders sent so far; also the next client-id sequence number.
+ */
+orders: number, 
+/**
+ * Unix ms.
+ */
+openedAt: number, updatedAt: number, 
+/**
+ * Last hour boundary (unix ms) funding was accrued for.
+ */
+fundingHour: number, };
 
 export type OrderOutcome = { result?: OrderResult, error?: ErrorDto, };
 
@@ -534,9 +750,9 @@ export type Merged = "merged";
 
 export type BookVenue = VenueId | Merged;
 
-export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, } | { "type": "trades", venue: VenueId, symbol: string, };
+export type Sub = { "type": "ticker", venue: VenueId, symbol: string, } | { "type": "book", venue: BookVenue, symbol: string, depth?: number, venues?: Array<VenueId>, } | { "type": "candles", venue: VenueId, symbol: string, interval: string, } | { "type": "trades", venue: VenueId, symbol: string, } | { "type": "pool_stats", pool: string, } | { "type": "launches" };
 
-export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk } | { "type": "algo", "data": AlgoState };
+export type StreamEvent = { "type": "ticker", "data": Ticker } | { "type": "book", "data": BookUpdate } | { "type": "candle", "data": CandleUpdate } | { "type": "trades", "data": TradesUpdate } | { "type": "account", "data": VenueAccount } | { "type": "status", "data": StatusUpdate } | { "type": "desk", "data": Desk } | { "type": "algo", "data": AlgoState } | { "type": "pair", "data": PairState } | { "type": "pool_stats", "data": PoolStats } | { "type": "launch", "data": LaunchEvent };
 
 export type BookUpdate = { marketId: string, book: Book, };
 

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import type { Book, Market, MarketRef, NewsItem, PredictionEvent, Ticker, Trade, Venue } from "@/model";
+import type { Book, LaunchEvent, Market, MarketRef, NewsItem, PoolStats, PredictionEvent, Ticker, Trade, Venue } from "@/model";
 
 // Cache of market data, filled only by data/connect.ts from the active DataSource.
 
@@ -7,9 +7,13 @@ export type FeedStatus = "loading" | "live" | "error";
 export type Feed = { status: FeedStatus; updatedAt: number };
 
 export const STALE_AFTER_MS = 10_000;
+/** Trading venues: accounts, orders, fills. */
 export const VENUES: Venue[] = ["pacifica", "phoenix", "jupiter_predict"];
+/** Every venue with market data; `solana` spot tokens are data only. */
+export const DATA_VENUES: Venue[] = [...VENUES, "solana"];
 /** prints kept per market (newest first) */
 export const TRADES_KEPT = 200;
+export const LAUNCHES_KEPT = 200;
 
 type MarketStore = {
   /** markets + events loaded */
@@ -24,6 +28,10 @@ type MarketStore = {
   liquidations: Record<string, Trade[]>;
   news: NewsItem[];
   feeds: Record<Venue, Feed>;
+  /** keyed by pool address */
+  poolStats: Record<string, PoolStats>;
+  /** newest first */
+  launches: LaunchEvent[];
 };
 
 const initialFeed = (): Feed => ({ status: "loading", updatedAt: 0 });
@@ -37,8 +45,15 @@ export const useMarket = create<MarketStore>()(() => ({
   trades: {},
   liquidations: {},
   news: [],
-  feeds: { pacifica: initialFeed(), phoenix: initialFeed(), jupiter_predict: initialFeed() },
+  poolStats: {},
+  launches: [],
+  feeds: { pacifica: initialFeed(), phoenix: initialFeed(), jupiter_predict: initialFeed(), solana: initialFeed() },
 }));
+
+/** Adds or replaces a spot token market (from tokenOverview). */
+export function putSpotMarket(market: Market) {
+  useMarket.setState((s) => ({ markets: [...s.markets.filter((m) => m.id !== market.id), market] }));
+}
 
 /** Markets a ref can point at: one market, or every venue's perp for the coin when merged. */
 export function resolveMarkets(ref: MarketRef): Market[] {

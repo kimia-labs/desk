@@ -1,17 +1,22 @@
 import { expect, test } from "bun:test";
-import type { BtStats, BtTrade, RunSpec } from "@/gen";
+import type { BtStats, BtTrade, Market, RunSpec } from "@/gen";
 import {
   barCount,
+  cohortCredits,
+  cohortSpecOf,
   dotGrid,
   drawdowns,
   equityMarkers,
   equityPlot,
   insight,
+  marketShort,
   outcomeCounts,
+  pickable,
   presetRange,
   rangeLabel,
   specOf,
   specSubtitle,
+  type CohortForm,
   type RunForm,
 } from "./math";
 
@@ -103,4 +108,29 @@ test("labels and ranges", () => {
   const r = presetRange("30d", Date.UTC(2026, 0, 31, 10, 30));
   expect(r.to).toBe(Date.UTC(2026, 0, 31, 10) / 1000);
   expect(r.to - r.from).toBe(30 * 86_400);
+});
+
+test("pickable: perps and spot tokens, minus the chosen ones", () => {
+  const m = (id: string, kind: Market["kind"]) => ({ id, kind }) as Market;
+  const markets = [m("pacifica:BTC", "perp"), m("solana:M1", "spot"), m("jupiter_predict:X", "prediction"), m("pacifica:SOL", "perp")];
+  expect(pickable(markets, ["pacifica:SOL"]).map((x) => x.id)).toEqual(["pacifica:BTC", "solana:M1"]);
+});
+
+test("marketShort: perps by coin, spot by shortened mint", () => {
+  expect(marketShort("pacifica:BTC")).toBe("BTC-PERP");
+  expect(marketShort("solana:9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump")).toBe("9BB6…pump-SPOT");
+});
+
+test("cohortSpecOf: launch window, horizon and pool cap; credits are pages per pool", () => {
+  const form: RunForm = { markets: [], interval: "1m", range: "30d", from: "", to: "", capital: "100", slippageBps: "2" };
+  const c: CohortForm = { from: "2026-01-01", to: "2026-01-02", horizon: "3d", maxPools: "10" };
+  const spec = cohortSpecOf(form, c, "sma_cross");
+  if (typeof spec === "string") throw new Error(spec);
+  expect(spec.createdTo - spec.createdFrom).toBe(2 * 86_400 - 1);
+  expect([spec.horizonSecs, spec.interval, spec.maxPools, spec.capital]).toEqual([3 * 86_400, "1m", 10, 100]);
+  // 3d of 1m bars = 4320 bars = 5 pages per pool
+  expect(cohortCredits(10, spec)).toBe(50);
+  expect(cohortSpecOf(form, { ...c, maxPools: "41" }, "sma_cross")).toBe("Pools must be 1–40");
+  expect(cohortSpecOf(form, { ...c, to: "2025-12-31" }, "sma_cross")).toBe("Launch start must be before the end");
+  expect(cohortSpecOf(form, c, null)).toBe("Pick a strategy");
 });

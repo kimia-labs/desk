@@ -18,6 +18,7 @@ import type { MouseEvent } from "react";
 import { cn } from "@/lib/utils";
 import { FOCUS_RING } from "@/shell/navClasses";
 import { formatTimeAgo } from "@/lib/format";
+import { openExternal } from "@/lib/persist";
 import { useNow } from "@/lib/useNow";
 import type { MarketRef, Venue } from "@/model";
 import { MarketPicker } from "@/board/marketPicker/MarketPicker";
@@ -209,8 +210,19 @@ export function WidgetFrame({ widget, module }: Props) {
             <module.View id={widget.id} config={widget.config} market={market as MarketRef} />
           )}
         </div>
+        {module.dataBy === "coingecko" && <CoinGeckoAttribution />}
       </FrameChromeContext.Provider>
     </motion.div>
+  );
+}
+
+function CoinGeckoAttribution() {
+  return (
+    <footer className="flex h-5 shrink-0 items-center justify-end border-t border-line px-3 text-[10px] text-faint">
+      <button type="button" onClick={() => void openExternal("https://www.coingecko.com/en/api")} className="hover:text-foreground">
+        Data by CoinGecko
+      </button>
+    </footer>
   );
 }
 

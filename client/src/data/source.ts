@@ -2,28 +2,50 @@ import type {
   Book,
   CalendarEvent,
   Candle,
+  CohortPools,
+  CoinRef,
+  DerivSnapshot,
+  DerivTicker,
   Desk,
   ErrorDto,
   Fill,
+  GraduationRow,
+  Insight,
+  LaunchEvent,
+  LpPosition,
   Market,
   NewsItem,
   OrderRequest,
   OrderResult,
   OrderSide,
+  PoolInfo,
+  PoolTrade,
   PredictionEvent,
   PredictionQuote,
+  RwaQuote,
+  SectorMove,
   SecurityMode,
   Side,
   Size,
+  SpotHit,
+  SpotQuote,
+  SpotQuoteRequest,
   StreamEvent,
   Sub,
   Ticker,
+  TokenHolders,
+  TokenOverview,
+  TokenSafety,
+  TopTrader,
   TpSl,
   Venue,
   VenueAccount,
   WalletBalances,
   WalletCreated,
+  WalletHoldings,
+  WalletPnl,
   WalletStatus,
+  WalletTradesPage,
 } from "@/model";
 import type {
   AlgoSpec,
@@ -35,7 +57,10 @@ import type {
   EquityPoint,
   FundingRate,
   OrderOutcome,
+  PairSpec,
+  PairState,
   RunSpec,
+  CohortSpec,
   RunSummary,
   SessionStatus,
 } from "@/gen";
@@ -43,10 +68,13 @@ import type {
 // The UI's only door to data. `mock.ts` and `tauri.ts` implement it; nothing else
 // imports either. Every method rejects with ErrorDto.
 
-export type Interval ="1m" | "5m" | "15m" | "1h" | "4h" | "1d";
+/** `1s` exists only for spot tokens (venue `solana`); perp venues reject it. */
+export type Interval = "1s" | "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
 /** server = market data from desk-server, everything else from rust. */
 export type DataSourceKind = "mock" | "rust" | "server";
-export const DEFAULT_SERVER_URL = "http://localhost:8080";
+/** Build-time default (`VITE_DESK_SERVER_URL`); a URL saved in settings wins. */
+export const DEFAULT_SERVER_URL = import.meta.env.VITE_DESK_SERVER_URL || "http://localhost:8080";
+export const serverUrlOr = (saved?: string) => saved?.trim() || DEFAULT_SERVER_URL;
 export type DevVenueState = "live" | "frozen" | "error";
 export const DEV_ORDER_STATES = [
   "none",
@@ -60,6 +88,13 @@ export const DEV_ORDER_STATES = [
   "signer",
 ] as const;
 export type DevOrderState = (typeof DEV_ORDER_STATES)[number];
+
+/** desk-server's CoinGecko state; "off" = no key on the server, or a source without the server. */
+export type CgStatus = { status: "ok" | "auth_failed" | "exhausted" | "off"; spentToday?: number; budgetToday?: number };
+/** Megafilter on Solana; `sort` is a CoinGecko sort key (`pool_created_at_desc`, ...). */
+export type PoolFilter = { dexes?: string[]; sort?: string; fdvMin?: number; page?: number };
+/** Mock only: what every CoinGecko method answers (empty: [] or not_found). */
+export type DevCgState = "data" | "empty" | "loading" | "off";
 
 export interface DataSource {
   kind: DataSourceKind;
@@ -103,6 +138,13 @@ export interface DataSource {
   algoResume(id: string): Promise<AlgoState>;
   algoCancel(id: string): Promise<void>;
   algoList(): Promise<AlgoState[]>;
+  // funding-arb pairs (run in Rust; progress streams as `pair` events)
+  /** Checks both venues first (nothing sent on a failed check), then both legs at once. */
+  pairOpen(spec: PairSpec): Promise<PairState>;
+  /** Both legs reduce-only; open or unhedged pairs. */
+  pairClose(id: string): Promise<PairState>;
+  /** Every pair, newest first (closed and failed too). */
+  pairs(): Promise<PairState[]>;
   // wallet
   walletStatus(): Promise<WalletStatus>;
   /**
@@ -174,6 +216,8 @@ export interface DataSource {
   // backtests (run on this machine; market data fetched per run, nothing cached)
   /** Starts a run; `onEvent` gets fetching/waiting/running/log, then exactly one `done`. Resolves to the run id. */
   backtestRun(spec: RunSpec, onEvent: (e: BacktestEvent) => void): Promise<string>;
+  /** Runs the strategy on each recorded launch (cost-guarded); `onEvent` gets `cohort` progress, then one `cohortDone`. Cancel with `backtestCancel`. */
+  backtestCohort(spec: CohortSpec, onEvent: (e: BacktestEvent) => void): Promise<string>;
   backtestCancel(id: string): Promise<void>;
   /** Past runs (newest 50), newest first. */
   backtestRuns(): Promise<RunSummary[]>;
@@ -209,6 +253,52 @@ export interface DataSource {
   lspStart(onMessage: (message: string) => void): Promise<string>;
   /** One LSP JSON message to the server. */
   lspSend(message: string): Promise<void>;
+  // CoinGecko via desk-server. Without it (no key, Direct source) every call rejects code "coingecko_off".
+  cgStatus(): Promise<CgStatus>;
+  /** ≥ 2 chars or a mint. */
+  spotSearch(query: string): Promise<SpotHit[]>;
+  coin(id: string): Promise<CoinRef>;
+  /** Also lists the token as a `solana` market. */
+  tokenOverview(mint: string): Promise<TokenOverview>;
+  tokenPools(mint: string): Promise<PoolInfo[]>;
+  pool(address: string): Promise<PoolInfo>;
+  /** ≤ 50 addresses. */
+  pools(addresses: string[]): Promise<PoolInfo[]>;
+  poolFilter(filter: PoolFilter): Promise<PoolInfo[]>;
+  trendingPools(): Promise<PoolInfo[]>;
+  /** from/to: unix seconds, oldest first. */
+  poolCandles(pool: string, interval: Interval, from: number, to: number): Promise<Candle[]>;
+  /** Newest first; trades below `minUsd` dropped. */
+  poolTrades(pool: string, minUsd?: number): Promise<PoolTrade[]>;
+  tokenSafety(mint: string): Promise<TokenSafety>;
+  tokenHolders(mint: string): Promise<TokenHolders>;
+  topTraders(mint: string): Promise<TopTrader[]>;
+  walletHoldings(address: string): Promise<WalletHoldings>;
+  /** All-time, as CoinGecko reports it: never part of period PnL. */
+  walletPnl(address: string): Promise<WalletPnl>;
+  /** `cursor`: the previous page's `next`. */
+  walletTrades(address: string, cursor?: string): Promise<WalletTradesPage>;
+  /** Recorded launches, newest first. */
+  launches(): Promise<LaunchEvent[]>;
+  /** ≤ 10 mints; ones not scored yet are left out. */
+  launchScores(mints: string[]): Promise<Pick<TokenSafety, "mint" | "gtScore" | "isNsfw">[]>;
+  graduating(fdvMin?: number): Promise<GraduationRow[]>;
+  derivatives(): Promise<DerivTicker[]>;
+  /** from/to: unix seconds. */
+  derivHistory(exchange: string, symbol: string, from: number, to: number): Promise<DerivSnapshot[]>;
+  rwa(): Promise<RwaQuote[]>;
+  sectors(): Promise<SectorMove[]>;
+  cgNews(): Promise<NewsItem[]>;
+  insights(): Promise<Insight[]>;
+  /** Pools recorded by the launch recorder, created in [from, to] (unix seconds). */
+  cohort(from: number, to: number, dexes?: string[]): Promise<CohortPools>;
+  // spot and LP on this device (Rust signs; quotes never leave it)
+  /** Jupiter quote; `quoteId` is single use and expires at `expiresAt`. */
+  spotQuote(req: SpotQuoteRequest): Promise<SpotQuote>;
+  /** Swaps a stored quote. Never auto-retry on "unknown". */
+  spotSwap(quoteId: string): Promise<OrderResult>;
+  /** Orca positions of the connected wallet. */
+  lpPositions(): Promise<LpPosition[]>;
   // streams
   /** Replaces any previous stream; first event is `desk`. Returns close. */
   openStream(onEvent: (e: StreamEvent) => void): () => void;
@@ -221,18 +311,22 @@ export interface DataSource {
     setVenue(venue: Venue, state: DevVenueState): void;
     forceOrder(state: DevOrderState): void;
     forcedOrder(): DevOrderState;
+    setCg(state: DevCgState): void;
   };
 }
 
 /** Active source. Live binding: set once by `initSource` before the app renders data. */
 export let source: DataSource;
 
-export async function initSource(kind: DataSourceKind, serverUrl = DEFAULT_SERVER_URL) {
+/** `serverUrl`: the saved setting; empty = DEFAULT_SERVER_URL. */
+export async function initSource(kind: DataSourceKind, serverUrl?: string) {
   // lazy: the mock path never loads @tauri-apps/api
   if (kind === "mock") source = (await import("./mock")).mockSource;
   else {
-    const local = (await import("./tauri")).tauriSource;
-    source = kind === "rust" ? local : (await import("./server")).serverSource(serverUrl, { local });
+    const { tauriSource: local, setServerUrl } = await import("./tauri");
+    const url = serverUrlOr(serverUrl);
+    void setServerUrl(url).catch((e) => console.error("set_server_url failed", e));
+    source = kind === "rust" ? local : (await import("./server")).serverSource(url, { local });
   }
   return source;
 }

@@ -43,6 +43,7 @@ pub struct Hub {
     venues: Vec<VenueId>,
     perps: Vec<VenueId>,
     routes: HashMap<VenueId, watch::Sender<Vec<Subscription>>>,
+    cg_route: watch::Sender<Vec<Topic>>,
     state: Mutex<State>,
     tx: broadcast::Sender<Arc<Published>>,
 }
@@ -51,15 +52,12 @@ impl Hub {
     pub fn new(venues: &[VenueId]) -> Arc<Self> {
         Arc::new(Self {
             venues: venues.to_vec(),
-            perps: venues
-                .iter()
-                .copied()
-                .filter(|&v| v != VenueId::JupiterPredict)
-                .collect(),
+            perps: venues.iter().copied().filter(|v| v.is_perp()).collect(),
             routes: venues
                 .iter()
                 .map(|&v| (v, watch::channel(vec![]).0))
                 .collect(),
+            cg_route: watch::channel(vec![]).0,
             state: Mutex::default(),
             tx: broadcast::channel(BROADCAST_CAPACITY).0,
         })
@@ -68,6 +66,11 @@ impl Hub {
     /// The desired subscription set to hand to `Venue::run`.
     pub fn upstream(&self, venue: VenueId) -> watch::Receiver<Vec<Subscription>> {
         self.routes[&venue].subscribe()
+    }
+
+    /// The held CoinGecko-only topics (pool stats, launches), for the CoinGecko stream.
+    pub fn cg_upstream(&self) -> watch::Receiver<Vec<Topic>> {
+        self.cg_route.subscribe()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Published>> {
@@ -94,8 +97,10 @@ impl Hub {
             snaps.extend(st.latest.get(t).cloned());
         }
         let want = self.desired(&st);
+        let cg: Vec<Topic> = st.refs.keys().filter(|t| t.is_cg_only()).cloned().collect();
         drop(st);
         self.route(want);
+        replace_if_changed(&self.cg_route, cg);
         snaps
     }
 
@@ -153,24 +158,23 @@ impl Hub {
                     {
                         out.extend(self.merge(&mut st, *venue, symbol, &b.book));
                     }
-                    let held = st.refs.contains_key(&topic);
-                    // Tickers are kept even unheld (Pacifica streams every market), so a new
-                    // holder gets one at once. Other unheld events (only merged, or late after
-                    // release) are neither routed nor kept.
-                    if (held || matches!(topic, Topic::Ticker { .. }))
-                        && !matches!(topic, Topic::Trades { .. })
-                    {
-                        st.latest.insert(topic.clone(), event.clone());
-                    }
-                    if held {
-                        out.push(Published {
-                            topic: Some(topic),
-                            event,
-                        });
-                    }
+                    out.extend(route_event(&mut st, topic, event));
                 }
             }
         }
+        self.send(out);
+    }
+
+    /// Route one event that does not come from a venue (CoinGecko pool stats, launches).
+    pub fn publish_stream(&self, event: StreamEvent) {
+        let Some(topic) = Topic::of_event(&event, &self.venues) else {
+            return;
+        };
+        let routed = route_event(&mut self.lock(), topic, event);
+        self.send(routed);
+    }
+
+    fn send(&self, out: impl IntoIterator<Item = Published>) {
         for p in out {
             // Err = no session connected; nothing to do.
             let _ = self.tx.send(Arc::new(p));
@@ -223,16 +227,35 @@ impl Hub {
 
     fn route(&self, mut want: HashMap<VenueId, Vec<Subscription>>) {
         for (v, tx) in &self.routes {
-            let new = want.remove(v).unwrap_or_default();
-            tx.send_if_modified(|cur| {
-                let same = cur.len() == new.len() && new.iter().all(|s| cur.contains(s));
-                if !same {
-                    *cur = new;
-                }
-                !same
-            });
+            replace_if_changed(tx, want.remove(v).unwrap_or_default());
         }
     }
+}
+
+/// Sends `new` unless it holds the same items as the current value (order ignored).
+fn replace_if_changed<T: PartialEq>(tx: &watch::Sender<Vec<T>>, new: Vec<T>) {
+    tx.send_if_modified(|cur| {
+        let same = cur.len() == new.len() && new.iter().all(|s| cur.contains(s));
+        if !same {
+            *cur = new;
+        }
+        !same
+    });
+}
+
+/// Keeps `event` as its topic's snapshot when replayable, and routes it when held.
+fn route_event(st: &mut State, topic: Topic, event: StreamEvent) -> Option<Published> {
+    let held = st.refs.contains_key(&topic);
+    // Tickers are kept even unheld (Pacifica streams every market), so a new holder gets one at
+    // once. Other unheld events (only merged, or late after release) are neither routed nor kept.
+    let replayable = !matches!(topic, Topic::Trades { .. } | Topic::Launches);
+    if replayable && (held || matches!(topic, Topic::Ticker { .. })) {
+        st.latest.insert(topic.clone(), event.clone());
+    }
+    held.then_some(Published {
+        topic: Some(topic),
+        event,
+    })
 }
 
 fn release(st: &mut State, t: &Topic) {

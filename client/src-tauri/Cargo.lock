@@ -1222,6 +1222,7 @@ name = "desk"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "block2",
  "desk-backtest",
  "desk-engine",
@@ -1234,8 +1235,10 @@ dependencies = [
  "desk-wire",
  "objc2-app-kit",
  "objc2-foundation",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "solana-pubkey 4.4.0",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

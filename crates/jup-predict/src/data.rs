@@ -323,7 +323,7 @@ pub(crate) fn quote_sell(bids: &[(f64, f64)], contracts: f64, rate: f64) -> Pred
 
 /// Market-data side of `Venue::run`, or the feed status (`None` = nothing subscribed).
 pub(crate) enum Msg {
-    Event(Event),
+    Event(Box<Event>),
     Feed(Option<VenueStatus>),
 }
 
@@ -427,10 +427,19 @@ pub(crate) async fn run_market(
                         .flatten()
                         .filter(|s| wanted.trades.contains(*s))
                         .map(|s| {
-                            Msg::Event(Event::Trades {
+                            Msg::Event(Box::new(Event::Trades {
                                 market_id: Market::make_id(V, s),
-                                trades: vec![Trade { price, size, side, time: ts_ms, liquidation: false }],
-                            })
+                                trades: vec![Trade {
+                                    price,
+                                    size,
+                                    side,
+                                    time: ts_ms,
+                                    liquidation: false,
+                                    usd: None,
+                                    trader: None,
+                                    tx: None,
+                                }],
+                            }))
                         })
                         .collect(),
                 };
@@ -447,7 +456,7 @@ pub(crate) async fn run_market(
 }
 
 async fn send(tx: &mpsc::Sender<Msg>, ev: Event) -> std::result::Result<(), ()> {
-    tx.send(Msg::Event(ev)).await.map_err(|_| ())
+    tx.send(Msg::Event(Box::new(ev))).await.map_err(|_| ())
 }
 
 fn book_event(sym: &str, b: &pm::Book) -> Event {
@@ -508,14 +517,16 @@ fn on_book(
     let now = now_ms();
     for sym in syms_of.get(&b.token).into_iter().flatten() {
         if w.books.contains(sym) {
-            out.push(Msg::Event(book_event(sym, b)));
+            out.push(Msg::Event(Box::new(book_event(sym, b))));
         }
         let Some(m) = b.mid() else { continue };
         if last_mid.insert(sym.clone(), m) == Some(m) {
             continue;
         }
         if w.tickers.contains(sym) {
-            out.push(Msg::Event(Event::Ticker(api::ticker_of(sym, m, now))));
+            out.push(Msg::Event(Box::new(Event::Ticker(api::ticker_of(
+                sym, m, now,
+            )))));
         }
         for iv in w.candles.get(sym).into_iter().flatten() {
             let step = api::interval_secs(iv).unwrap_or(60);
@@ -547,11 +558,11 @@ fn on_book(
                     close: m,
                     volume: 0.0,
                 });
-            out.push(Msg::Event(Event::Candle {
+            out.push(Msg::Event(Box::new(Event::Candle {
                 market_id: Market::make_id(V, sym),
                 interval: iv.clone(),
                 candle: bar.clone(),
-            }));
+            })));
         }
     }
     out

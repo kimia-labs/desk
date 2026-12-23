@@ -10,7 +10,8 @@ use desk_wire::Sub;
 use serde::Deserialize;
 
 use super::rest::MAX_SYMBOL_LEN;
-use crate::history::interval_secs;
+use crate::coingecko::valid;
+use crate::history::step_for;
 use crate::hub::Topic;
 
 /// Most topics one session may hold.
@@ -37,18 +38,25 @@ pub fn parse(text: &str, venues: &[VenueId]) -> Result<HashSet<Topic>, String> {
 }
 
 fn validate(t: &Topic, venues: &[VenueId]) -> Result<(), String> {
-    let symbol = match t {
+    match t {
+        Topic::PoolStats { pool } if !valid::address(pool) => Err("bad pool address".into()),
+        Topic::PoolStats { .. } | Topic::Launches => Ok(()),
         Topic::Ticker { symbol, .. }
         | Topic::Book { symbol, .. }
         | Topic::Merged { symbol }
         | Topic::Candles { symbol, .. }
-        | Topic::Trades { symbol, .. } => symbol,
-    };
+        | Topic::Trades { symbol, .. } => validate_market(t, symbol, venues),
+    }
+}
+
+fn validate_market(t: &Topic, symbol: &str, venues: &[VenueId]) -> Result<(), String> {
     if symbol.is_empty() || symbol.len() > MAX_SYMBOL_LEN {
         return Err("bad symbol".into());
     }
-    if let Topic::Candles { interval, .. } = t
-        && interval_secs(interval).is_none()
+    if let Topic::Candles {
+        venue, interval, ..
+    } = t
+        && step_for(*venue, interval).is_none()
     {
         return Err(format!("bad interval {interval}"));
     }
@@ -93,6 +101,41 @@ mod tests {
             "X".repeat(65)
         );
         assert!(parse(&long, &VENUES).is_err());
+    }
+
+    #[test]
+    fn perp_1s_candles_rejected() {
+        let sub = r#"{"op":"set","subs":[{"type":"candles","venue":"pacifica","symbol":"SOL","interval":"1s"}]}"#;
+        assert!(parse(sub, &VENUES).is_err());
+    }
+
+    const MINT: &str = "So11111111111111111111111111111111111111112";
+
+    fn one(sub: &str, venues: &[VenueId]) -> Result<HashSet<Topic>, String> {
+        parse(&format!(r#"{{"op":"set","subs":[{sub}]}}"#), venues)
+    }
+
+    #[test]
+    fn pool_must_be_base58_address() {
+        assert!(one(r#"{"type":"pool_stats","pool":"../key"}"#, &VENUES).is_err());
+        let ok = one(
+            &format!(r#"{{"type":"pool_stats","pool":"{MINT}"}}"#),
+            &VENUES,
+        )
+        .unwrap();
+        assert!(ok.contains(&Topic::PoolStats { pool: MINT.into() }));
+    }
+
+    #[test]
+    fn launches_takes_no_params() {
+        let topics = one(r#"{"type":"launches"}"#, &VENUES).unwrap();
+        assert_eq!(topics, HashSet::from([Topic::Launches]));
+    }
+
+    #[test]
+    fn accepts_1s_candles() {
+        let sub = r#"{"type":"candles","venue":"solana","symbol":"BONK-SPOT","interval":"1s"}"#;
+        assert!(one(sub, &[VenueId::Solana]).is_ok());
     }
 
     #[test]

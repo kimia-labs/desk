@@ -30,6 +30,7 @@ class MarketData:
     id: str  # "pacifica:BTC"
     venue: str
     symbol: str
+    spot: bool  # long only
     tick: float
     lot: float
     costs: Costs
@@ -83,11 +84,13 @@ def _market(run_dir: Path, m: dict) -> MarketData:
     stem = run_dir / DATA_DIR / m["id"].replace(":", "-")
     c = m.get("costs")
     costs = Costs(c["takerFee"], c["makerFee"], c["maintMargin"]) if c else FALLBACK_COSTS
+    spot = m.get("kind") == "spot"
     return MarketData(
         id=m["id"],
         venue=m["venue"],
         symbol=m["symbol"],
-        tick=float(m["tick"]),
+        spot=spot,
+        tick=10.0 ** -int(m["decimals"]) if spot else float(m["tick"]),
         lot=float(m.get("lot") or m["tick"]),
         costs=costs,
         bars=_bars(stem.with_suffix(".csv")),

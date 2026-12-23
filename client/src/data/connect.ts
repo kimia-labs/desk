@@ -1,8 +1,9 @@
 import { useEffect } from "react";
-import type { Candle, Desk, Market, StreamEvent, Sub, Venue, VenueAccount } from "@/model";
+import type { Candle, Desk, LaunchEvent, Market, StreamEvent, Sub, Venue, VenueAccount } from "@/model";
 import { initSource, source, type DataSourceKind } from "@/data/source";
 import { refreshWalletBalances, setWallet, useAccount } from "@/store/account";
-import { STALE_AFTER_MS, TRADES_KEPT, VENUES, useMarket, type Feed } from "@/store/market";
+import { LAUNCHES_KEPT, STALE_AFTER_MS, TRADES_KEPT, VENUES, marketById, putSpotMarket, useMarket, type Feed } from "@/store/market";
+import { putPair } from "@/store/pairs";
 
 // Starts the active DataSource and pipes its stream into the stores.
 
@@ -40,6 +41,10 @@ function coalesceKey(e: StreamEvent): string | undefined {
       return `account|${e.data.venue}`;
     case "desk":
       return "desk";
+    case "pool_stats":
+      return `pool_stats|${e.data.pool}`;
+    case "launch":
+      return `launch|${e.data.kind}|${e.data.mint}`;
     default:
       return undefined;
   }
@@ -50,11 +55,8 @@ function coalesce(older: StreamEvent, newer: StreamEvent): StreamEvent {
   return { ...newer, data: { ...newer.data, trades: [...older.data.trades, ...newer.data.trades].slice(-TRADES_KEPT) } };
 }
 
-/**
- * Pending stream events, bounded however late the flush runs (hidden windows throttle timers):
- * ticker/book/account/desk are latest-wins, trades merge per market. A replaced key moves to
- * the end (Map re-insertion order), so events still apply in causal order.
- */
+/** Pending events, bounded however late the flush (hidden windows throttle timers): snapshots latest-wins,
+ * trades merge per market, launches dedupe. Replaced keys move to the end (Map order), keeping causal order. */
 export function createEventQueue() {
   let pending = new Map<string, StreamEvent>();
   let seq = 0;
@@ -88,6 +90,7 @@ let heldDesk: Desk | null = null;
 function enqueue(e: StreamEvent) {
   // candles go straight to the chart; they never touch the store
   if (e.type === "candle") return emitCandle(e.data.marketId, e.data.interval, e.data.candle);
+  if (e.type === "pair") return putPair(e.data);
   queue.push(e);
   flushTimer ??= setTimeout(flush, FLUSH_MS);
 }
@@ -114,6 +117,8 @@ function flush() {
   const books = { ...m.books };
   const trades = { ...m.trades };
   const liquidations = { ...m.liquidations };
+  const poolStats = { ...m.poolStats };
+  const launched: LaunchEvent[] = [];
   let feeds = m.feeds;
   let desk = heldDesk ?? useAccount.getState().desk;
 
@@ -157,10 +162,15 @@ function flush() {
     } else if (e.type === "account") {
       desk = withAccount(desk, e.data);
       heard(e.data.venue);
+    } else if (e.type === "pool_stats") {
+      poolStats[e.data.pool] = e.data;
+    } else if (e.type === "launch") {
+      launched.unshift(e.data);
     }
   }
 
-  useMarket.setState({ tickers, books, trades, liquidations, feeds });
+  const launches = launched.length ? [...launched, ...m.launches].slice(0, LAUNCHES_KEPT) : m.launches;
+  useMarket.setState({ tickers, books, trades, liquidations, feeds, poolStats, launches });
   applyDesk(desk);
 }
 
@@ -222,6 +232,26 @@ export function useSubs(subs: Sub[]) {
 }
 
 export const tickerSub = (m: Market): Sub => ({ type: "ticker", venue: m.venue, symbol: m.symbol });
+
+const spotLoads = new Map<string, Promise<Market>>();
+
+/** Spot token by mint into the store; tokenOverview also lists it on the server. One request per mint in flight. */
+export function loadSpot(mint: string): Promise<Market> {
+  const known = marketById(`solana:${mint}`);
+  if (known) return Promise.resolve(known);
+  let load = spotLoads.get(mint);
+  if (!load) {
+    load = source
+      .tokenOverview(mint)
+      .then(({ market }) => {
+        putSpotMarket(market);
+        return market;
+      })
+      .finally(() => spotLoads.delete(mint));
+    spotLoads.set(mint, load);
+  }
+  return load;
+}
 
 /** Widget "Retry" on a broken feed: the source drops the venue's connection and reconnects. */
 export function retryVenue(venue: Venue) {

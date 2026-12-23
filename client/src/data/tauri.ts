@@ -15,6 +15,12 @@ const call = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 };
 
+const cgOff = (): Promise<never> =>
+  Promise.reject({ kind: "rejected", code: "coingecko_off", message: "CoinGecko needs the Server data source" });
+
+/** desk-server URL for Rust's own spot reads (backtests). */
+export const setServerUrl = (url: string) => call<void>("set_server_url", { url });
+
 export const tauriSource: DataSource = {
   kind: "rust",
 
@@ -44,6 +50,9 @@ export const tauriSource: DataSource = {
   algoResume: (id) => call("algo_resume", { id }),
   algoCancel: (id) => call("algo_cancel", { id }),
   algoList: () => call("algo_list"),
+  pairOpen: (spec) => call("pair_open", { spec }),
+  pairClose: (id) => call("pair_close", { id }),
+  pairs: () => call("pairs"),
 
   walletStatus: () => call("wallet_status"),
   walletCreate: (password, touchId) => call("wallet_create", { password, touchId }),
@@ -79,10 +88,47 @@ export const tauriSource: DataSource = {
   jupiterClaim: (positionPubkey) => call("jupiter_claim", { positionPubkey }),
   predictionQuote: (symbol, side, outcome, size) => call("prediction_quote", { symbol, side, outcome, size }),
 
+  // CoinGecko lives on desk-server only
+  cgStatus: async () => ({ status: "off" }),
+  spotSearch: cgOff,
+  coin: cgOff,
+  tokenOverview: cgOff,
+  tokenPools: cgOff,
+  pool: cgOff,
+  pools: cgOff,
+  poolFilter: cgOff,
+  trendingPools: cgOff,
+  poolCandles: cgOff,
+  poolTrades: cgOff,
+  tokenSafety: cgOff,
+  tokenHolders: cgOff,
+  topTraders: cgOff,
+  walletHoldings: cgOff,
+  walletPnl: cgOff,
+  walletTrades: cgOff,
+  launches: cgOff,
+  launchScores: cgOff,
+  graduating: cgOff,
+  derivatives: cgOff,
+  derivHistory: cgOff,
+  rwa: cgOff,
+  sectors: cgOff,
+  cgNews: cgOff,
+  insights: cgOff,
+  cohort: cgOff,
+  spotQuote: (req) => call("spot_quote", { req }),
+  spotSwap: (quoteId) => call("spot_swap", { quoteId }),
+  lpPositions: () => call("lp_positions"),
+
   backtestRun(spec, onEvent) {
     const channel = new Channel<BacktestEvent>();
     channel.onmessage = onEvent;
     return call("backtest_run", { spec, channel });
+  },
+  backtestCohort(spec, onEvent) {
+    const channel = new Channel<BacktestEvent>();
+    channel.onmessage = onEvent;
+    return call("backtest_cohort", { spec, channel });
   },
   backtestCancel: (id) => call("backtest_cancel", { id }),
   backtestRuns: () => call("backtest_runs"),

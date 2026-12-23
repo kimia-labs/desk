@@ -180,7 +180,7 @@ async fn run_split(
                 },
                 m = data_rx.recv(), if !data_done => match m {
                     Some(data::Msg::Feed(s)) => { feed = s; None }
-                    Some(data::Msg::Event(e)) => Some(e),
+                    Some(data::Msg::Event(e)) => Some(*e),
                     None => { data_done = true; continue }
                 },
             };
@@ -560,7 +560,7 @@ impl JupPredict {
             }
             let built = api::parse_built(&v)?;
             let mut tx = Tx::from_b64(&built.tx_b64)?;
-            tx.verify(&owner)?;
+            tx.verify(&owner, &tx::PREDICT_POLICY, &[])?;
             self.guard(&tx, &owner, &guard).await?;
             tx.sign_user(signer, SignPurpose::Trade).await?;
             // Touch ID may have taken longer than the co-signed blockhash lives.

@@ -1,19 +1,27 @@
 import { useState } from "react";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { source } from "@/data/source";
 import { formatTimeAgo } from "@/lib/format";
 import { openExternal } from "@/lib/persist";
 import { useNow } from "@/lib/useNow";
+import { usePoll } from "@/lib/usePoll";
 import type { MarketRef, NewsItem } from "@/model";
 import { WidgetEmpty, WidgetLoading } from "@/board/WidgetStates";
 import { useBoards } from "@/store/boards";
 import { findMarket, useMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
+import { mergeNews } from "./merge";
+
+const CG_POLL_MS = 300_000;
 
 type Filter = "coin" | "all";
 export type NewsConfig = { market: MarketRef; filter: Filter };
 
 function View({ id, config, market }: { id: string; config: NewsConfig; market: MarketRef }) {
-  const news = useMarket((s) => s.news);
+  const rss = useMarket((s) => s.news);
+  // CoinGecko errors (off, budget) just leave the RSS feed.
+  const cg = usePoll(() => source.cgNews(), CG_POLL_MS, []).data;
+  const news = cg ? mergeNews(rss, cg) : rss;
   const booting = useMarket((s) => Object.values(s.feeds).every((f) => f.status === "loading"));
   const now = useNow();
   const [seenAt, setSeenAt] = useState(Date.now);
@@ -124,6 +132,7 @@ const news: WidgetModule<NewsConfig> = {
   View,
   group: "Market data",
   usesMarket: true,
+  dataBy: "coingecko",
 };
 
 export default news;

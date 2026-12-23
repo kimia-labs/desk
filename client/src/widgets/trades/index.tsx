@@ -5,6 +5,7 @@ import { FeedGate, WidgetEmpty } from "@/board/WidgetStates";
 import { useSubs } from "@/data/connect";
 import { findMarket, useMarket } from "@/store/market";
 import type { WidgetModule } from "@/widgets/types";
+import { DEFAULT_MIN_USD, tradeUsd, whaleThreshold } from "@/widgets/whale-alerts/whales";
 
 type Config = { market?: MarketRef };
 
@@ -26,6 +27,7 @@ export function Tape({ market: ref, pick, empty }: { market: MarketRef; pick: "t
 function Rows({ market, pick, empty }: { market: Market; pick: "trades" | "liquidations"; empty: string }) {
   useSubs([{ type: "trades", venue: market.venue, symbol: market.symbol }]);
   const rows = useMarket((s) => s[pick][market.id]) ?? [];
+  const whale = whaleThreshold(DEFAULT_MIN_USD, useMarket((s) => s.tickers[market.id]?.liquidityUsd));
   if (!rows.length) return <WidgetEmpty message={empty} />;
   return (
     <div className="h-full overflow-auto">
@@ -39,9 +41,11 @@ function Rows({ market, pick, empty }: { market: Market; pick: "trades" | "liqui
         </thead>
         <tbody>
           {rows.map((t: Trade, i) => (
-            <tr key={`${t.time}:${i}`}>
+            <tr key={`${t.time}:${i}`} className={cn(tradeUsd(t) >= whale && "bg-warn/15")}>
               <td className={cn(num, "text-left", t.side === "buy" ? "text-pos" : "text-neg")}>
-                <span className="sr-only">{t.side === "buy" ? "Buy" : "Sell"} </span>
+                <span className="sr-only">
+                  {t.side === "buy" ? "Buy" : "Sell"} {tradeUsd(t) >= whale && "whale "}
+                </span>
                 {formatNumber(t.price, market.decimals)}
               </td>
               <td className={num}>{formatNumber(t.size, t.size < 1 ? 4 : 2)}</td>
@@ -59,7 +63,7 @@ function View({ market }: { config: Config; market: MarketRef }) {
 }
 
 function Settings(_: { config: Config; onChange: (c: Config) => void }) {
-  return <p className="text-[12px] text-muted-foreground">Live prints for the linked market. Green = taker buy.</p>;
+  return <p className="text-[12px] text-muted-foreground">Live prints for the linked market. Green = taker buy. Highlighted = whale trade.</p>;
 }
 
 const trades: WidgetModule<Config> = {
@@ -72,7 +76,7 @@ const trades: WidgetModule<Config> = {
   View,
   group: "Market data",
   usesMarket: true,
-  supports: (m) => (m.kind === "perp" ? true : "Not supported for this venue"),
+  supports: (m) => (m.kind === "perp" || m.kind === "spot" ? true : "Not supported for this venue"),
 };
 
 export default trades;

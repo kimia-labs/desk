@@ -6,19 +6,23 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { VenueLogo } from "@/components/market";
-import { FeedGate, WalletGate, WidgetEmpty } from "@/board/WidgetStates";
+import { FeedGate, WalletGate, WidgetEmpty, cgErrorCopy } from "@/board/WidgetStates";
 import { OrdersTable } from "@/components/OrdersTable";
 import { formatCents, formatNumber, formatPct, formatSignedUsd, formatUsd } from "@/lib/format";
 import { authorize } from "@/lib/touchId";
 import { closePosition } from "@/lib/tradeActions";
+import { usePoll } from "@/lib/usePoll";
 import { cn } from "@/lib/utils";
-import { VENUE_LABEL, type Position, type Venue } from "@/model";
+import { VENUE_LABEL, type Position, type Venue, type WalletHoldings } from "@/model";
 import { source, toErrorDto } from "@/data/source";
 import { requestPanic } from "@/shell/PanicMenu";
 import { useAccount, usePositions } from "@/store/account";
 import { VENUES as ALL_VENUES, marketById } from "@/store/market";
+import { isHeld } from "@/lib/pairs";
+import { usePairs } from "@/store/pairs";
+import { PairsSection } from "@/widgets/positions/PairsSection";
 import { PerpActions } from "@/widgets/positions/PerpActions";
-import { liqDistance, roe } from "@/widgets/positions/positionMath";
+import { liqDistance, roe, splitPositions } from "@/widgets/positions/positionMath";
 import { TpslCell } from "@/widgets/positions/TpslCell";
 import type { WidgetModule } from "@/widgets/types";
 
@@ -26,6 +30,8 @@ type Config = { groupByVenue: boolean };
 
 /** Position plus a stable key (desk snapshots are replaced every tick, so no object identity). */
 type Row = Position & { key: string };
+
+const HOLDINGS_POLL_MS = 300_000;
 
 const rowKey = (p: Position) => `${p.venue}:${p.symbol}:${p.side}`;
 const marketName = (p: Position) => marketById(`${p.venue}:${p.symbol}`)?.name ?? p.symbol;
@@ -54,21 +60,28 @@ function Positions({ groupByVenue }: Config) {
   const positions = usePositions();
   const desk = useAccount((s) => s.desk);
   const orders = desk?.venues.flatMap((v) => v.openOrders) ?? [];
+  const allPairs = usePairs((s) => s.pairs);
+  const pairs = allPairs?.filter(isHeld) ?? [];
   const [closing, setClosing] = useState<string | null>(null);
+  const pubkey = useAccount((s) => s.wallet.pubkey);
+  const holdings = usePoll(() => (pubkey ? source.walletHoldings(pubkey) : Promise.resolve(undefined)), HOLDINGS_POLL_MS, [pubkey]);
+  const spot = holdings.data?.rows.filter((h) => h.valueUsd) ?? [];
 
   const rows: Row[] = positions.map((p) => ({ ...p, key: rowKey(p) }));
   const close = (r: Row) => setClosing(r.key);
   const closingRow = rows.find((r) => r.key === closing) ?? null;
-  if (rows.length === 0 && orders.length === 0) return <WidgetEmpty message="No positions" action={OPEN_TICKET_ACTION} />;
+  if (rows.length === 0 && orders.length === 0 && pairs.length === 0 && spot.length === 0) return <WidgetEmpty message="No positions" action={OPEN_TICKET_ACTION} />;
 
-  const perps = rows.filter((r) => r.kind !== "prediction");
-  const predictions = rows.filter((r) => r.kind === "prediction");
+  const { perps, predictions } = splitPositions(rows);
 
   return (
     <div className="h-full overflow-auto p-3 text-[12px]">
       <PanicButtons label={perps.length > 0 ? "Perps" : undefined} />
+      {pairs.length > 0 && <PairsSection pairs={pairs} />}
       {perps.length > 0 && <PerpTable rows={perps} groupByVenue={groupByVenue} onClose={close} />}
       {predictions.length > 0 && <PredictionTable rows={predictions} onClose={close} />}
+      {spot.length > 0 && <SpotTable holdings={{ ...holdings.data!, rows: spot }} />}
+      {holdings.error && holdings.error.code !== "coingecko_off" && <p className="mt-4 px-2 text-muted-foreground">Spot: {cgErrorCopy(holdings.error)}</p>}
       {orders.length > 0 && <OrdersTable orders={orders} className="mt-4" />}
       <CloseDialog row={closingRow} onDone={() => setClosing(null)} />
     </div>
@@ -311,6 +324,46 @@ function PredictionTable({ rows, onClose }: { rows: Row[]; onClose: (r: Row) => 
           <td className={td} />
         </tr>
       </tfoot>
+    </table>
+  );
+}
+
+function SpotTable({ holdings }: { holdings: WalletHoldings }) {
+  return (
+    <table className="mt-4 w-full">
+      <caption className="pb-1 text-left text-muted-foreground">
+        Spot · wallet <span className="text-[10px] text-faint">Data by CoinGecko</span>
+      </caption>
+      <thead className="border-b border-line">
+        <tr>
+          <th className={th}>Token</th>
+          <th className={th}>Amount</th>
+          <th className={th}>Price</th>
+          <th className={cn(th, actionsCol)}>Value</th>
+        </tr>
+      </thead>
+      <tbody>
+        {holdings.rows.map((h) => (
+          <tr key={h.mint} className="hover:bg-panel-2/50">
+            <td className={cn(td, "font-medium")} title={h.name}>
+              {h.symbol}
+            </td>
+            <td className={cn(td, num)}>{sizeText(h.amount)}</td>
+            <td className={cn(td, num)}>{h.priceUsd === undefined ? "—" : formatUsd(h.priceUsd, h.priceUsd < 0.01 ? 8 : 2)}</td>
+            <td className={cn(td, num)}>{formatUsd(h.valueUsd ?? 0)}</td>
+          </tr>
+        ))}
+      </tbody>
+      {holdings.totalValueUsd !== undefined && (
+        <tfoot className="border-t border-line">
+          <tr>
+            <th scope="row" colSpan={3} className={cn(th, "font-medium")}>
+              Total
+            </th>
+            <td className={cn(td, num)}>{formatUsd(holdings.totalValueUsd)}</td>
+          </tr>
+        </tfoot>
+      )}
     </table>
   );
 }
