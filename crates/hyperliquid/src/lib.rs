@@ -595,6 +595,10 @@ impl Venue for Hyperliquid {
         VenueId::Hyperliquid
     }
 
+    fn records_problem(&self) -> Option<String> {
+        self.intents.problem()
+    }
+
     async fn markets(&self) -> Result<Vec<Market>> {
         Ok((self.load().await?.iter())
             .filter(|(m, _)| !m.delisted)

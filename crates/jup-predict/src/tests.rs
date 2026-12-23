@@ -937,6 +937,26 @@ async fn unknown_client_id_is_never_reported_absent() {
     assert!(matches!(e, Error::Unknown(_)), "{e:?}");
 }
 
+/// Token accounts the RPC didn't list can't be guarded, so nothing is signed.
+#[tokio::test]
+async fn missing_token_accounts_block_the_order() {
+    let signer = FakeSigner::new(1);
+    let inner = handler(Sc::new(signer.pubkey()));
+    let f = serve(move |m: &str, p: &str, b: &Value| {
+        if b["method"] == "getTokenAccountsByOwner" {
+            return (200, json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        }
+        inner(m, p, b)
+    })
+    .await;
+    let e = venue(&f)
+        .place_order(&buy("10"), &signer)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Decode(_)), "{e:?}");
+    assert!(f.calls("/execute").is_empty());
+}
+
 #[tokio::test]
 async fn persist_failure_blocks_send() {
     let signer = FakeSigner::new(1);

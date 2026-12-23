@@ -227,7 +227,7 @@ fn parse_position(p: &Value) -> Option<PredictPosition> {
     let market_id = s(&p["marketMetadata"]["marketId"]).or_else(|| s(&p["marketId"]))?;
     let is_yes = p["isYes"].as_bool()?;
     let contracts_micro = num(&p["contractsMicro"])
-        .or_else(|| num(&p["contractsDecimal"]).map(|d| d * 1e6))
+        .or_else(|| num(&p["contractsDecimal"]).map(|d| (d * 1e6).round()))
         .unwrap_or(0.0)
         .max(0.0) as u64;
     let size = contracts_micro as f64 / 1e6;
@@ -508,6 +508,9 @@ mod tests {
         assert_eq!(won.result.as_deref(), Some("yes"));
         assert_eq!(won.position.mark, 1.0);
         assert_eq!(won.position.equity_usd, 10.0);
+        // 2.01 * 1e6 is a hair below the whole number
+        let p = serde_json::json!({"pubkey": "p", "marketId": "m", "isYes": true, "contractsDecimal": "2.01"});
+        assert_eq!(parse_position(&p).unwrap().contracts_micro, 2_010_000);
     }
 
     #[test]

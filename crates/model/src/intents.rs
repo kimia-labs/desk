@@ -1,10 +1,11 @@
 //! Send records per client id: the server-time deadline after which the signed order can no
-//! longer execute. Persisted (atomic write) so `order_status` can prove "never landed" after a restart.
+//! longer execute. Persisted (`Records`) so `order_status` can prove "never landed" after a restart.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::records::Records;
 use crate::{Error, OrderResult, Result};
 
 /// History can lag acceptance; wait this long past the signature deadline before calling it dead.
@@ -12,23 +13,22 @@ pub const HISTORY_LAG_MS: i64 = 30_000;
 const KEEP_MS: i64 = 24 * 3600 * 1000;
 
 pub struct Intents {
-    path: Option<PathBuf>,
+    records: Records,
     map: Mutex<HashMap<String, i64>>,
 }
 
 impl Intents {
     /// `file` is the venue's own record file, e.g. `pacifica-intents.json`.
     pub fn load(dir: Option<PathBuf>, file: &str) -> Self {
-        let path = dir.map(|d| d.join(file));
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let (records, map) = Records::open(dir.as_deref(), file);
         Self {
-            path,
+            records,
             map: Mutex::new(map),
         }
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.records.problem()
     }
 
     /// Record before sending; a failed persist aborts the send.
@@ -37,14 +37,7 @@ impl Intents {
         m.retain(|_, d| *d > now_ms - KEEP_MS);
         let d = m.entry(client_id.to_string()).or_insert(deadline_ms);
         *d = (*d).max(deadline_ms); // a retry with the same id extends, never shortens
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec(&*m).map_err(|e| Error::Other(e.to_string()))?;
-        std::fs::write(&tmp, bytes)
-            .and_then(|_| std::fs::rename(&tmp, path))
-            .map_err(|e| Error::Other(format!("cannot persist order intent, not sent: {e}")))
+        self.records.save(&*m)
     }
 
     pub fn deadline(&self, client_id: &str) -> Option<i64> {

@@ -547,6 +547,7 @@ impl App {
         notices.extend(problem);
         let (dead_man, problem) = DeadMan::new(&data_dir);
         notices.extend(problem);
+        notices.extend(venues.iter().filter_map(|v| v.records_problem()));
         let equity = EquityLog::new(&data_dir);
         let history = History::new(&data_dir);
         let order_log = OrderLog::new(&data_dir);

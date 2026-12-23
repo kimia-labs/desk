@@ -106,6 +106,17 @@ fn phoenix_earnings_and_hours() {
         ]
     );
     assert_eq!(h[0].symbols, ["SPY"]);
+
+    for odd in ["1", "12:3é"] {
+        let day = |end| format!(r#"{{"CASH_SESSION":[{{"start":"0","end":"{end}"}}]}}"#);
+        let body = format!(
+            r#"{{"id":"x","weekly_schedule":{{"Mon":{}}},"date_overrides":{{"2026-07-03":{}}}}}"#,
+            day("16:00:00"),
+            day(odd)
+        );
+        let h = market_hours(&body, &[]).unwrap();
+        assert_eq!(h[0].title, format!("x: early close {odd} ET"));
+    }
 }
 
 #[test]

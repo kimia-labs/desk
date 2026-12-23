@@ -2329,6 +2329,51 @@ async fn unreadable_files_are_reported_not_ignored() {
     assert!(e.is_err(), "a lost limit is not no limit");
 }
 
+#[tokio::test]
+async fn damaged_order_records_are_reported_for_every_venue() {
+    let dir = temp_dir();
+    let files = [
+        "pacifica-intents.json",
+        "phoenix-orders.json",
+        "hyperliquid-intents.json",
+        "jup-predict-orders.json",
+    ];
+    for f in files {
+        std::fs::write(dir.join(f), b"{\"half").unwrap();
+    }
+    let state_dir = Some(dir.clone());
+    let venues: Vec<Arc<dyn Venue>> = vec![
+        Arc::new(desk_pacifica::Pacifica::new(desk_pacifica::Config {
+            state_dir: state_dir.clone(),
+            ..Default::default()
+        })),
+        Arc::new(desk_phoenix::Phoenix::new(desk_phoenix::Config {
+            state_dir: state_dir.clone(),
+            ..Default::default()
+        })),
+        Arc::new(desk_hyperliquid::Hyperliquid::new(
+            desk_hyperliquid::Config {
+                state_dir: state_dir.clone(),
+                ..Default::default()
+            },
+        )),
+        Arc::new(desk_jup_predict::JupPredict::new(
+            desk_jup_predict::Config {
+                state_dir,
+                ..desk_jup_predict::Config::new("http://127.0.0.1:9")
+            },
+        )),
+    ];
+    let setup = Box::new(Arc::new(FakeSetup::default()));
+    let app = App::new(venues, setup, stores(&keys(), &dir), dir.clone());
+    let said = app.take_notices();
+    assert_eq!(said.len(), files.len(), "{said:?}");
+    for (f, said) in files.iter().zip(&said) {
+        assert!(said.contains(f), "{said}");
+        assert!(dir.join(format!("{f}.bad")).exists());
+    }
+}
+
 /// Desk sets a missing stop by itself only inside an unlocked session; otherwise it says so.
 #[tokio::test]
 async fn part_fills_are_guarded_without_a_prompt() {

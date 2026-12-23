@@ -12,6 +12,7 @@ mod hilo;
 pub mod intents;
 mod onchain;
 mod order;
+pub mod records;
 mod signer;
 mod types;
 mod venue;
