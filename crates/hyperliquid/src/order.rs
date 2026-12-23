@@ -325,6 +325,22 @@ mod tests {
         );
     }
 
+    /// A stop-loss a percentage away has more digits than the venue takes: it fires a step early.
+    #[test]
+    fn stops_are_rounded_to_the_venues_steps() {
+        let at = |side, px: &str| {
+            let mut r = request(OrderKind::Market { slippage_bps: None }, side);
+            r.stop_loss = Some(TpSl {
+                trigger_price: d(px),
+                limit_price: None,
+            });
+            let b = build(&r, &market(2), d("100")).unwrap();
+            b.orders[1].json()["t"]["trigger"]["triggerPx"].clone()
+        };
+        assert_eq!(at(OrderSide::Buy, "95.0951234"), "95.096");
+        assert_eq!(at(OrderSide::Sell, "104.8959876"), "104.89");
+    }
+
     #[test]
     fn unsafe_orders_are_refused() {
         let limit = OrderKind::Limit {

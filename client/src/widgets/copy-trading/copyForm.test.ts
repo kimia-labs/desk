@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { initSource, source } from "@/data/source";
 import { LogRow, RISK } from ".";
-import { copyLimits, EMPTY_DRAFT, toConfig, toDraft, type CopyDraft } from "./copyForm";
+import { copyLimits, EMPTY_DRAFT, stopText, toConfig, toDraft, type CopyDraft } from "./copyForm";
 
 beforeAll(() => initSource("mock"));
 
@@ -25,6 +25,19 @@ test("a draft becomes a config and back", () => {
 test("bad limits are named, not saved", () => {
   const bad: Partial<CopyDraft>[] = [{ address: "x" }, { source: "hyperliquid" }, { size: "" }, { size: "-1" }, { maxTrade: "101" }, { sizeType: "percent", size: "120" }, { maxDrift: "30" }, { slippage: "6" }];
   for (const part of bad) expect(typeof toConfig(draft(part), FEE)).toBe("string");
+});
+
+test("a perp follow gets a stop-loss unless it is cleared; one saved without keeps none", () => {
+  const perps = { source: "hyperliquid", address: `0x${"a".repeat(40)}` } as const;
+  const c = valid(perps);
+  expect(c.stopLossPct).toBe(5);
+  expect(toConfig(toDraft(c), FEE)).toEqual(c);
+  const without = { ...c, stopLossPct: null };
+  expect(toConfig(toDraft(without), FEE)).toEqual(without);
+  expect(valid().stopLossPct).toBeNull();
+  for (const stopLoss of ["0", "51", "x"]) expect(typeof toConfig(draft({ ...perps, stopLoss }), FEE)).toBe("string");
+  expect(stopText(c)).toContain("5% from its average entry");
+  expect(stopText(without)).toContain("no stop-loss");
 });
 
 test("a follow starts off, shows copied and skipped trades with the reason, and Panic stops it", async () => {

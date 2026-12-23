@@ -3,9 +3,32 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     Book, Candle, Decimal, Error, Fill, FundingRate, MarginMode, Market, OrderRequest, OrderResult,
-    PredictionEvent, Pubkey, Result, Signer, Ticker, Trade, TwapRequest, VenueAccount, VenueId,
-    VenueStatus,
+    PredictionEvent, Pubkey, Result, Signer, Ticker, TpSl, Trade, TwapRequest, VenueAccount,
+    VenueId, VenueStatus,
 };
+
+/// An entry of an earlier run of the app that was sent with a stop-loss.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentStop {
+    pub client_id: String,
+    pub venue_order_id: Option<String>,
+    pub symbol: String,
+    /// None: its level is not on record.
+    pub stop_loss: Option<TpSl>,
+}
+
+/// What became of the stop-loss of a `SentStop`. Texts are for the trader.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopCheck {
+    /// It is there, or was dealt with before. Some: it was set just now.
+    Set(Option<String>),
+    /// Missing, and trying again won't help.
+    Missing(String),
+    /// Missing until something may sign.
+    Locked(String),
+    /// Ask again. Some: why it could not be told.
+    Later(Option<String>),
+}
 
 /// What the app wants streamed. The full desired set is sent on a `watch` channel;
 /// the venue diffs it against what it has and (un)subscribes.
@@ -272,6 +295,15 @@ pub trait Venue: Send + Sync {
     /// Sets exits for those fills. `signer` None: nothing may sign now. Returns what the trader
     /// must be told, each thing once.
     async fn guard_fills(&self, _signer: Option<&dyn Signer>) -> Vec<String> {
+        vec![]
+    }
+    /// Finds which of these entries ended with only a part filled, whose stop-loss is therefore
+    /// missing, and sets it. By client id; an entry left out needs nothing.
+    async fn restore_stops(
+        &self,
+        _entries: &[SentStop],
+        _signer: Option<&dyn Signer>,
+    ) -> Vec<(String, StopCheck)> {
         vec![]
     }
     /// Reconcile by client id after `Error::Unknown`.

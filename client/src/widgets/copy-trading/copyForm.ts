@@ -14,6 +14,8 @@ export type CopyDraft = {
   maxDrift: string;
   /** percent */
   slippage: string;
+  /** percent, perps only; empty = no stop-loss */
+  stopLoss: string;
   copyExits: boolean;
   /** comma or space between entries */
   blocklist: string;
@@ -30,6 +32,7 @@ export const EMPTY_DRAFT: CopyDraft = {
   maxOpen: "200",
   maxDrift: "2",
   slippage: "1",
+  stopLoss: "5",
   copyExits: true,
   blocklist: "",
 };
@@ -49,6 +52,8 @@ export function toConfig(d: CopyDraft, fee: PriorityFee): CopyConfig | string {
   if (maxTradeUsd > maxDayUsd || maxTradeUsd > maxOpenUsd) return "The most per trade can't be over the most per day or the most open";
   if (maxDriftPct > 20) return "The price difference can be at most 20%";
   if (slippage > 5) return "Slippage can be at most 5%";
+  const stopLossPct = d.source === "solana" || d.stopLoss === "" ? null : Number(d.stopLoss);
+  if (stopLossPct !== null && !(stopLossPct > 0 && stopLossPct <= 50)) return "The stop-loss must be above 0 and at most 50%, or empty for none";
   return {
     source: d.source,
     address,
@@ -59,6 +64,7 @@ export function toConfig(d: CopyDraft, fee: PriorityFee): CopyConfig | string {
     maxOpenUsd,
     maxDriftPct,
     slippageBps: Math.max(1, Math.round(slippage * 100)),
+    stopLossPct,
     copyExits: d.copyExits,
     blocklist: d.blocklist.split(/[\s,]+/).filter(Boolean),
     fee,
@@ -76,9 +82,17 @@ export const toDraft = (c: CopyConfig): CopyDraft => ({
   maxOpen: String(c.maxOpenUsd),
   maxDrift: String(c.maxDriftPct),
   slippage: String(c.slippageBps / 100),
+  stopLoss: c.stopLossPct === null ? "" : String(c.stopLossPct),
   copyExits: c.copyExits,
   blocklist: c.blocklist.join(", "),
 });
+
+/** What protects copied trades, in words. */
+export function stopText(c: Pick<CopyConfig, "source" | "stopLossPct">): string {
+  if (c.source === "solana") return "Copied swaps have no stop-loss.";
+  if (c.stopLossPct === null) return "Copied positions get no stop-loss.";
+  return `Each copied position gets a stop-loss ${c.stopLossPct}% from its average entry. In a fast market it can fill at a worse price.`;
+}
 
 /** When copying stands still with these security settings. */
 export function copyLimits(mode: SecurityMode): string {

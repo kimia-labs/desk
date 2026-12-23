@@ -238,6 +238,7 @@ pub struct App {
     pub(crate) awake: crate::awake::Awake,
     pub(crate) spot_orders: crate::spot_limits::SpotOrders,
     pub(crate) copier: crate::copy::Copier,
+    pub(crate) lost_stops: tokio::sync::Mutex<crate::lost_stops::LostStops>,
     pub(crate) dead_man: DeadMan,
     notices: Mutex<Notices>,
     /// One lock at a time: sleep, screen lock and the button may come together.
@@ -565,6 +566,7 @@ impl App {
             awake: Default::default(),
             spot_orders: Default::default(),
             copier: Default::default(),
+            lost_stops: Default::default(),
             dead_man,
             notices: Mutex::new(Notices {
                 unseen: notices,
@@ -634,6 +636,7 @@ impl App {
         tokio::spawn(crate::own_rpc::watch(self.clone()));
         tokio::spawn(crate::spot_limits::run(self.clone()));
         tokio::spawn(crate::copy::run(self.clone()));
+        tokio::spawn(crate::lost_stops::run(self.clone()));
         if let Some(mut changes) = lock(&self.algo_changes).take() {
             let app = self.clone();
             tokio::spawn(async move {

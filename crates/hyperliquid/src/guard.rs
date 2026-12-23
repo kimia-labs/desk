@@ -15,17 +15,22 @@ const RETRY: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 5_000 }
 /// Checks of an entry that left the list without a clear end, before giving up on it.
 const MAX_CHECKS: u8 = 5;
 const MARK: &str = "0x6b696d69";
-const CANT_SIGN: &str = "Desk can't sign on its own while it is locked or asks for every trade";
+pub(crate) const CANT_SIGN: &str =
+    "Desk can't sign on its own while it is locked or asks for every trade";
 
 /// A stable id per entry, leg and size: a repeat can't be placed twice.
 fn guard_id(entry: u64, kind: &str, size: Decimal) -> String {
-    let leg = u8::from(kind == "sl");
+    leg_id(entry, u8::from(kind == "sl"), size)
+}
+
+/// `leg`: 0 take-profit, 1 stop-loss, 2 stop-loss set after a restart.
+pub(crate) fn leg_id(entry: u64, leg: u8, size: Decimal) -> String {
     let units = (size * Decimal::from(1_000_000)).to_u64().unwrap_or(0) & 0xff_ffff;
     format!("{MARK}{leg:02x}{units:06x}{entry:016x}")
 }
 
 /// The entry a guard row belongs to.
-fn guarded_entry(row: &Value) -> Option<u64> {
+pub(crate) fn guarded_entry(row: &Value) -> Option<u64> {
     let id = row["cloid"].as_str()?.strip_prefix(MARK)?;
     u64::from_str_radix(id.get(8..)?, 16).ok()
 }
@@ -136,6 +141,15 @@ impl Guards {
         });
     }
 
+    /// The account reads follow this entry, so its end won't be missed.
+    pub fn follows(&self, entry: u64) -> bool {
+        self.seen.contains_key(&entry)
+    }
+
+    pub fn set_done(&mut self, entry: u64, size: Decimal) {
+        self.done.insert(entry, size);
+    }
+
     fn end(&mut self, entry: u64) {
         self.over.insert(entry);
         self.seen.remove(&entry);
@@ -143,7 +157,7 @@ impl Guards {
 }
 
 /// Size held on `coin` in that direction.
-fn held(perp: &Value, coin: &Value, is_long: bool) -> Decimal {
+pub(crate) fn held(perp: &Value, coin: &Value, is_long: bool) -> Decimal {
     let rows = perp["assetPositions"].as_array().into_iter().flatten();
     rows.map(|r| &r["position"])
         .filter(|p| p["coin"] == *coin)
@@ -199,7 +213,7 @@ impl Hyperliquid {
         }
         // 0: the venue named no order
         if fill.entry != 0 {
-            self.guards().done.insert(fill.entry, fill.size);
+            self.guards().set_done(fill.entry, fill.size);
         }
         let old: Vec<_> = (rows.iter())
             .filter(|(_, _, r)| mine(r) && missing.iter().any(|(_, kind)| same(r, kind)))

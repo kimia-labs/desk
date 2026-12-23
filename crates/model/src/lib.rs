@@ -26,4 +26,4 @@ pub use order::{
 pub use rust_decimal::Decimal;
 pub use signer::{Pubkey, SignPurpose, Signature, Signer};
 pub use types::*; // includes OpenOrder
-pub use venue::{Event, OnBook, Subscription, Venue};
+pub use venue::{Event, OnBook, SentStop, StopCheck, Subscription, Venue};

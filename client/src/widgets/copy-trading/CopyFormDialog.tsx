@@ -32,7 +32,7 @@ export function CopyFormDialog({ follow, onClose, onSave }: Props) {
   const config = toConfig(draft, spotFee);
   const problem = typeof config === "string" ? config : null;
   const set = (part: Partial<CopyDraft>) => setDraft((d) => ({ ...d, ...part }));
-  const number = (key: "size" | "maxTrade" | "maxDay" | "maxOpen" | "maxDrift" | "slippage", label: string) => (
+  const number = (key: "size" | "maxTrade" | "maxDay" | "maxOpen" | "maxDrift" | "slippage" | "stopLoss", label: string) => (
     <Field label={label}>
       <Input inputMode="decimal" value={draft[key]} onChange={(e) => set({ [key]: e.target.value.trim() })} />
     </Field>
@@ -52,7 +52,7 @@ export function CopyFormDialog({ follow, onClose, onSave }: Props) {
         <DialogHeader>
           <DialogTitle>{follow ? `Limits for ${follow.config.name}` : "Follow a wallet"}</DialogTitle>
           <DialogDescription>
-            {isSolana ? "Copies its token swaps. Desk pays with USDC and sells back to USDC." : "Copies its perp trades on your linked Hyperliquid account, with the leverage set there. Copied positions get no stop-loss of their own."}
+            {isSolana ? "Copies its token swaps. Desk pays with USDC and sells back to USDC." : "Copies its perp trades on your linked Hyperliquid account, with the leverage set there."}
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={submit} className="flex flex-col gap-3 text-[12px]">
@@ -91,6 +91,7 @@ export function CopyFormDialog({ follow, onClose, onSave }: Props) {
             {number("maxOpen", "Most open at once, USD")}
             {number("maxDrift", "Price off theirs, at most %")}
             {number("slippage", "Slippage, %")}
+            {!isSolana && number("stopLoss", "Stop-loss, % (empty: none)")}
           </div>
           <label className="flex items-center gap-2">
             <Checkbox checked={draft.copyExits} onCheckedChange={(v) => set({ copyExits: v === true })} />
@@ -100,7 +101,7 @@ export function CopyFormDialog({ follow, onClose, onSave }: Props) {
             <Input value={draft.blocklist} spellCheck={false} onChange={(e) => set({ blocklist: e.target.value })} />
           </Field>
           <p className="text-muted-foreground">
-            The day ends at 00:00 UTC. {isSolana ? "Tokens in thin pools, with a freeze authority, flagged by Jupiter or hard to sell are skipped." : "USD is the full position size, not the margin."} Sells and closes use only what was copied from this wallet.
+            The day ends at 00:00 UTC. {isSolana ? "Tokens in thin pools, with a freeze authority, flagged by Jupiter or hard to sell are skipped." : "USD is the full position size, not the margin. The stop-loss covers the whole position, at that distance from its average entry. A change counts from the next copied open: positions already open keep what they have. With a stop-loss set, coins you also hold yourself are skipped."} Sells and closes use only what was copied from this wallet.
           </p>
           <DialogFooter className="items-center">
             {problem && draft.address !== "" && <span className="mr-auto text-warn">{problem}</span>}
