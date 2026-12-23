@@ -37,6 +37,12 @@ fn round(v: Decimal, r: Round) -> Decimal {
 }
 
 impl Units {
+    /// False for units whose prices or sizes would overflow or divide by zero. Live markets use
+    /// -2 to 4 decimals.
+    pub fn is_usable(&self) -> bool {
+        self.tick_size > 0 && (-9..=9).contains(&self.base_lots_decimals)
+    }
+
     pub fn tick_usd(&self) -> Decimal {
         (Decimal::from(self.tick_size) * pow10(self.base_lots_decimals)
             / Decimal::from(1_000_000u32))
@@ -133,6 +139,24 @@ mod tests {
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
     }
+    #[test]
+    fn unusable_units_are_told_apart() {
+        let u = |tick_size, base_lots_decimals| Units {
+            tick_size,
+            base_lots_decimals,
+        };
+        for bad in [u(0, 2), u(100, 10), u(100, -10), u(100, i32::MIN)] {
+            assert!(!bad.is_usable(), "{bad:?}");
+        }
+        // the widest usable ones convert without a panic
+        for ok in [u(1, -9), u(1, 9), u(u64::MAX, 9), u(u64::MAX, -9)] {
+            assert!(ok.is_usable());
+            let _ = ok.price_to_ticks(d("1000000"), Round::Up);
+            let _ = ok.size_to_lots(d("1000000000000"));
+            ok.lots_to_size(i64::MAX.into());
+        }
+    }
+
     const SOL: Units = Units {
         tick_size: 100,
         base_lots_decimals: 2,

@@ -688,6 +688,10 @@ impl Venue for JupPredict {
         VenueId::JupiterPredict
     }
 
+    fn records_problem(&self) -> Option<String> {
+        self.tracks.problem()
+    }
+
     fn set_rpc(&self, url: &str) {
         self.rpc.set_url(url);
     }

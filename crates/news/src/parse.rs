@@ -213,7 +213,9 @@ pub fn market_hours(body: &str, symbols: &[String]) -> Result<Vec<CalendarEvent>
         .filter_map(|(date, day)| {
             let title = match first_end(day, key) {
                 None => format!("{label}: closed"),
-                Some(end) if end < regular => format!("{label}: early close {} ET", &end[..5]),
+                Some(end) if end < regular => {
+                    format!("{label}: early close {} ET", end.get(..5).unwrap_or(&end))
+                }
                 Some(_) => return None,
             };
             Some(CalendarEvent {

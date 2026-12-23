@@ -77,6 +77,10 @@ fn unsupported(what: &str) -> Error {
 #[async_trait]
 pub trait Venue: Send + Sync {
     fn id(&self) -> VenueId;
+    /// What the user must know about this venue's saved order records, as found at startup.
+    fn records_problem(&self) -> Option<String> {
+        None
+    }
 
     async fn markets(&self) -> Result<Vec<Market>>;
     async fn tickers(&self) -> Result<Vec<Ticker>>;

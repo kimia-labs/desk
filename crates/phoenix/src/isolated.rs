@@ -3,9 +3,9 @@
 //! the account it goes to, and brings its margin along in the same transaction.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
+use desk_model::records::Records;
 use desk_model::{Decimal, Error, MarginMode, OrderRequest, OrderSide, Pubkey, Result, Side};
 use phoenix_rise::ix::prelude::{
     RegisterTraderParams, SyncParentToChildParams, TransferCollateralChildToParentParams,
@@ -73,11 +73,13 @@ pub(crate) fn subs_of(st: &TraderStateResponse) -> Vec<Sub> {
     subs
 }
 
+const FILE: &str = "phoenix-isolated.json";
+
 #[derive(Default)]
 pub(crate) struct Isolated {
     /// Markets the trader chose isolated margin for.
     chosen: Mutex<HashSet<String>>,
-    path: Option<PathBuf>,
+    records: Records,
     /// As last read.
     subs: Mutex<HashMap<Pubkey, Vec<Sub>>>,
     /// Children our own orders opened: the venue's list can be behind the chain.
@@ -90,14 +92,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Isolated {
     pub fn open(dir: Option<&std::path::Path>) -> Self {
-        let path = dir.map(|d| d.join("phoenix-isolated.json"));
-        let read = path.as_ref().and_then(|p| std::fs::read(p).ok());
-        let chosen = read.and_then(|b| serde_json::from_slice(&b).ok());
+        let (records, chosen) = Records::open(dir, FILE);
         Self {
-            chosen: Mutex::new(chosen.unwrap_or_default()),
-            path,
+            chosen: Mutex::new(chosen),
+            records,
             ..Self::default()
         }
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.records.problem().map(|_| {
+            format!(
+                "The markets you set to isolated margin on Phoenix could not be read ({FILE}), so \
+                 they are on cross margin now. Set them again before you trade"
+            )
+        })
     }
 
     pub fn note(&self, owner: &Pubkey, st: &TraderStateResponse) {
@@ -362,11 +371,8 @@ impl Phoenix {
             true => next.insert(symbol.to_owned()),
             false => next.remove(symbol),
         };
-        if let Some(path) = &self.isolated.path {
-            let bytes = serde_json::to_vec(&next).map_err(|e| Error::Other(e.to_string()))?;
-            std::fs::write(path, bytes)
-                .map_err(|e| Error::Other(format!("margin mode not saved: {e}")))?;
-        }
+        (self.isolated.records.save(&next))
+            .map_err(|_| Error::Other(format!("margin mode not saved in {FILE}")))?;
         *chosen = next;
         Ok(())
     }
@@ -410,6 +416,19 @@ impl Phoenix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_choices_are_kept_and_reported() {
+        let d = std::env::temp_dir().join(format!("desk-phoenix-isolated-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(FILE), r#"["SOL"]"#).unwrap();
+        assert!(Isolated::open(Some(&d)).problem().is_none());
+        std::fs::write(d.join(FILE), r#"["SOL"#).unwrap();
+        let it = Isolated::open(Some(&d));
+        assert!(it.problem().unwrap().contains("cross margin"));
+        assert!(d.join(format!("{FILE}.bad")).exists());
+        std::fs::remove_dir_all(d).unwrap();
+    }
     use crate::tx::tests::{keys, sol_market};
     use desk_model::{OrderKind, Size, TimeInForce, TpSl};
     use serde_json::{Value, json};

@@ -613,7 +613,7 @@ fn one_leverage_per_symbol(prepared: &mut [Result<Prepared>]) {
 
 /// Venue code 36 DUPLICATE_CLIENT_ORDER_ID: the id was already used, i.e. an earlier send landed.
 fn is_duplicate_cloid(e: &Error) -> bool {
-    matches!(e, Error::Rejected { code, message } if code == "36" || code.contains("duplicate") || message.to_lowercase().contains("duplicate"))
+    matches!(e, Error::Rejected { code, .. } if code == "36")
 }
 
 /// A failed leverage change means the order was never sent; never let it look like an order `Unknown`.
@@ -635,6 +635,10 @@ fn leverage_error(e: Error, cur: u32, want: u32) -> Error {
 impl Venue for Pacifica {
     fn id(&self) -> VenueId {
         VenueId::Pacifica
+    }
+
+    fn records_problem(&self) -> Option<String> {
+        self.intents.problem()
     }
 
     async fn markets(&self) -> Result<Vec<Market>> {
@@ -1020,18 +1024,17 @@ mod tests {
 
     #[test]
     fn detects_duplicate_client_id() {
-        assert!(is_duplicate_cloid(&Error::Rejected {
-            code: "36".into(),
-            message: "x".into()
-        }));
-        assert!(is_duplicate_cloid(&Error::Rejected {
-            code: "422".into(),
-            message: "Duplicate client order id".into()
-        }));
-        assert!(!is_duplicate_cloid(&Error::Rejected {
-            code: "7".into(),
-            message: "amount too low".into()
-        }));
+        let refused = |body: &str| {
+            let sent = rest::parse_envelope(422, body, rest::Kind::Write, 0);
+            is_duplicate_cloid(&sent.unwrap_err())
+        };
+        assert!(refused(r#"{"success":false,"error":"x","code":36}"#));
+        assert!(refused(
+            r#"{"success":false,"error":"x","code":36,"error_id":"client_order_id_used"}"#
+        ));
+        assert!(!refused(
+            r#"{"success":false,"error":"Duplicate stop order","code":7,"error_id":"duplicate_stop"}"#
+        ));
         assert!(!is_duplicate_cloid(&Error::Unknown("duplicate".into())));
     }
 

@@ -49,6 +49,7 @@ pub const MAX_CU: u32 = 1_400_000;
 pub const MIN_PRIORITY_FEE: u64 = 1_000;
 /// Default market-order price cap when the request has no slippage.
 pub const DEFAULT_SLIPPAGE_BPS: u32 = 100;
+const MAX_SLIPPAGE_BPS: u32 = 5_000;
 
 pub fn spk(pk: &desk_model::Pubkey) -> SPubkey {
     SPubkey::new_from_array(pk.0)
@@ -281,8 +282,13 @@ pub fn order_ix(
             ));
         }
         OrderKind::Market { slippage_bps } => {
+            let bps = slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS);
+            if !(1..=MAX_SLIPPAGE_BPS).contains(&bps) {
+                let why = format!("slippage {bps} bps outside 1..={MAX_SLIPPAGE_BPS}");
+                return Err(reject("local_slippage", why));
+            }
             let r = ref_ticks.ok_or_else(|| reject("no_liquidity", "empty book side"))?;
-            let cap = slippage_cap(r, slippage_bps.unwrap_or(DEFAULT_SLIPPAGE_BPS), buy);
+            let cap = slippage_cap(r, bps, buy);
             worst = cap.max(r);
             taking(market(cap)?)?
         }
@@ -1920,6 +1926,27 @@ pub(crate) mod tests {
         assert_eq!(slippage_cap(6107, 100, true), 6169); // 6168.07 -> up
         assert_eq!(slippage_cap(6107, 100, false), 6045); // 6045.93 -> down
         assert_eq!(slippage_cap(1, 20_000, false), 1);
+    }
+
+    #[test]
+    fn market_slippage_is_bounded() {
+        let market = |bps| {
+            let kind = OrderKind::Market {
+                slippage_bps: Some(bps),
+            };
+            let r = req(kind, OrderSide::Sell, "1", false);
+            order_ix(&r, &sol_market(), &keys(), auth(), Some(6107), None)
+        };
+        for bps in [0, MAX_SLIPPAGE_BPS + 1, 10_000, u32::MAX] {
+            assert!(
+                matches!(market(bps), Err(Error::Rejected { code, .. }) if code == "local_slippage"),
+                "{bps}"
+            );
+        }
+        // Panic sends 300 to 500
+        for bps in [1, 300, 500, MAX_SLIPPAGE_BPS] {
+            assert!(market(bps).is_ok(), "{bps}");
+        }
     }
 
     #[test]

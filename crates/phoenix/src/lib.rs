@@ -151,6 +151,19 @@ pub struct Phoenix {
     pub(crate) hilo: desk_model::HiLoCache,
 }
 
+/// By symbol, without the markets whose units can't be computed with.
+fn usable(list: Vec<ApiMarket>) -> HashMap<String, ApiMarket> {
+    let ok = |m: &ApiMarket| {
+        let ok = m.units().is_usable();
+        if !ok {
+            tracing::warn!(symbol = %m.symbol, units = ?m.units(), "market left out: bad units");
+        }
+        ok
+    };
+    let list = list.into_iter().filter(ok);
+    list.map(|m| (m.symbol.clone(), m)).collect()
+}
+
 /// Unsigned register tx: payer = authority, plus Phoenix's onboarder signature slot (left empty).
 pub struct RegisterTx {
     pub message: solana_message::v0::Message,
@@ -271,7 +284,7 @@ impl Phoenix {
         let list: Vec<ApiMarket> = self.http.get("/v1/view/exchange/markets").await?;
         let keys: ExchangeKeys = self.http.get("/v1/view/exchange/keys").await?;
         let m = Arc::new(Meta {
-            markets: list.into_iter().map(|m| (m.symbol.clone(), m)).collect(),
+            markets: usable(list),
             keys: Keys::parse(&keys)?,
         });
         *self.meta.lock().await = Some(m.clone());
@@ -1071,6 +1084,12 @@ where
 impl Venue for Phoenix {
     fn id(&self) -> VenueId {
         VenueId::Phoenix
+    }
+
+    fn records_problem(&self) -> Option<String> {
+        let found = [self.journal.problem(), self.isolated.problem()];
+        let found: Vec<String> = found.into_iter().flatten().collect();
+        (!found.is_empty()).then(|| found.join("\n"))
     }
 
     fn set_rpc(&self, url: &str) {
@@ -1951,6 +1970,14 @@ mod tests {
             p.order_status(&owner, "y").await,
             Err(Error::Unknown(_))
         ));
+    }
+
+    #[test]
+    fn a_market_with_bad_units_is_left_out() {
+        let mut bad = tx::tests::sol_market();
+        (bad.symbol, bad.tick_size) = ("BAD".into(), 0);
+        let kept = usable(vec![bad, tx::tests::sol_market()]);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["SOL"]);
     }
 
     #[tokio::test]

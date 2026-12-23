@@ -217,6 +217,8 @@ pub(crate) fn parse_envelope(status: u16, body: &str, kind: Kind, reset_ms: u64)
         });
     }
     let code = match error_id {
+        // whatever its error_id is called: the one code that means an earlier send landed
+        _ if v["code"] == 36 => "36".into(),
         "" | "unspecified" => v
             .get("code")
             .map(|c| c.to_string())

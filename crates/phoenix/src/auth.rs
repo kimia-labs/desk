@@ -23,19 +23,20 @@ pub struct Nonce {
     pub message: String,
 }
 
-#[derive(Debug, Serialize)]
+// No `Debug` from here to `Session`: what holds a token or a signature must not reach a log.
+#[derive(Serialize)]
 struct LoginReq<'a> {
     wallet_pubkey: String,
     signature: String,
     nonce_id: &'a str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct RefreshReq<'a> {
     refresh_token: &'a str,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     pub expires_in: u64,
@@ -43,7 +44,7 @@ pub struct Tokens {
     pub refresh_expires_in: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Session {
     pub access_token: String,
     pub access_expires: Instant,

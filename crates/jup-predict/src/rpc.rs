@@ -83,8 +83,8 @@ impl Rpc {
             .await?;
         r["value"]
             .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+            // not "no accounts": the outflow guard would then check nothing
+            .ok_or_else(|| Error::Decode("getTokenAccountsByOwner".into()))?
             .iter()
             .map(|a| {
                 let addr = a["pubkey"]

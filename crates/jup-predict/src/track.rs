@@ -1,10 +1,11 @@
 //! Per-client-order record written BEFORE a signed tx is sent, so `order_status` can reconcile
-//! after `Error::Unknown` or an app restart. Persisted to `state_dir` with an atomic rename.
+//! after `Error::Unknown` or an app restart. Persisted to `state_dir` (`Records`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use desk_model::records::Records;
 use desk_model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,7 @@ pub(crate) struct Track {
 }
 
 pub(crate) struct Tracks {
-    path: Option<PathBuf>,
+    records: Records,
     map: Mutex<HashMap<String, Track>>,
     /// Ids with a place_order in flight (not yet recorded).
     claimed: Mutex<HashSet<String>>,
@@ -33,23 +34,16 @@ pub(crate) struct Tracks {
 
 impl Tracks {
     pub fn open(dir: Option<PathBuf>) -> Self {
-        let path = dir.map(|d| d.join(FILE));
-        let map = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| {
-                serde_json::from_slice(&b)
-                    .map_err(|e| {
-                        tracing::warn!("jup-predict: unreadable order records, starting empty: {e}")
-                    })
-                    .ok()
-            })
-            .unwrap_or_default();
+        let (records, map) = Records::open(dir.as_deref(), FILE);
         Self {
-            path,
+            records,
             map: Mutex::new(map),
             claimed: Mutex::default(),
         }
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.records.problem()
     }
 
     pub fn get(&self, client_id: &str) -> Option<Track> {
@@ -81,17 +75,7 @@ impl Tracks {
         let cutoff = now_ms() - KEEP_MS;
         map.retain(|_, t| t.created_ms > cutoff);
         map.insert(client_id.to_string(), t);
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let io = |e: std::io::Error| Error::Other(format!("could not persist order record: {e}"));
-        let bytes = serde_json::to_vec(&*map).map_err(|e| Error::Other(e.to_string()))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(io)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, bytes).map_err(io)?;
-        std::fs::rename(&tmp, path).map_err(io)
+        self.records.save(&*map)
     }
 }
 

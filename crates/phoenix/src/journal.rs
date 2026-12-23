@@ -3,12 +3,13 @@
 //!
 //! - `claim` inserts a placeholder under the same lock as the duplicate check (no double send
 //!   on double-click / retry during Touch ID).
-//! - `record` stores the signature and persists (tmp + rename) BEFORE the first send.
+//! - `record` stores the signature and persists (`Records`) BEFORE the first send.
 //! - `release` drops a placeholder that never got signed.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use desk_model::records::Records;
 use desk_model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -30,7 +31,7 @@ pub struct Sent {
 }
 
 pub struct Journal {
-    path: Option<PathBuf>,
+    records: Records,
     map: Mutex<HashMap<String, Sent>>,
 }
 
@@ -45,19 +46,16 @@ impl Journal {
     /// `dir = None` keeps the journal in memory only (orders become unreconcilable by id after
     /// restart and `order_status` falls back to chain history).
     pub fn open(dir: Option<&Path>) -> Self {
-        let path = dir.map(|d| d.join("phoenix-orders.json"));
-        let map = path
-            .as_deref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<HashMap<String, Sent>>(&b).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, s)| s.sig.is_some()) // unsigned placeholders from a crash were never sent
-            .collect();
+        let (records, mut map) = Records::open::<HashMap<String, Sent>>(dir, "phoenix-orders.json");
+        map.retain(|_, s| s.sig.is_some()); // unsigned placeholders from a crash were never sent
         Self {
-            path,
+            records,
             map: Mutex::new(map),
         }
+    }
+
+    pub fn problem(&self) -> Option<String> {
+        self.records.problem()
     }
 
     pub async fn claim(&self, client_id: &str, symbol: &str) -> Result<()> {
@@ -112,23 +110,15 @@ impl Journal {
     fn save(&self, m: &mut HashMap<String, Sent>) -> Result<()> {
         let cutoff = now_s().saturating_sub(KEEP_SECS);
         m.retain(|_, s| s.at >= cutoff);
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
         let signed: HashMap<&String, &Sent> = m.iter().filter(|(_, s)| s.sig.is_some()).collect();
-        let bytes = serde_json::to_vec(&signed).map_err(|e| Error::Other(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        let io = |e: std::io::Error| Error::Other(format!("order journal: {e}"));
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(io)?;
-        }
-        std::fs::write(&tmp, bytes).map_err(io)?;
-        std::fs::rename(&tmp, path).map_err(io)
+        self.records.save(&signed)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn tmpdir(name: &str) -> PathBuf {
